@@ -1,18 +1,19 @@
 # Full port roadmap
 
-Status: **Phases 1–2 are complete; Phase 3 is an implemented and currently verified slice, not a completion claim; Phases 4–7 remain future work**. This remains an emulator-first vertical slice, not a claim of a full Blood toolchain, complete ESP32 model, general standard-library runtime, hardware boot, interrupt support, or Wokwi replacement.
+Status: **Phases 1–3 are implemented and verified as documented slices. The workbench foundation/UI and XIAO ESP32-C6 board-contract slices are also implemented and verified; general runtime, interrupts, physical boot, device verticals, and coverage-driven parity remain future work**. This remains an emulator-first vertical slice, not a claim of a full Blood toolchain, complete ESP32 model, general standard-library runtime, hardware boot, interrupt support, or Wokwi replacement.
 
 ## Current verified gate
 
 The current C3/C6 blinky, freestanding fixtures, synchronous-trap/input fixtures, and Wokwi-inspired workbench have:
 
-- **281/281 uncached workspace Blood tests passing**: 40 builder, 8 target, 158 core, and 75 web;
+- **344/344 uncached workspace Blood tests passing**: 44 builder, 29 target, 164 core, 21 emulator, and 86 web;
 - Phase 2 memory/reset/ABI and deliberate-trap matrices plus Phase 3 input and illegal-instruction/MRET matrices passing on **both chips at O0 and O1**;
 - initialized-data and BSS poison tests, indirect calls through real linked C trampolines, a ten-scalar-argument ABI probe, clean exit 42 with `PHASE2 OK`, and exact UART trap output;
 - Phase 3 binary RX echo (`00 41 80 ff` exactly once), active-low GPIO4 → GPIO2 LED transitions with `output_enable`/`func_sel` checks, and a Blood trap handler that checks cause/PC/mtval/mstatus, advances `mepc`, resumes through `mret`, and preserves a twelve-value non-leaf register/stack canary;
 - shipped C3/C6 trap ELFs halting after **1,050 instructions**, with exit 42 and exact `PHASE3 OK` output;
-- **15/15 original Node Wasm groups**, **6/6 diagram groups**, both real-Wasm input chip matrices, shell smoke/boundary guards, **18/18 existing Chrome checks**, and **23/23 input Chrome checks**;
+- **15/15 original Node Wasm groups**, **6/6 diagram groups**, **9/9 foundation Node groups**, both real-Wasm input chip matrices, shell smoke/boundary guards, **18/18 existing Chrome checks**, **23/23 input Chrome checks**, and **14/14 foundation Chrome checks**;
 - byte-for-byte freshness comparisons for all six shipped ELFs against fresh O1 builds, plus reproducible fresh-build/codegen comparisons for `workbench.wasm` and `mock_snapshot.js`;
+- XIAO ESP32-C6 D0–D10/power-pad contract tests, 21 emulator CLI tests, matching artifact hashes, and native `--board xiao-esp32c6` versus generic-C6 UART smoke with conflicting board/chip rejection;
 - native 400,000-instruction default-firmware runs on both chips producing the greeting and `LED ON → LED OFF → LED ON`, then stopping at the intended instruction limit;
 - acceptance inspection for runtime definitions/host leakage plus separate LLVM inspection confirming no undefined symbols, no deliberate illegal word/`mret` in default/input images, and exactly one deliberate illegal word/`mret`/`mtvec` write/`mepc` write in each trap image;
 - native and Wasm sharing `blood_esp32_core`; and
@@ -41,12 +42,13 @@ Every later milestone must rerun these gates and add objective acceptance tests.
 - Phase 2 trap reporters still print a fixed UART record and do not return. They are separate from the new RISC-V exception-entry path.
 - UART TX drains instantly; UART RX is a 128-byte host-injected transactional queue with destructive FIFO reads and chip-specific STATUS masks. GPIO input is a host-injected level with independent valid/mask state. Timers, PWM, buses, displays, radios, electrical serial timing, and other peripherals remain separate large milestones.
 - The reset stub and memory map are emulator-first. No physical-hardware or QEMU boot has been run.
+- The XIAO ESP32-C6 target contract maps D0–D10, power pads, and board-internal GPIOs from Seeed's published documentation. The emulator accepts `--board xiao-esp32c6`, but this currently selects C6 plus board identity/diagnostics only: it does not enforce the target-side pad mapping, restrict GPIO, or model XIAO peripherals. Reference gate v1 covers six Blood-built ELFs and is a self-consistency gate, not an independent esp-hal/ESP-IDF reference. See `docs/XIAO_ESP32C6.md` and `references/README.md`.
 
 ### Workbench
 
-- The Blood/JS boundary is intact and the explicit diagram subset round-trips. LED, resistor, and momentary Button parts plus UART RX input are present; persistence, an editable build workflow, bus devices, displays, and a debugger remain absent.
+- The Blood/JS boundary is intact and the explicit diagram subset round-trips. LED, resistor, and momentary Button parts plus UART RX input are present. Typed device descriptors/property schemas, variable-terminal readiness, Blood-owned placement, and per-device snapshot properties now provide the foundation for later device verticals. Three responsive themes (Dark graphite default, Clean hardware lab, Bright modular) are toggleable; only the theme preference is persisted. Circuit persistence, an editable build workflow, bus devices, displays, motors, sensors, and a debugger remain absent.
 - Buttons support only direct GPIO → button → GND, either A/B orientation, active-low with a workbench pull-up assumption. Invalid/conflicting topologies are diagnosed; button terminals/wires are excluded from the LED current solver and never become current sources. Reset/load releases momentary state.
-- Button-containing diagram export fails explicitly because buttons remain outside the documented diagram subset. Full snapshot JSON and canvas redraw every frame will need performance work as scenes grow.
+- Button-containing diagram export fails explicitly because buttons remain outside the documented diagram subset. Protocol 2 keeps full snapshots for scene geometry/catalog/wiring and sends volatile state plus only appended UART/GPIO/diagnostic changes, with epoch/scene revision resynchronization and split-UTF-8 reset handling. Canvas redraw, bounded event windows, and larger scenes still need performance work. Status labels report the modeled subset and mark baud unmodeled rather than claiming electrical correctness.
 - Wokwi compatibility must be based on real fixtures and an explicit mapping table; unknown parts, attributes, and connections must produce diagnostics rather than disappearing silently. No full Wokwi interoperability is claimed.
 
 ### Reference dependencies
@@ -106,13 +108,22 @@ Blood, Clang/LLD, LLVM utilities, and wasm-ld are installed. Rust/Cargo/rustup a
 - Real C3/C6 input and trap fixtures pass at O0 and O1. Input tests prove binary RX echo exactly once, active-low button/LED behavior, and persistent `output_enable`/signal-128 routing. Trap tests prove clean exit 42, exact `PHASE3 OK`, independent final `mcause=2`, `mtval=0xffffffff`, `mepc=illegal+4`, `mtvec=handler`, MPP=M, MIE=0, and preservation of twelve non-leaf live values.
 - The refreshed shipped trap ELFs each halt after 1,050 instructions with exit 42 and exact `PHASE3 OK`. Default/input ELFs still pass their native, Node Wasm, and Chrome regressions. Every shipped ELF is byte-identical to its fresh O1 acceptance build.
 - Real-Wasm input matrices pass on both chips, including transactional input-demo loads, exact `uart_bytes`, lossy console text, no host-side echo, FIFO overflow diagnostics, failed-load source ownership, reset clearing/release, and explicit button-diagram rejection. Real Chrome passes 23/23 input checks: actual pointer/Space/Enter/form/file events, paused `0 → 295 → 0` LED transitions only after stepping, all release paths, multi-source failed-load ownership, binary UART rendering, fatal-loop cancellation, transactional HTTP/ELF failure with the old firmware still advancing, out-of-order firmware/diagram/session rejection, stale file-input cleanup, immediate UART DOM clearing, no download on rejected export, and no runtime exceptions.
-- The uncached workspace suite passes 281/281, fresh Wasm/mock artifact comparisons pass, and the static shell-boundary guard finds no direct GPIO injection, solver constants, or JavaScript writes to electrical snapshot fields.
+- At the Phase 3 gate, the uncached workspace suite passed 281/281, fresh Wasm/mock artifact comparisons passed, and the static shell-boundary guard found no direct GPIO injection, solver constants, or JavaScript writes to electrical snapshot fields.
 
 #### Remaining limits
 
 - No interrupts, nested-trap support, WFI, production privilege modes, interrupt controller, timer, hardware boot, or physical/QEMU validation is claimed.
 - GPIO/UART input is host-injected state, not pad electrical modeling or serial timing. Real IO_MUX and pull-up/down behavior remain unmodeled; the Button's pull-up is a documented workbench assumption.
 - The trap assembly is explicit Phase 3 fixture glue, not a general Blood runtime/ABI or arbitrary firmware trap runtime. Buttons remain outside the diagram import/export subset and fail export explicitly.
+
+### Phase 3a — Workbench foundation and XIAO board contract (implemented slices)
+
+- **Workbench foundation:** typed Blood device descriptors and properties, variable-terminal readiness, explicit solver eligibility, Blood-owned catalog placement, protocol-2 incremental snapshots, truthful status labels, and three responsive accessible themes with Dark graphite default. The toolstrip wraps without wide/narrow horizontal overflow, and JavaScript remains limited to hosting/rendering/event forwarding.
+- **XIAO foundation:** a tested target-side D0–D10/power-pad and internal-GPIO contract, generic core board identities, `--board` CLI parsing/conflict handling, and a versioned gate over all six shipped Blood-built ELFs with recorded SHA-256 hashes.
+
+**Acceptance evidence:** the combined uncached workspace suite passes 344/344; all original and foundation Node/Wasm/diagram/input/artifact gates pass; real Chrome passes 18/18 existing, 23/23 input, and 14/14 foundation checks; native XIAO and generic-C6 runs produce byte-identical UART and conflicting board/chip selection is rejected. Fresh Wasm/mock comparisons still match byte-for-byte.
+
+**Remaining limits:** XIAO board selection currently changes identity/diagnostics only and does not enforce the target-side pad contract. Gate v1 is not an independent reference. No direct-boot image, toolchain installation, serial flashing, physical-hardware validation, or new display/motor/sensor vertical is claimed.
 
 ### Phase 4 — General single-threaded Blood runtime
 
@@ -138,7 +149,7 @@ Blood, Clang/LLD, LLVM utilities, and wasm-ld are installed. Rust/Cargo/rustup a
 3. I2C/SPI devices and OLED framebuffers after bus controller models.
 4. Logic analyzer, register dumps, breakpoints, and trace export using core APIs.
 5. Editable source and build workflow after a browser-accessible toolchain or explicitly approved build service exists.
-6. More boards, keyboard-only wiring, accessibility, responsive layout, snapshot diffing/binary encoding, and large-state persistence.
+6. More boards, keyboard-only wiring, further accessibility, binary snapshots, and large-state persistence. Responsive layouts, three themes, Blood-owned placement, and protocol-2 deltas are already implemented in the Phase 3a foundation slice.
 
 **Acceptance:** each feature has a real firmware-driven browser test, a malformed-input test where applicable, and a boundary check proving that JavaScript contains no peripheral, wiring, or circuit model.
 
@@ -148,23 +159,25 @@ Remaining peripherals and capabilities (flash controller, USB/JTAG, TWAI, I2S, R
 
 ## Cross-track release checklist
 
-The following is the **current Phase 3 gate**; every later phase must rerun and extend it rather than treating these checks as permanent evidence.
+The following is the **current combined foundation gate**; every later phase must rerun and extend it rather than treating these checks as permanent evidence.
 
-- [x] Uncached workspace Blood tests, including new negative and boundary cases (281/281).
+- [x] Uncached workspace Blood tests, including new negative and boundary cases (344/344: 44 builder, 29 target, 164 core, 21 emulator, 86 web).
 - [x] Real C3 and C6 Phase 2/3 ELFs built at O0/O1 and inspected for undefined symbols and alias-aware segment overlap.
 - [x] The same default C3/C6 blinky ELFs executed natively and through Wasm with the shared core; shipped trap ELFs exit 42 after 1,050 instructions with exact output.
-- [x] Node Wasm API tests and real-time Chrome interaction tests pass (15 original groups, 6 diagram groups, both input chip matrices, 18 existing browser checks, and 23 input browser checks).
+- [x] Node Wasm API tests and real-time Chrome interaction tests pass (15 original groups, 6 diagram groups, 9 foundation Node groups, both input chip matrices, 18 existing browser checks, 23 input browser checks, and 14 foundation browser checks).
 - [x] Browser boundary preserved: CPU/peripheral/wiring/button-topology/circuit state remains in Blood; the static shell guard and real input events verify the boundary.
 - [x] Default/input artifacts contain no Phase 3 trap glue; each trap artifact has exactly one deliberate illegal word, the expected CSR/MRET instructions, and the non-leaf register-canary fixture.
 - [x] All six shipped ELFs match fresh O1 builds byte-for-byte; Wasm and mock artifacts match fresh Blood build/codegen output.
+- [x] XIAO pad-contract and CLI tests pass, manifest hashes match, native XIAO/generic-C6 UART output is identical, and board/chip conflicts are rejected. The identity-only board-selection limitation is explicit.
 - [x] Fatal loops stop, independent Button sources survive failed operations until last release, input-demo scene+firmware commits are transactional, and stale firmware/diagram completions cannot overwrite newer operations or sessions.
 - [x] Independent read-only re-review found no remaining blocking/major issue; its final low file-input cleanup finding was fixed and independently confirmed resolved.
+- [x] Main review independently reran the combined gates and resolved the XIAO CLI/documentation findings and the web toolstrip overflow before integration; fresh screenshots of all three themes were inspected.
 - [x] Documentation lists exact supported behavior, fixtures, versions, artifact hashes, and remaining deferrals.
 - [x] No claim of Phase 3/full-port completion, interrupts, real-hardware boot, full standard-library support, general ABI coverage, nested traps, or full Wokwi compatibility without executed evidence.
 
 ## Current artifact SHA-256
 
-Recorded after the final 281/281 native suite, fresh artifact comparisons, static ELF inspection, and 18/18 + 23/23 Chrome runs:
+Recorded after the final 344/344 native suite, fresh artifact comparisons, static ELF inspection, native XIAO/generic-C6 smoke, and 18/18 + 23/23 + 14/14 Chrome runs:
 
 | Artifact | SHA-256 |
 | --- | --- |
@@ -174,5 +187,5 @@ Recorded after the final 281/281 native suite, fresh artifact comparisons, stati
 | `build/c6/input/firmware.elf` | `81fa953c15e065893d6dcdba83833b9a623e22f034cd00fb324b372396226796` |
 | `build/c3/trap/firmware.elf` | `6372c3791bd01700a8f50658151f15cf40f1959ebaa7ce6a71b92431da6c8b9f` |
 | `build/c6/trap/firmware.elf` | `dc2304c39edfa30b23b30fb5b2b2d4e71f7bb57d169d717d3364a123570fb449` |
-| `web/public/workbench.wasm` | `6f9b3a00306bd18e2fc9ada1619b56a63125b5ad31fdfb8871a03bbddbf130d3` |
-| `web/public/mock_snapshot.js` | `1252fbc3c089915e5aff8eb6f5834570840b00dde50760b0e84763b3f369e06b` |
+| `web/public/workbench.wasm` | `1b3d7bf1352df3f7a9ed82e7c7a82a5838f1984353dcd610fefa4e07656708eb` |
+| `web/public/mock_snapshot.js` | `b9392a2378d21eb2741803684cc463af408bf50e4da1f650326e0f75135bb408` |

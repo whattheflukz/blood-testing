@@ -2,7 +2,7 @@
 
 An experimental ESP32-C3/C6 emulator written in Blood, with a small browser workbench for wiring up LEDs and buttons.
 
-It runs RV32IMC/RV32IMAC firmware with UART, GPIO, and synchronous traps. The browser shell only handles rendering and events; the emulator and circuit logic stay in Blood and compile to Wasm.
+It runs RV32IMC/RV32IMAC firmware with UART, GPIO, and synchronous traps. The browser workbench has three switchable themes and incremental snapshots. The browser shell only handles rendering and events; the emulator and circuit logic stay in Blood and compile to Wasm.
 
 This is still a vertical slice. Interrupts, real hardware boot, a general Blood runtime, and most peripherals are not implemented yet.
 
@@ -25,4 +25,4 @@ blood check --all-errors
 BLOOD_NO_VERDICT_CACHE=1 blood test --release
 ```
 
-See the [builder guide](builder/README.md) for firmware commands, the [web guide](web/README.md) for the browser API, and the [roadmap](docs/FULL_PORT_ROADMAP.md) for current limits and verification details.
+See the [builder guide](builder/README.md) for firmware commands, the [web guide](web/README.md) for the browser API, the [XIAO notes](docs/XIAO_ESP32C6.md) for board support and its limits, and the [roadmap](docs/FULL_PORT_ROADMAP.md) for verification details. The separate [Marrow](https://github.com/whattheflukz/marrow) project experiments with a fixed-capacity Blood executor.
