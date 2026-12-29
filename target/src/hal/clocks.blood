@@ -1,0 +1,102 @@
+namespace blood_esp32_target.hal.clocks
+
+// Fail-closed ESP32-C6 CPU-frequency readback for the ROM delay service.
+// Only exact, locally documented integer presets are accepted. FOSC/RC_FAST,
+// forced 120 MHz, reserved sources, unknown dividers, query mismatches, and
+// fractional-MHz results are rejected before ets_update_cpu_frequency or any
+// delay call. Physical register/query behavior still requires hardware review.
+
+pub const C6_PCR_SYSCLK_CONF: u64 = 0x6009_6110u64
+pub const C6_PCR_CPU_FREQ_CONF: u64 = 0x6009_6118u64
+pub const C6_PCR_SYSCLK_FREQ_QUERY_0: u64 = 0x6009_6124u64
+
+priv fn read32(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+/// Decode integer CPU MHz from the three live PCR words. SPLL is accepted
+/// only when the query word reports the documented 480 MHz root and the CPU
+/// divider is one of the standard raw 0/1/3 encodings (160/80/40 MHz after
+/// the fixed HP_ROOT /3). XTAL accepts raw 0/1/3 with an exact integer result.
+pub fn decode_cpu_frequency_mhz(sysclk_conf: u32, cpu_freq_conf: u32, freq_query_0: u32) -> Option<u32> {
+    let source: u32 = (sysclk_conf >> 16u32) & 3u32
+    let xtal_mhz: u32 = (sysclk_conf >> 24u32) & 0x7fu32
+    let ls_raw: u32 = cpu_freq_conf & 0xffu32
+    let hs_raw: u32 = (cpu_freq_conf >> 8u32) & 0xffu32
+    let force_120: u32 = (cpu_freq_conf >> 16u32) & 1u32
+    let pll_mhz: u32 = (freq_query_0 >> 8u32) & 0x03ffu32
+
+    if source == 0u32 {
+        if xtal_mhz == 0u32 { return .None }
+        if ls_raw != 0u32 && ls_raw != 1u32 && ls_raw != 3u32 { return .None }
+        let divisor: u32 = ls_raw + 1u32
+        if xtal_mhz % divisor != 0u32 { return .None }
+        let result: u32 = xtal_mhz / divisor
+        if result == 0u32 { return .None }
+        return .Some(result)
+    }
+    if source == 1u32 {
+        if force_120 != 0u32 { return .None }
+        // Cross-check the indicated root instead of assuming a live query is
+        // valid. A different/unsupported indication stops the boot.
+        if pll_mhz != 480u32 { return .None }
+        if hs_raw != 0u32 && hs_raw != 1u32 && hs_raw != 3u32 { return .None }
+        let hp_root_mhz: u32 = 160u32 // documented 480 MHz SPLL / 3
+        let divisor: u32 = hs_raw + 1u32
+        if hp_root_mhz % divisor != 0u32 { return .None }
+        let result: u32 = hp_root_mhz / divisor
+        if result == 0u32 { return .None }
+        return .Some(result)
+    }
+    // FOSC/RC_FAST has no exact calibrated frequency in the local references;
+    // source 3 is reserved. Neither is safe for calibrated ROM delays.
+    .None
+}
+
+/// Read the live PCR words and decode them without modifying clock hardware.
+pub fn read_cpu_frequency_mhz() -> Option<u32> needs { std.Unsafe } {
+    let sysclk = read32(C6_PCR_SYSCLK_CONF)
+    let cpu_conf = read32(C6_PCR_CPU_FREQ_CONF)
+    let query = read32(C6_PCR_SYSCLK_FREQ_QUERY_0)
+    decode_cpu_frequency_mhz(sysclk, cpu_conf, query)
+}
+
+/// Update the ROM's ticks-per-microsecond value only after a supported decode,
+/// then read it back. No delay is called by this function. False means the
+/// caller must keep the board in its safe local halt state.
+pub fn initialize_rom_cpu_frequency() -> bool needs { std.Unsafe, blood_esp32_target.hal.rom.C6Rom } {
+    let .Some(mhz) = read_cpu_frequency_mhz() else { return false }
+    blood_esp32_target.hal.rom.update_cpu_frequency_mhz(mhz)
+    if blood_esp32_target.hal.rom.get_cpu_frequency_mhz() != mhz { return false }
+    true
+}
+
+test "CPU decode accepts exact XTAL presets" {
+    // PAC reset: XTAL 40 MHz, source 0, raw LS divider 0.
+    assert decode_cpu_frequency_mhz(0x2800_0200u32, 0u32, 0x0001_e014u32) == .Some(40u32)
+    assert decode_cpu_frequency_mhz(0x2800_0200u32, 1u32, 0x0001_e014u32) == .Some(20u32)
+    assert decode_cpu_frequency_mhz(0x2800_0200u32, 3u32, 0x0001_e014u32) == .Some(10u32)
+}
+
+test "CPU decode accepts documented 480 MHz SPLL presets" {
+    // Source 1, query PLL=480, HS raw 0/1/3 => 160/80/40 MHz.
+    let sysclk: u32 = 0x2801_0200u32
+    let query: u32 = 0x0001_e014u32
+    assert decode_cpu_frequency_mhz(sysclk, 0u32, query) == .Some(160u32)
+    assert decode_cpu_frequency_mhz(sysclk, 0x100u32, query) == .Some(80u32)
+    assert decode_cpu_frequency_mhz(sysclk, 0x300u32, query) == .Some(40u32)
+}
+
+test "CPU decode fails closed for unsupported or ambiguous clocks" {
+    let xtal: u32 = 0x2800_0200u32
+    let spll: u32 = 0x2801_0200u32
+    let query: u32 = 0x0001_e014u32
+    assert decode_cpu_frequency_mhz(0x2802_0200u32, 0u32, query) is .None // FOSC
+    assert decode_cpu_frequency_mhz(0x2803_0200u32, 0u32, query) is .None // reserved
+    assert decode_cpu_frequency_mhz(spll, 0x1_0000u32, query) is .None // forced 120
+    assert decode_cpu_frequency_mhz(spll, 0x200u32, query) is .None // raw 2
+    assert decode_cpu_frequency_mhz(xtal, 2u32, query) is .None // raw 2
+    assert decode_cpu_frequency_mhz(spll, 0u32, 0u32) is .None // PLL query mismatch
+    assert decode_cpu_frequency_mhz(0x2900_0200u32, 1u32, query) is .None // 41/2 MHz
+    assert decode_cpu_frequency_mhz(0u32, 0u32, query) is .None // zero XTAL
+}

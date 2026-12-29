@@ -1,0 +1,107 @@
+namespace blood_esp32_core
+
+// Minimal C6 PCR CPU-clock register model for the LCD boot slice. The target
+// only reads these registers. This model deliberately rejects CPU writes so
+// acceptance tests prove the firmware leaves clock hardware unchanged; it is
+// not a general PCR implementation. Test hooks inject explicit clock states.
+
+pub const C6_PCR_BASE: u32 = 0x6009_6000u32
+pub const C6_PCR_SYSCLK_CONF_OFFSET: u32 = 0x110u32
+pub const C6_PCR_CPU_FREQ_CONF_OFFSET: u32 = 0x118u32
+pub const C6_PCR_SYSCLK_FREQ_QUERY_0_OFFSET: u32 = 0x124u32
+pub const C6_PCR_SYSCLK_CONF: u32 = C6_PCR_BASE + C6_PCR_SYSCLK_CONF_OFFSET
+pub const C6_PCR_CPU_FREQ_CONF: u32 = C6_PCR_BASE + C6_PCR_CPU_FREQ_CONF_OFFSET
+pub const C6_PCR_SYSCLK_FREQ_QUERY_0: u32 = C6_PCR_BASE + C6_PCR_SYSCLK_FREQ_QUERY_0_OFFSET
+
+pub const C6_PCR_SYSCLK_CONF_RESET: u32 = 0x2800_0200u32
+pub const C6_PCR_CPU_FREQ_CONF_RESET: u32 = 0u32
+pub const C6_PCR_SYSCLK_FREQ_QUERY_0_RESET: u32 = 0x0001_e014u32
+
+pub const PCR_READ_SYSCLK: u32 = 1u32
+pub const PCR_READ_CPU_FREQ: u32 = 2u32
+pub const PCR_READ_FREQ_QUERY: u32 = 4u32
+pub const PCR_READ_ALL_CPU: u32 = PCR_READ_SYSCLK | PCR_READ_CPU_FREQ | PCR_READ_FREQ_QUERY
+
+@derive(Copy)
+pub struct Pcr {
+    sysclk_conf: u32,
+    cpu_freq_conf: u32,
+    freq_query_0: u32,
+    read_count: u64,
+    read_mask: u32,
+}
+
+pub fn Pcr.new() -> Pcr {
+    Pcr {
+        sysclk_conf: C6_PCR_SYSCLK_CONF_RESET,
+        cpu_freq_conf: C6_PCR_CPU_FREQ_CONF_RESET,
+        freq_query_0: C6_PCR_SYSCLK_FREQ_QUERY_0_RESET,
+        read_count: 0u64,
+        read_mask: 0u32,
+    }
+}
+
+/// Read one CPU-clock register and record which documented words were read.
+/// Unknown offsets fail without changing the journal.
+pub fn Pcr.read(mut p: Pcr, offset: u32) -> Option<u32> {
+    if offset == C6_PCR_SYSCLK_CONF_OFFSET {
+        p.read_count = p.read_count + 1u64
+        p.read_mask = p.read_mask | PCR_READ_SYSCLK
+        return .Some(p.sysclk_conf)
+    }
+    if offset == C6_PCR_CPU_FREQ_CONF_OFFSET {
+        p.read_count = p.read_count + 1u64
+        p.read_mask = p.read_mask | PCR_READ_CPU_FREQ
+        return .Some(p.cpu_freq_conf)
+    }
+    if offset == C6_PCR_SYSCLK_FREQ_QUERY_0_OFFSET {
+        p.read_count = p.read_count + 1u64
+        p.read_mask = p.read_mask | PCR_READ_FREQ_QUERY
+        return .Some(p.freq_query_0)
+    }
+    .None
+}
+
+/// Explicit integration-test injection, not an MMIO write path.
+pub fn Pcr.set_cpu_registers_for_test(mut p: Pcr, sysclk: u32, cpu_conf: u32, query: u32) {
+    p.sysclk_conf = sysclk
+    p.cpu_freq_conf = cpu_conf
+    p.freq_query_0 = query
+}
+
+pub fn Pcr.sysclk_conf_value(p: Pcr) -> u32 { p.sysclk_conf }
+pub fn Pcr.cpu_freq_conf_value(p: Pcr) -> u32 { p.cpu_freq_conf }
+pub fn Pcr.freq_query_0_value(p: Pcr) -> u32 { p.freq_query_0 }
+pub fn Pcr.read_count(p: Pcr) -> u64 { p.read_count }
+pub fn Pcr.read_mask(p: Pcr) -> u32 { p.read_mask }
+
+test "PCR CPU reset values and read-only register model" {
+    let p = Pcr.new()
+    assert p.read(C6_PCR_SYSCLK_CONF_OFFSET) == .Some(C6_PCR_SYSCLK_CONF_RESET)
+    assert p.read(C6_PCR_CPU_FREQ_CONF_OFFSET) == .Some(0u32)
+    assert p.read(C6_PCR_SYSCLK_FREQ_QUERY_0_OFFSET) == .Some(C6_PCR_SYSCLK_FREQ_QUERY_0_RESET)
+    assert p.read(0u32) is .None
+    assert p.read_count() == 3u64
+    assert p.read_mask() == PCR_READ_ALL_CPU
+    p.set_cpu_registers_for_test(0x2801_0200u32, 0x100u32, 0x0001_e014u32)
+    assert p.sysclk_conf_value() == 0x2801_0200u32
+    assert p.cpu_freq_conf_value() == 0x100u32
+    assert p.freq_query_0_value() == 0x0001_e014u32
+}
+
+test "MMU CPU clock reads work and writes are rejected" {
+    let mmu = Mmu.new(ChipProfile.for_chip(Chip.C6))
+    assert mmu.read(C6_PCR_SYSCLK_CONF, 4u32)? == C6_PCR_SYSCLK_CONF_RESET
+    let rejected: bool = try {
+        let _ = mmu.write(C6_PCR_SYSCLK_CONF, 4u32, 0u32)?
+        false
+    } catch {
+        AccessFault { .. } => true,
+    }
+    assert rejected
+    mmu.set_pcr_cpu_registers_for_test(0x2801_0200u32, 0u32, 0x0001_e014u32)
+    assert mmu.read(C6_PCR_SYSCLK_CONF, 4u32)? == 0x2801_0200u32
+    assert mmu.pcr_sysclk_conf() == 0x2801_0200u32
+    assert mmu.pcr_read_count() == 2u64
+    assert mmu.pcr_read_mask() == PCR_READ_SYSCLK
+}

@@ -1,0 +1,236 @@
+namespace blood_esp32_core
+
+// Strict raw loader for the ESP32-C6 ROM direct-boot format.
+//
+// The C6 ROM checks flash offset 0 for the magic word 0xaedb041d twice in a
+// row, maps flash offset 0 at 0x4200_0000 for both instruction and data
+// access, and jumps to the instruction right after the magic words (flash
+// offset 8). Nothing is preloaded into RAM. A raw direct-boot binary is
+// neither an ESP image nor an ELF: this loader deliberately does not parse
+// either container and does not execute reference firmware.
+//
+// Status: emulator-only foundation. Builder image generation, hardware init
+// (clocks, watchdog/flash setup, RAM section copies), and physical flashing
+// are not implemented here.
+
+/// Raw direct-boot image loader errors.
+@derive(Copy, Show)
+pub enum DirectBootError {
+    /// The chip profile is not ESP32-C6. C3 split-IROM/DROM direct boot is
+    /// not modeled by this loader.
+    UnsupportedChip,
+    /// Fewer than 10 bytes: two magic words plus the first 16-bit entry
+    /// instruction parcel at offset 8 are required.
+    TooSmall { found: u64 },
+    /// First magic word (flash offset 0) is not 0xaedb041d.
+    BadMagic0 { found: u32 },
+    /// Second magic word (flash offset 4) is not 0xaedb041d.
+    BadMagic1 { found: u32 },
+    /// Image exceeds the declared flash window size.
+    Oversize { found: u64, max: u64 },
+}
+
+/// Result of loading a raw direct-boot image.
+@derive(Copy)
+pub struct DirectBootResult {
+    /// CPU entry point: flash window base + 8 (right after the magic words).
+    pub entry: u32,
+    /// Number of image bytes loaded into the flash window.
+    pub bytes_loaded: u64,
+}
+
+/// ROM direct-boot magic word, expected twice at flash offset 0.
+pub const DIRECT_BOOT_MAGIC: u32 = 0xaedb_041du32
+/// Minimum image size: two magic words plus one 16-bit entry instruction parcel.
+pub const DIRECT_BOOT_MIN_SIZE: u64 = 10u64
+/// Flash offset of the entry instruction (right after the two magic words).
+pub const DIRECT_BOOT_ENTRY_OFFSET: u32 = 8u32
+
+/// Validates and loads a raw ESP32-C6 ROM direct-boot image into the MMU's
+/// flash window.
+///
+/// Every check runs before the MMU is mutated, so a failed load leaves the
+/// previous flash image (if any) untouched. On success the image replaces the
+/// loaded flash contents and the returned entry is `flash_base + 8`; its first
+/// 16-bit instruction parcel (flash offset 8) is inside the loaded image
+/// because images shorter than 10 bytes are rejected.
+pub fn direct_boot_load(mut mmu: Mmu, data: [u8]) -> DirectBootResult
+    fails { DirectBootError, AccessFault }
+{
+    let profile: ChipProfile = mmu.profile()
+    // Preflight: nothing below mutates the MMU until every check has passed.
+    if profile.chip != Chip.C6 { fail .UnsupportedChip }
+    let size: u64 = data.len()
+    if size < DIRECT_BOOT_MIN_SIZE { fail .TooSmall { found: size } }
+    let reader = std.bytes.Reader.new(data)
+    let magic0: u32 = reader.u32_le() ?? 0u32
+    if magic0 != DIRECT_BOOT_MAGIC { fail .BadMagic0 { found: magic0 } }
+    let magic1: u32 = reader.u32_le() ?? 0u32
+    if magic1 != DIRECT_BOOT_MAGIC { fail .BadMagic1 { found: magic1 } }
+    if size > profile.flash_size { fail .Oversize { found: size, max: profile.flash_size } }
+    // The entry point is flash offset 8. The 10-byte minimum guarantees its
+    // first 16-bit parcel; the CPU fetch decodes whether more parcels follow.
+    let entry: u32 = profile.flash_base + DIRECT_BOOT_ENTRY_OFFSET
+    // Sole mutation path, reached only after the full preflight.
+    mmu.load_flash(data)?
+    DirectBootResult { entry, bytes_loaded: size }
+}
+
+// --- Tests ---
+
+/// Builds a minimal valid raw image: magic twice, then `addi a0, x0, 42; ret`.
+priv fn valid_image() -> Vec<u8> {
+    let addi_a0: u32 = (42u32 << 20u32) | (10u32 << 7u32) | 0x13u32
+    let ret: u32 = (1u32 << 15u32) | 0x67u32
+    let words: [u32; 4] = [DIRECT_BOOT_MAGIC, DIRECT_BOOT_MAGIC, addi_a0, ret]
+    let image = Vec.with_capacity<u8>(16u64)
+    for w in words {
+        image.push(w.to_u8())
+        image.push((w >> 8u32).to_u8())
+        image.push((w >> 16u32).to_u8())
+        image.push((w >> 24u32).to_u8())
+    }
+    image
+}
+
+test "direct boot valid image loads and returns entry" {
+    let m = Mmu.new(ChipProfile.for_chip(Chip.C6))
+    let image = valid_image()
+    let result: DirectBootResult = direct_boot_load(mut m, image.view_of())?
+    assert result.entry == 0x4200_0008u32
+    assert result.bytes_loaded == 16u64
+    // The image is readable through the flash window.
+    assert Mmu.read(mut m, 0x4200_0000u32, 4u32)? == DIRECT_BOOT_MAGIC
+    assert Mmu.read(mut m, 0x4200_0004u32, 4u32)? == DIRECT_BOOT_MAGIC
+    assert Mmu.fetch32(mut m, result.entry)? == ((42u32 << 20u32) | (10u32 << 7u32) | 0x13u32)
+}
+
+test "direct boot accepts a compressed entry parcel at minimum size" {
+    let m = Mmu.new(ChipProfile.for_chip(Chip.C6))
+    let image = Vec.with_capacity<u8>(DIRECT_BOOT_MIN_SIZE)
+    let words: [u32; 2] = [DIRECT_BOOT_MAGIC, DIRECT_BOOT_MAGIC]
+    for w in words {
+        image.push(w.to_u8())
+        image.push((w >> 8u32).to_u8())
+        image.push((w >> 16u32).to_u8())
+        image.push((w >> 24u32).to_u8())
+    }
+    // c.nop = 0x0001, little-endian: the minimum 10-byte image has one parcel.
+    image.push(0x01u8)
+    image.push(0x00u8)
+    let result: DirectBootResult = direct_boot_load(mut m, image.view_of())?
+    assert result.entry == 0x4200_0008u32
+    assert result.bytes_loaded == 10u64
+    assert Mmu.fetch16(mut m, result.entry)? == 0x0001u32
+}
+
+test "direct boot rejects short inputs" {
+    for len in [0u64, 4u64, 8u64, 9u64] {
+        let m = Mmu.new(ChipProfile.for_chip(Chip.C6))
+        let data = Vec.filled<u8>(len, 0u8)
+        let is_small: bool = try {
+            let _ = direct_boot_load(mut m, data.view_of())?
+            false
+        } catch {
+            DirectBootError.TooSmall { found } => found == len,
+            _ => ?,
+        }
+        assert is_small
+    }
+}
+
+test "direct boot rejects bad first magic word" {
+    let m = Mmu.new(ChipProfile.for_chip(Chip.C6))
+    let image = valid_image()
+    image[0] = 0u8
+    let is_bad: bool = try {
+        let _ = direct_boot_load(mut m, image.view_of())?
+        false
+    } catch {
+        DirectBootError.BadMagic0 { found } => found == 0xaedb_0400u32,
+        _ => ?,
+    }
+    assert is_bad
+}
+
+test "direct boot rejects bad second magic word" {
+    let m = Mmu.new(ChipProfile.for_chip(Chip.C6))
+    let image = valid_image()
+    image[7] = 0u8
+    let is_bad: bool = try {
+        let _ = direct_boot_load(mut m, image.view_of())?
+        false
+    } catch {
+        DirectBootError.BadMagic1 { found } => found == 0x00db_041du32,
+        _ => ?,
+    }
+    assert is_bad
+}
+
+test "direct boot rejects oversize image" {
+    let profile = ChipProfile.for_chip(Chip.C6)
+    let m = Mmu.new(profile)
+    let data = Vec.filled<u8>(profile.flash_size + 4u64, 0u8)
+    // Valid magic words so the oversize check is the one that fires.
+    data[0] = 0x1du8
+    data[1] = 0x04u8
+    data[2] = 0xdbu8
+    data[3] = 0xaeu8
+    data[4] = 0x1du8
+    data[5] = 0x04u8
+    data[6] = 0xdbu8
+    data[7] = 0xaeu8
+    let is_oversize: bool = try {
+        let _ = direct_boot_load(mut m, data.view_of())?
+        false
+    } catch {
+        DirectBootError.Oversize { found, max } =>
+            found == profile.flash_size + 4u64 && max == profile.flash_size,
+        _ => ?,
+    }
+    assert is_oversize
+}
+
+test "direct boot rejects C3" {
+    let m = Mmu.new(ChipProfile.for_chip(Chip.C3))
+    let image = valid_image()
+    let is_unsupported: bool = try {
+        let _ = direct_boot_load(mut m, image.view_of())?
+        false
+    } catch {
+        DirectBootError.UnsupportedChip => true,
+        _ => ?,
+    }
+    assert is_unsupported
+}
+
+test "direct boot failure does not mutate flash" {
+    let m = Mmu.new(ChipProfile.for_chip(Chip.C6))
+    // A failed load on a fresh MMU leaves the window erased.
+    let bad = Vec.filled<u8>(16u64, 0u8)
+    let failed_first: bool = try {
+        let _ = direct_boot_load(mut m, bad.view_of())?
+        false
+    } catch {
+        DirectBootError.BadMagic0 { .. } => true,
+        _ => ?,
+    }
+    assert failed_first
+    assert Mmu.read(mut m, 0x4200_0000u32, 4u32)? == 0xffff_ffffu32
+    // Load a valid image, then fail again: the previous image survives.
+    let image = valid_image()
+    let _ = direct_boot_load(mut m, image.view_of())?
+    assert Mmu.read(mut m, 0x4200_0000u32, 4u32)? == DIRECT_BOOT_MAGIC
+    let bad2 = valid_image()
+    bad2[4] = 0u8
+    let failed_second: bool = try {
+        let _ = direct_boot_load(mut m, bad2.view_of())?
+        false
+    } catch {
+        DirectBootError.BadMagic1 { .. } => true,
+        _ => ?,
+    }
+    assert failed_second
+    assert Mmu.read(mut m, 0x4200_0000u32, 4u32)? == DIRECT_BOOT_MAGIC
+    assert Mmu.read(mut m, 0x4200_0004u32, 4u32)? == DIRECT_BOOT_MAGIC
+}

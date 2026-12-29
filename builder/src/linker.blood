@@ -41,6 +41,10 @@ pub fn render(template: str, profile: blood_esp32_core.ChipProfile) -> str {
     let out = out.replace("__STACK_SIZE__", hex64(r.stack_size))
     let out = out.replace("__STACK_TOP__", hex64(profile.stack_top.to_u64()))
     let out = out.replace("__IRAM_DRAM_OFFSET__", hex64(profile.iram_dram_offset.to_u64()))
+    let out = out.replace("__FLASH_BASE__", hex64(profile.flash_base.to_u64()))
+    let out = out.replace("__FLASH_SIZE__", hex64(profile.flash_size))
+    let out = out.replace("__RAM_BASE__", hex64(profile.ram_base.to_u64()))
+    let out = out.replace("__RAM_SIZE__", hex64(profile.ram_size))
     out
 }
 
@@ -74,6 +78,31 @@ pub fn reset_stub(entry_symbol: str) -> str {
     lines.push("module asm \"addi sp, sp, 16\"")
     lines.push("module asm \"ret\"")
     lines.push("module asm \".size _blood_return, .-_blood_return\"")
+    lines.push("module asm \".option pop\"")
+    std.text.join(lines, "\n")
+}
+
+/// Emits the ESP32-C6 ROM direct-boot entry as LLVM module assembly.
+///
+/// The ROM enters at flash offset 8 with no RAM sections preloaded. This
+/// deliberately small first vertical sets a valid stack and enters the
+/// existing _blood_reset/Blood reset path, which copies .data from its flash
+/// LMA and zeroes .bss before application code runs. There is no stackless
+/// copy table, RWTEXT/RTC handling, cache/PMA setup, or other hardware init.
+/// No fence/fence.i is emitted: the emulator has no instruction cache to
+/// synchronize, and omitting them avoids changing the RAM target ISA/features.
+pub fn direct_boot_entry_stub() -> str {
+    let lines: Vec<str> = Vec.new()
+    lines.push("module asm \".option push\"")
+    lines.push("module asm \".option norelax\"")
+    lines.push("module asm \".section .direct_boot.entry,\\22ax\\22,@progbits\"")
+    lines.push("module asm \".globl _esp_bootloader_entry\"")
+    lines.push("module asm \".type _esp_bootloader_entry,@function\"")
+    lines.push("module asm \"_esp_bootloader_entry:\"")
+    lines.push("module asm \"la sp, _stack_top\"")
+    lines.push("module asm \"la t0, _blood_reset\"")
+    lines.push("module asm \"jr t0\"")
+    lines.push("module asm \".size _esp_bootloader_entry, .-_esp_bootloader_entry\"")
     lines.push("module asm \".option pop\"")
     std.text.join(lines, "\n")
 }

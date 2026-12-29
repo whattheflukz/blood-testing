@@ -1,7 +1,9 @@
 namespace blood_esp32_target.hal.gpio
 
 // Minimal GPIO driver: output enable, function select routing, and
-// set/clear via the W1TS/W1TC registers.
+// set/clear via the W1TS/W1TC registers. Raw enable/route/set helpers require
+// callers to supply pin < 31; `configure_output` checks that domain itself.
+// Pad hold, final readback, and analog behavior are outside this subset.
 // Ported concepts from esp-hal's Gpio peripheral and esp-pacs GPIO
 // register block.
 
@@ -15,15 +17,26 @@ priv fn write32(addr: u64, value: u32) needs { std.Unsafe } {
     std.ffi.MutPtr.from_raw<u32>(addr).write(value)
 }
 
-/// GPIO peripheral handle: carries the chip-specific base address.
+/// GPIO peripheral handle: carries the chip-specific GPIO and IO_MUX bases.
+/// The legacy `new` constructor leaves IO_MUX unavailable; hardware-correct
+/// output configuration uses `new_with_io_mux` explicitly.
 @derive(Copy)
 pub struct Gpio {
     base: u64,
+    io_mux_base: u64,
 }
 
 pub fn Gpio.new(base: u64) -> Gpio {
-    Gpio { base: base }
+    Gpio { base: base, io_mux_base: 0u64 }
 }
+
+pub fn Gpio.new_with_io_mux(base: u64, io_mux_base: u64) -> Gpio {
+    Gpio { base: base, io_mux_base: io_mux_base }
+}
+
+/// Initial level for an output that is configured while its driver is disabled.
+@derive(Copy, Eq)
+pub enum GpioLevel { Low, High }
 
 /// Read a pin's deterministic input level from GPIO IN. IO_MUX and pull
 /// configuration are outside this emulator-first HAL subset.
@@ -56,4 +69,135 @@ pub fn Gpio.set_high(g: Gpio, pin: u64) needs { std.Unsafe } {
 pub fn Gpio.set_low(g: Gpio, pin: u64) needs { std.Unsafe } {
     let addr = g.base + blood_esp32_target.pac.GPIO_OUT_W1TC
     write32(addr, 1u32 << pin.to_u32())
+}
+
+/// Inversion that makes the current GPIO_ENABLE bit read as disabled when
+/// manual OEN is selected: enabled=1 needs inversion=1; enabled=0 needs 0.
+priv fn safe_oen_inversion(was_enabled: bool) -> u32 {
+    if was_enabled { blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_INV_SEL } else { 0u32 }
+}
+
+/// Force manual OEN in one write while preserving OUT_SEL/INV_SEL and choosing
+/// the inversion that makes the current enable bit read as disabled.
+priv fn force_disabled_route(current: u32, was_enabled: bool) -> u32 {
+    (current & ~(blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_SEL
+        | blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_INV_SEL))
+        | blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_SEL
+        | safe_oen_inversion(was_enabled)
+}
+
+/// Full manual output route retaining the safe inversion until final enable.
+priv fn configured_manual_route(was_enabled: bool) -> u32 {
+    blood_esp32_target.pac.GPIO_MANUAL_OUT_SEL | safe_oen_inversion(was_enabled)
+}
+
+/// Route manual GPIO output with OUT_SEL=128 and OEN_SEL=1. The legacy
+/// `route_output` above is intentionally unchanged for existing emulator
+/// fixtures; new hardware-facing drivers must use this complete value.
+priv fn Gpio.route_manual_output(g: Gpio, pin: u64) needs { std.Unsafe } {
+    let addr = blood_esp32_target.pac.gpio_func_out_sel(g.base, pin)
+    write32(addr, blood_esp32_target.pac.GPIO_MANUAL_OUT_SEL)
+}
+
+/// Pure IO_MUX transform for a conservative C6 manual output:
+/// GPIO function 1, input and pulls disabled, 5 mA drive, sleep mux disabled.
+/// Unrelated sleep/filter bits are preserved by the read/modify/write caller.
+priv fn io_mux_output_value(current: u32) -> u32 {
+    let clear_mask: u32 = blood_esp32_target.pac.IO_MUX_SLP_SEL
+        | blood_esp32_target.pac.IO_MUX_FUN_WPD
+        | blood_esp32_target.pac.IO_MUX_FUN_WPU
+        | blood_esp32_target.pac.IO_MUX_FUN_IE
+        | blood_esp32_target.pac.IO_MUX_FUN_DRV_MASK
+        | blood_esp32_target.pac.IO_MUX_MCU_SEL_MASK
+    (current & ~clear_mask) | blood_esp32_target.pac.IO_MUX_MCU_SEL_GPIO
+}
+
+/// State-aware C6 manual-output configuration. First read the current enable
+/// bit and force a disabled manual-OEN route without changing OUT_SEL. Then
+/// switch IO_MUX/PIN while that route is disabled, preset the desired latch,
+/// install the full manual route with the same safe inversion, and enable only
+/// after configuration. The last route write normalizes inversion to zero.
+/// This covers all four manual enable/inversion states and stale peripheral
+/// OEN in the register model; analog glitch freedom still needs hardware
+/// validation. Pin >= 31 or a zero IO_MUX base returns false before any MMIO;
+/// other handle/state validation and pad-hold readback are outside the subset.
+pub fn Gpio.configure_output(g: Gpio, pin: u64, initial: GpioLevel) -> bool needs { std.Unsafe } {
+    if pin >= 31u64 || g.io_mux_base == 0u64 { return false }
+    let mask: u32 = 1u32 << pin.to_u32()
+    let was_enabled: bool = read32(g.base + blood_esp32_target.pac.GPIO_ENABLE) & mask != 0u32
+    let route_addr = blood_esp32_target.pac.gpio_func_out_sel(g.base, pin)
+    let current_route = read32(route_addr)
+    write32(route_addr, force_disabled_route(current_route, was_enabled))
+
+    // If a direct peripheral function owned the pad, this switch takes effect
+    // only after the disabled manual route is already in place.
+    let io_mux_addr = blood_esp32_target.pac.io_mux_gpio(g.io_mux_base, pin)
+    let current_io_mux = read32(io_mux_addr)
+    write32(io_mux_addr, io_mux_output_value(current_io_mux))
+    // PAD_DRIVER=0 (push-pull), interrupt/wakeup/sync fields all clear.
+    write32(blood_esp32_target.pac.gpio_pin_config(g.base, pin), 0u32)
+
+    match initial {
+        .Low => g.set_low(pin),
+        .High => g.set_high(pin),
+    }
+    write32(route_addr, configured_manual_route(was_enabled))
+    g.enable_output(pin)
+    // If inversion was needed to keep an initially-enabled pin disabled, this
+    // final write is the intentional output-enable edge with the new level.
+    g.route_manual_output(pin)
+    true
+}
+
+test "manual GPIO route includes the GPIO output-enable select" {
+    assert blood_esp32_target.pac.GPIO_MANUAL_OUT_SEL == 0x280u32
+    assert blood_esp32_target.pac.GPIO_MANUAL_OUT_SEL & blood_esp32_target.pac.GPIO_SIGNAL_OUT == 128u32
+    assert blood_esp32_target.pac.GPIO_MANUAL_OUT_SEL & blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_SEL != 0u32
+}
+
+test "manual OEN route algebra disables every enable/inversion state" {
+    // Pure route algebra only; this does not execute MMIO or model analog
+    // behavior, peripheral-OEN values, or direct IO_MUX ownership timing.
+    for was_enabled in [false, true] {
+        for inverted in [false, true] {
+            for manual in [false, true] {
+                let current: u32 = 0x80u32 | (1u32 << 8u32)
+                    | (if inverted { blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_INV_SEL } else { 0u32 })
+                    | (if manual { blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_SEL } else { 0u32 })
+                let forced = force_disabled_route(current, was_enabled)
+                assert forced & 0x1ffu32 == current & 0x1ffu32
+                assert forced & blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_SEL != 0u32
+                let forced_inverted: bool = forced & blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_INV_SEL != 0u32
+                // Manual output enable is enable XOR inversion; equality is off.
+                assert !(was_enabled != forced_inverted)
+
+                let configured = configured_manual_route(was_enabled)
+                assert configured & 0xffu32 == 128u32
+                assert configured & (1u32 << 8u32) == 0u32
+                let configured_inverted: bool = configured & blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_INV_SEL != 0u32
+                assert configured_inverted == was_enabled
+                // enable_output makes enable=true only after all configuration.
+                // Initially-enabled/inverted cases remain off until the last write.
+                let enabled_before_final: bool = true != configured_inverted
+                assert enabled_before_final == !was_enabled
+                let final_route = blood_esp32_target.pac.GPIO_MANUAL_OUT_SEL
+                assert final_route & blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_INV_SEL == 0u32
+                assert final_route & blood_esp32_target.pac.GPIO_FUNC_OUT_OEN_SEL != 0u32
+            }
+        }
+    }
+}
+
+test "IO_MUX output transform sets GPIO function and conservative pad fields" {
+    let current: u32 = blood_esp32_target.pac.IO_MUX_SLP_SEL
+        | blood_esp32_target.pac.IO_MUX_FUN_WPD
+        | blood_esp32_target.pac.IO_MUX_FUN_WPU
+        | blood_esp32_target.pac.IO_MUX_FUN_IE
+        | (2u32 << 10u32)
+        | (3u32 << 12u32)
+        | 1u32
+        | (1u32 << 15u32)
+    let expected: u32 = 1u32 | (1u32 << 15u32) | blood_esp32_target.pac.IO_MUX_MCU_SEL_GPIO
+    assert io_mux_output_value(current) == expected
+    assert io_mux_output_value(0x0800u32) == blood_esp32_target.pac.IO_MUX_MCU_SEL_GPIO
 }

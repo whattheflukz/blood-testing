@@ -2,7 +2,8 @@ namespace blood_esp32_core
 
 // Host-side ST7789 protocol decoder for controlled bit-banged firmware.
 // It consumes four-pin snapshots after emulator instructions, not target MMIO.
-// This is a protocol/pixel model only: it does not validate electrical timing,
+// This is a register-level protocol/pixel model only: it checks the GPIO
+// manual route but does not validate IO_MUX electrical behavior, timing,
 // initialization voltage settings, orientation, or physical panel behavior.
 
 @derive(Copy, Eq, Show)
@@ -17,6 +18,8 @@ pub enum St7789Error {
     PixelWithoutWindow,
     MemoryWriteOverflow,
 }
+
+pub const ST7789_MANUAL_ROUTE: u32 = 0x280u32
 
 @derive(Copy)
 pub struct St7789Config {
@@ -95,6 +98,9 @@ pub struct St7789 {
     current_x: u16,
     current_y: u16,
     ramwr_active: bool,
+    /// Deferred reason for rejecting pixel data when RAMWR has no valid
+    /// RGB565 window. An empty RAMWR is legal in the vendor init sequence.
+    ramwr_error: Option<St7789Error>,
     ramwr_saturated: bool,
     ramwr_high_valid: bool,
     ramwr_high: u8,
@@ -132,6 +138,7 @@ pub fn St7789.new(config: St7789Config) -> St7789 {
         current_x: 0u16,
         current_y: 0u16,
         ramwr_active: false,
+        ramwr_error: .None,
         ramwr_saturated: false,
         ramwr_high_valid: false,
         ramwr_high: 0u8,
@@ -150,9 +157,13 @@ priv fn St7789.record_error(mut d: St7789, error: St7789Error) {
     }
 }
 
-priv fn St7789.all_enabled(d: St7789, pins: St7789Pins) -> bool {
+priv fn St7789.all_routed(d: St7789, pins: St7789Pins) -> bool {
     let _ = d
     pins.mosi.output_enable && pins.sclk.output_enable && pins.cs.output_enable && pins.dc.output_enable
+        && pins.mosi.func_sel == ST7789_MANUAL_ROUTE
+        && pins.sclk.func_sel == ST7789_MANUAL_ROUTE
+        && pins.cs.func_sel == ST7789_MANUAL_ROUTE
+        && pins.dc.func_sel == ST7789_MANUAL_ROUTE
 }
 
 priv fn be16_at(bytes: [u8; 4], index: u64) -> u16 {
@@ -192,6 +203,7 @@ priv fn St7789.finish_command_boundary(mut d: St7789) {
 priv fn St7789.begin_command(mut d: St7789, value: u8) {
     d.finish_command_boundary()
     d.ramwr_active = false
+    d.ramwr_error = .None
     d.ramwr_saturated = false
     d.ramwr_high_valid = false
     match value {
@@ -215,8 +227,12 @@ priv fn St7789.begin_command(mut d: St7789, value: u8) {
         },
         0x2cu8 => {
             d.last_command = .Ramwr
-            if !d.window_valid() || d.color_mode != 0x55u8 {
-                d.record_error(if d.color_mode != 0x55u8 { .UnsupportedColorMode } else { .PixelWithoutWindow })
+            // The vendor panel_init emits an empty RAMWR before any window is
+            // declared. That is legal; only subsequent pixel data is an error.
+            if d.color_mode != 0x55u8 {
+                d.ramwr_error = .Some(.UnsupportedColorMode)
+            } else if !d.window_valid() {
+                d.ramwr_error = .Some(.PixelWithoutWindow)
             } else {
                 d.current_x = d.x_start
                 d.current_y = d.y_start
@@ -259,7 +275,7 @@ priv fn St7789.pixel_byte(mut d: St7789, value: u8) {
         return
     }
     if !d.ramwr_active {
-        d.record_error(.PixelWithoutWindow)
+        d.record_error(d.ramwr_error ?? .PixelWithoutWindow)
         return
     }
     if !d.ramwr_high_valid {
@@ -363,7 +379,7 @@ pub fn St7789.observe_pins(mut d: St7789, pins: St7789Pins, instruction: u64) ->
         d.bit_count = 0u8
         d.shift = 0u8
     }
-    if !sclk_rising || cs || !d.all_enabled(pins) { return .None }
+    if !sclk_rising || cs || !d.all_routed(pins) { return .None }
 
     if d.bit_count == 0u8 {
         d.byte_dc = dc
@@ -423,13 +439,17 @@ priv fn test_config() -> St7789Config {
     }
 }
 
-priv fn test_pin(level: bool) -> GpioPinState {
+priv fn test_pin_route(level: bool, route: u32) -> GpioPinState {
     GpioPinState {
         output_level: level,
         output_enable: true,
-        func_sel: 0x280u32,
+        func_sel: route,
         input_level: false,
     }
+}
+
+priv fn test_pin(level: bool) -> GpioPinState {
+    test_pin_route(level, ST7789_MANUAL_ROUTE)
 }
 
 priv fn test_pins(mosi: bool, sclk: bool, cs: bool, dc: bool) -> St7789Pins {
@@ -439,6 +459,27 @@ priv fn test_pins(mosi: bool, sclk: bool, cs: bool, dc: bool) -> St7789Pins {
         cs: test_pin(cs),
         dc: test_pin(dc),
     }
+}
+
+priv fn test_pins_bad_route(index: u64, mosi: bool, sclk: bool, cs: bool, dc: bool) -> St7789Pins {
+    let good_mosi = test_pin(mosi)
+    let good_sclk = test_pin(sclk)
+    let good_cs = test_pin(cs)
+    let good_dc = test_pin(dc)
+    let bad_mosi = test_pin_route(mosi, 0u32)
+    let bad_sclk = test_pin_route(sclk, 0u32)
+    let bad_cs = test_pin_route(cs, 0u32)
+    let bad_dc = test_pin_route(dc, 0u32)
+    if index == 0u64 {
+        return St7789Pins { mosi: bad_mosi, sclk: good_sclk, cs: good_cs, dc: good_dc }
+    }
+    if index == 1u64 {
+        return St7789Pins { mosi: good_mosi, sclk: bad_sclk, cs: good_cs, dc: good_dc }
+    }
+    if index == 2u64 {
+        return St7789Pins { mosi: good_mosi, sclk: good_sclk, cs: bad_cs, dc: good_dc }
+    }
+    St7789Pins { mosi: good_mosi, sclk: good_sclk, cs: good_cs, dc: bad_dc }
 }
 
 /// Sends one byte with independent low/high snapshots and then deselects CS.
@@ -480,6 +521,22 @@ test "st7789 decoder samples MSB first and tags command versus data" {
     assert bytes[0].value == 0xa5u8 && !bytes[0].is_data
     assert bytes[1].value == 0x3cu8 && bytes[1].is_data
     assert d.snapshot().protocol_error is .None
+}
+
+test "st7789 decoder rejects a full byte when any bus route is wrong" {
+    for bad_index in 0..4u64 {
+        let d = St7789.new(test_config())
+        let bytes = Vec.new<DecodedByte>()
+        let _ = d.observe_pins(test_pins(false, false, true, false), 0u64)
+        for bit in 0..8u64 {
+            let level: bool = bit < 4u64
+            let _ = d.observe_pins(test_pins_bad_route(bad_index, level, false, false, false), 1u64 + bit * 2u64)
+            let decoded = d.observe_pins(test_pins_bad_route(bad_index, level, true, false, false), 2u64 + bit * 2u64)
+            if decoded is .Some(b) { bytes.push(b) }
+        }
+        assert bytes.len() == 0u64
+        assert d.snapshot().pixels_written == 0u64
+    }
 }
 
 test "st7789 decoder ignores clocks while CS is high" {
@@ -528,6 +585,20 @@ test "st7789 decoder rejects DC changes in the middle of a byte" {
     let _ = d.observe_pins(test_pins(false, false, false, true), 3u64)
     let _ = d.observe_pins(test_pins(false, true, false, true), 4u64)
     assert d.snapshot().protocol_error == .Some(.DataCommandChangedMidByte)
+}
+
+test "st7789 decoder accepts the vendor empty RAMWR before a window" {
+    let d = St7789.new(test_config())
+    let bytes = Vec.new<DecodedByte>()
+    let (d, bytes) = test_command(move d, move bytes, 0x2cu8, [])
+    assert d.snapshot().protocol_error is .None
+    let (d, bytes) = test_command(move d, move bytes, 0x36u8, [0x48u8])
+    let (d, bytes) = test_command(move d, move bytes, 0x29u8, [])
+    let snapshot = d.snapshot()
+    assert snapshot.protocol_error is .None
+    assert snapshot.madctl == 0x48u8
+    assert snapshot.display_on
+    assert snapshot.pixels_written == 0u64
 }
 
 test "st7789 decoder rejects pixels without a valid RGB565 window" {

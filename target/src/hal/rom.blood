@@ -1,0 +1,39 @@
+namespace blood_esp32_target.hal.rom
+
+// Indirect calls to the ESP32-C6 mask-ROM services used by the LCD slice.
+// The linker supplies the absolute addresses from esp-rom-sys's C6 ROM script.
+// No ROM implementation is duplicated in project source. Providing C6Rom
+// requires the Blood-prescribed nested form: an outer `provide { std.Unsafe }`
+// around an inner `provide { C6Rom }`; the wrappers themselves need only C6Rom.
+
+pub extern service C6Rom {
+    @c_symbol("ets_delay_us")
+    fn delay_us_addr() -> std.ffi.CFn<fn(u32)>;
+    @indirect fn delay_us_call(fp: u64, us: u32);
+
+    @c_symbol("ets_get_cpu_frequency")
+    fn get_cpu_frequency_addr() -> std.ffi.CFn<fn() -> u32>;
+    @indirect fn get_cpu_frequency_call(fp: u64) -> u32;
+
+    @c_symbol("ets_update_cpu_frequency")
+    fn update_cpu_frequency_addr() -> std.ffi.CFn<fn(u32)>;
+    @indirect fn update_cpu_frequency_call(fp: u64, mhz: u32);
+}
+
+/// Busy-wait for the requested number of microseconds using the ROM's
+/// calibrated CPU-tick value. The caller must initialize that value from the
+/// actual clock state before the first delay.
+pub fn delay_us(us: u32) needs { C6Rom } {
+    C6Rom.delay_us_call(std.ffi.CFn.raw(C6Rom.delay_us_addr()), us)
+}
+
+/// Returns the ROM-known CPU ticks per microsecond (MHz).
+pub fn get_cpu_frequency_mhz() -> u32 needs { C6Rom } {
+    C6Rom.get_cpu_frequency_call(std.ffi.CFn.raw(C6Rom.get_cpu_frequency_addr()))
+}
+
+/// Updates the ROM's CPU ticks-per-microsecond value after reviewing the
+/// actual PCR clock state. This is distinct from RTC slow/fast calibration.
+pub fn update_cpu_frequency_mhz(mhz: u32) needs { C6Rom } {
+    C6Rom.update_cpu_frequency_call(std.ffi.CFn.raw(C6Rom.update_cpu_frequency_addr()), mhz)
+}

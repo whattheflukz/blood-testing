@@ -1,0 +1,251 @@
+namespace blood_esp32_builder
+
+// Focused builder tests for the C6 raw ROM direct-boot format.  These tests
+// use only the builder, the existing core Machine API, and temporary build
+// directories; they do not use hardware, esptool, or Waveshare host files.
+
+priv fn format_test_config(chip: blood_esp32_builder.chip.Chip, out: str, format: BuildFormat) -> Config
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    fresh_directory(out)?
+    Config {
+        chip: chip,
+        target_dir: target_directory()?,
+        out_dir: out.clone(),
+        opt: "1",
+        entry_override: "",
+        format: format,
+    }
+}
+
+priv fn direct_boot_rejected(elf_path: str, bin_path: str, profile: blood_esp32_core.ChipProfile) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    try {
+        validate_direct_boot_artifacts(elf_path, bin_path, profile)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        _ => ?,
+    }
+}
+
+test "builder format defaults to RAM and direct-boot has a separate default output" {
+    provide { std.sys.Host } {
+        let ram = parse_args([])?
+        assert ram.format == .Ram
+        assert ram.out_dir == "../build/c3"
+        let c6_ram = parse_args(["--chip", "c6"])?
+        assert c6_ram.format == .Ram
+        assert c6_ram.out_dir == "../build/c6"
+        let direct = parse_args(["--chip", "c6", "--format", "direct-boot"])?
+        assert direct.format == .DirectBoot
+        assert direct.out_dir == "../build/c6/direct-boot"
+        let equals = parse_args(["--chip", "c6", "--format=direct-boot", "--out", "/tmp/explicit-direct"])?
+        assert equals.format == .DirectBoot
+        assert equals.out_dir == "/tmp/explicit-direct"
+        let explicit_ram = parse_args(["--chip", "c6", "--format", "ram"])?
+        assert explicit_ram.format == .Ram
+        assert explicit_ram.out_dir == "../build/c6"
+    }
+}
+
+test "builder rejects invalid and missing format values" {
+    provide { std.sys.Host } {
+        let invalid = try {
+            let _ = parse_args(["--chip", "c6", "--format", "esp-image"])?
+            false
+        } catch {
+            std.Malformed { .. } => true
+        }
+        assert invalid
+        let missing = try {
+            let _ = parse_args(["--chip", "c6", "--format"])?
+            false
+        } catch {
+            std.Malformed { .. } => true
+        }
+        assert missing
+    }
+}
+
+test "builder rejects direct-boot for C3 during parsing and Config validation" {
+    provide { std.sys.Host } {
+        let parse_rejected = try {
+            let _ = parse_args(["--chip", "c3", "--format", "direct-boot"])?
+            false
+        } catch {
+            std.Malformed { .. } => true
+        }
+        assert parse_rejected
+        let cfg = format_test_config(blood_esp32_builder.chip.Chip.C3, "/tmp/blood-esp32-direct-boot-acceptance/c3-rejected", .DirectBoot)?
+        let build_rejected = try {
+            let _ = build(cfg)?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            _ => ?,
+        }
+        assert build_rejected
+    }
+}
+
+test "direct-boot linker rendering and entry stub preserve the raw boot contract" {
+    provide { std.sys.Host } {
+        let profile = blood_esp32_builder.linker.profile_for(blood_esp32_builder.chip.Chip.C6)
+        let template = read_linker_template(blood_esp32_builder.chip.Chip.C6, .DirectBoot)?
+        let rendered = blood_esp32_builder.linker.render(template, profile)
+        assert rendered.contains("ENTRY(_esp_bootloader_entry)")
+        assert rendered.contains("EXTERN(_esp_bootloader_entry)")
+        assert rendered.contains("KEEP(*(.direct_boot.entry))")
+        assert rendered.contains("LONG(0xaedb041d)")
+        assert rendered.contains("AT(ADDR(.bss))")
+        assert rendered.contains("_data_load = LOADADDR(.data)")
+        assert rendered.contains("ASSERT(_esp_bootloader_entry == ORIGIN(FLASH) + 8")
+        assert rendered.contains("0x0000000042000000")
+        assert rendered.contains("0x0000000001000000")
+        assert !rendered.contains("__FLASH_BASE__")
+        assert !rendered.contains("__FLASH_SIZE__")
+        let stub = blood_esp32_builder.linker.direct_boot_entry_stub()
+        assert stub.contains(".section .direct_boot.entry")
+        assert stub.contains("_esp_bootloader_entry:")
+        assert stub.contains("la sp, _stack_top")
+        assert stub.contains("la t0, _blood_reset")
+        assert stub.contains("jr t0")
+        assert !stub.contains("fence")
+    }
+}
+
+test "direct-boot builder validates actual ELF and raw artifact structure" {
+    provide { std.sys.Host } {
+        let out = "/tmp/blood-esp32-direct-boot-acceptance/artifact"
+        let cfg = format_test_config(blood_esp32_builder.chip.Chip.C6, out, .DirectBoot)?
+        assert build(cfg)? == 0u8
+        let elf = "$out/firmware.elf"
+        let bin = "$out/firmware.bin"
+        let profile = blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C6)
+        validate_direct_boot_artifacts(elf, bin, profile)?
+        let image = std.sys.Fs.read(bin)?
+        assert image.len() >= 12u64
+        assert image.len() <= profile.flash_size
+        assert direct_boot_word_le(image.view_of(), 0u64) == blood_esp32_core.DIRECT_BOOT_MAGIC
+        assert direct_boot_word_le(image.view_of(), 4u64) == blood_esp32_core.DIRECT_BOOT_MAGIC
+        let symbols = direct_boot_defined_symbols(elf)?
+        assert direct_boot_symbol(symbols, "_esp_bootloader_entry")? == profile.flash_base + 8u32
+        assert direct_boot_symbol(symbols, "_data_start")? == profile.regions.data_base
+        assert direct_boot_symbol(symbols, "_data_load")? >= profile.flash_base
+        let sections = direct_boot_readelf(elf, "-S")?
+        let (_, _, bss_type) = direct_boot_section(sections, ".bss")?
+        assert bss_type == "NOBITS"
+        let script = std.sys.Fs.read_text("$out/link.ld")?
+        assert script.contains("KEEP(*(.direct_boot.entry))")
+        assert script.contains("AT(ADDR(.bss))")
+    }
+}
+
+test "direct-boot validator rejects entry text gap and appended-byte corruption" {
+    provide { std.sys.Host } {
+        let out = "/tmp/blood-esp32-direct-boot-acceptance/corruption"
+        let cfg = format_test_config(blood_esp32_builder.chip.Chip.C6, out, .DirectBoot)?
+        assert build(cfg)? == 0u8
+        let elf = "$out/firmware.elf"
+        let bin = "$out/firmware.bin"
+        let profile = blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C6)
+        let original = std.sys.Fs.read(bin)?
+        let sections = direct_boot_readelf(elf, "-S")?
+        let (header_address, header_size, _) = direct_boot_section(sections, ".direct_boot.header")?
+        let (text_address, _, _) = direct_boot_section(sections, ".text")?
+        let text_offset: u64 = text_address.to_u64() - profile.flash_base.to_u64()
+        let gap_offset: u64 = header_address.to_u64() - profile.flash_base.to_u64() + header_size.to_u64()
+        assert gap_offset < text_offset // fixture must exercise a real gap
+
+        let entry_bad = original.clone()
+        entry_bad[8u64] = entry_bad[8u64] ^ 0xffu8
+        std.sys.Fs.write("$out/entry-bad.bin", entry_bad)?
+        assert direct_boot_rejected(elf, "$out/entry-bad.bin", profile)?
+
+        let text_bad = original.clone()
+        text_bad[text_offset] = text_bad[text_offset] ^ 0x01u8
+        std.sys.Fs.write("$out/text-bad.bin", text_bad)?
+        assert direct_boot_rejected(elf, "$out/text-bad.bin", profile)?
+
+        let gap_bad = original.clone()
+        assert gap_bad[gap_offset] == 0xffu8
+        gap_bad[gap_offset] = 0u8
+        std.sys.Fs.write("$out/gap-bad.bin", gap_bad)?
+        assert direct_boot_rejected(elf, "$out/gap-bad.bin", profile)?
+
+        let appended = original.clone()
+        appended.push(0xffu8) // gap fill alone must not make extra length valid
+        std.sys.Fs.write("$out/appended.bin", appended)?
+        assert direct_boot_rejected(elf, "$out/appended.bin", profile)?
+    }
+}
+
+test "direct-boot hex parser rejects values above u32" {
+    assert direct_boot_parse_hex("ffffffff")? == 0xffff_ffffu32
+    let overflow: bool = try {
+        let _ = direct_boot_parse_hex("100000000")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert overflow
+}
+
+/// Executes a raw image through Machine.load_direct_boot_and_reset, which is
+/// the existing core direct_boot_load/Machine path.  The blinky is infinite,
+/// so the instruction limit is an expected termination condition for this test.
+priv fn execute_direct_boot_for_test(bin_path: str, max_instructions: u64) -> (bool, u64, Vec<u8>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, blood_esp32_core.DirectBootError, blood_esp32_core.AccessFault, blood_esp32_core.CpuError }
+{
+    let data = std.sys.Fs.read(bin_path)?
+    let profile = blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C6)
+    let machine = blood_esp32_core.Machine.new(profile, 0u32)
+    let loaded = machine.load_direct_boot_and_reset(data.view_of())?
+    assert loaded.entry == profile.flash_base + blood_esp32_core.DIRECT_BOOT_ENTRY_OFFSET
+    assert loaded.bytes_loaded == data.len()
+    let i: u64 = 0u64
+    while i < max_instructions {
+        if machine.is_halted() { break }
+        let _ = machine.step_once()?
+        i = i + 1u64
+    }
+    (machine.is_halted(), machine.instructions_executed(), machine.take_uart_out())
+}
+
+test "direct-boot and RAM C6 blinky produce the same UART greeting prefix" {
+    provide { std.sys.Host } {
+        let direct_out = "/tmp/blood-esp32-direct-boot-acceptance/e2e-direct"
+        let ram_out = "/tmp/blood-esp32-direct-boot-acceptance/e2e-ram"
+        let direct_cfg = format_test_config(blood_esp32_builder.chip.Chip.C6, direct_out, .DirectBoot)?
+        let ram_cfg = format_test_config(blood_esp32_builder.chip.Chip.C6, ram_out, .Ram)?
+        assert build(direct_cfg)? == 0u8
+        assert build(ram_cfg)? == 0u8
+        let (direct_clean, direct_instructions, direct_uart) = execute_direct_boot_for_test("$direct_out/firmware.bin", 20_000u64)?
+        let (ram_clean, _, ram_instructions, ram_uart) = execute_elf(blood_esp32_core.Chip.C6, "$ram_out/firmware.elf", false, 20_000u64)?
+        // Also exercise the shipped RAM ELF consumed by the existing gates,
+        // rather than comparing only with a newly generated reference.
+        let shipped_ram = read_shipped_elf(blood_esp32_builder.chip.Chip.C6, "")?
+        let (shipped_clean, _, shipped_instructions, shipped_uart) = execute_shipped_elf(blood_esp32_core.Chip.C6, shipped_ram, 20_000u64)?
+        // Both demos are infinite.  Entry stub instruction counts are allowed
+        // to differ; only the required greeting prefix is compared.
+        assert !direct_clean
+        assert !ram_clean
+        assert !shipped_clean
+        assert direct_instructions > 0u64
+        assert ram_instructions > 0u64
+        assert shipped_instructions > 0u64
+        let greeting = std.bytes.of_str("hello from Blood on ESP32-C6\nLED ON\n")
+        assert direct_uart.len() >= greeting.len()
+        assert ram_uart.len() >= greeting.len()
+        assert shipped_uart.len() >= greeting.len()
+        for i in 0..greeting.len() {
+            assert direct_uart[i] == greeting[i]
+            assert direct_uart[i] == ram_uart[i]
+            assert direct_uart[i] == shipped_uart[i]
+        }
+    }
+}

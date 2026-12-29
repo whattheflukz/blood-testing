@@ -329,8 +329,8 @@ pub fn is_board_internal_gpio(gpio: u8) -> bool {
 
 /// True when the given GPIO is shared between the LCD and the TF card on
 /// the same SPI bus (MOSI GPIO6 and SCLK GPIO7). The two devices have
-/// separate chip selects (LCD CS GPIO14, TF CS GPIO4), so exactly one device
-/// must be selected at a time.
+/// separate chip selects (LCD CS GPIO14, TF CS GPIO4), so at most one device
+/// may be selected at a time; both may be deselected.
 pub fn is_shared_lcd_tf_spi_gpio(gpio: u8) -> bool {
     gpio == LCD_MOSI_GPIO || gpio == LCD_SCLK_GPIO
 }
@@ -612,7 +612,7 @@ test "LCD and TF share SPI bus pins but have separate chip selects" {
     assert is_shared_lcd_tf_spi_gpio(LCD_SCLK_GPIO)
     assert is_shared_lcd_tf_spi_gpio(TF_MOSI_GPIO)
     assert is_shared_lcd_tf_spi_gpio(TF_SCLK_GPIO)
-    // Chip selects are separate so exactly one device can be selected.
+    // Chip selects are separate so at most one device may be selected.
     assert TF_CS_GPIO != LCD_CS_GPIO
     assert TF_CS_GPIO == 4u8
     assert LCD_CS_GPIO == 14u8

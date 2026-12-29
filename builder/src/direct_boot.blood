@@ -1,0 +1,386 @@
+namespace blood_esp32_builder
+
+// Validation for the raw ESP32-C6 ROM direct-boot artifacts.  The emulator's
+// RAM ELF loader is intentionally not used here: a direct-boot ELF has flash
+// XIP addresses and a RAM data VMA, so its raw binary and LLVM metadata are
+// checked directly instead.
+
+priv fn direct_boot_require(condition: bool, message: str) -> ()
+    needs { std.sys.Stdio } fails { std.Malformed }
+{
+    if !condition {
+        std.sys.Stdio.eprintln("builder: direct-boot validation failed: $message")
+        fail std.Malformed { at: 0 }
+    }
+}
+
+/// Runs an LLVM inspection tool and returns stdout, while preserving stderr
+/// diagnostics on both success and failure.
+priv fn direct_boot_tool_stdout(cmd: std.sys.Command, what: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code }) || code != 0 {
+        std.sys.Stdio.eprintln("builder: $what failed: ${result.stderr}")
+        fail std.Malformed { at: 0 }
+    }
+    if !result.stderr.is_empty() {
+        std.sys.Stdio.eprintln("builder: $what stderr: ${result.stderr}")
+    }
+    result.stdout
+}
+
+priv fn direct_boot_readelf(elf_path: str, option: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    let cmd: std.sys.Command = std.sys.command("llvm-readelf")
+    std.sys.arg(mut cmd, option)
+    std.sys.arg(mut cmd, elf_path)
+    direct_boot_tool_stdout(cmd, "llvm-readelf")?
+}
+
+priv fn direct_boot_defined_symbols(elf_path: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    let cmd: std.sys.Command = std.sys.command("llvm-nm")
+    std.sys.arg(mut cmd, "--defined-only")
+    std.sys.arg(mut cmd, elf_path)
+    direct_boot_tool_stdout(cmd, "llvm-nm")?
+}
+
+/// Produces the required raw image with the installed LLVM objcopy.  The
+/// linker gives every file-backed loadable section a flash-based LMA (BSS is
+/// NOLOAD), so no VMA-sized leading gap is introduced.
+priv fn direct_boot_objcopy(elf_path: str, bin_path: str) -> ()
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    let cmd: std.sys.Command = std.sys.command("llvm-objcopy")
+    std.sys.arg(mut cmd, "-O")
+    std.sys.arg(mut cmd, "binary")
+    std.sys.arg(mut cmd, "--gap-fill")
+    std.sys.arg(mut cmd, "0xff")
+    std.sys.arg(mut cmd, elf_path)
+    std.sys.arg(mut cmd, bin_path)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code }) || code != 0 {
+        std.sys.Stdio.eprintln("builder: llvm-objcopy failed: ${result.stderr}")
+        fail std.Malformed { at: 0 }
+    }
+    if !result.stdout.is_empty() {
+        std.sys.Stdio.eprintln("builder: llvm-objcopy stdout: ${result.stdout}")
+    }
+    if !result.stderr.is_empty() {
+        std.sys.Stdio.eprintln("builder: llvm-objcopy stderr: ${result.stderr}")
+    }
+}
+
+/// Splits the whitespace in LLVM's human-readable output without relying on
+/// a fixed number of spaces between columns.
+priv fn direct_boot_words(line: str) -> Vec<str> {
+    let words: Vec<str> = Vec.new()
+    for part in line.trim().split(" ") {
+        if !part.is_empty() { words.push(part.clone()) }
+    }
+    words
+}
+
+/// Parses the hexadecimal addresses printed by llvm-nm/llvm-readelf.
+priv fn direct_boot_parse_hex(text: str) -> u32 fails { std.Malformed } {
+    let start: u64 = if text.starts_with("0x") { 2u64 } else { 0u64 }
+    if start >= text.len() { fail std.Malformed { at: 0 } }
+    let value: u32 = 0u32
+    for i in start..text.len() {
+        let b = text.byte(i)
+        let digit: u32 = if b >= b"0"[0] && b <= b"9"[0] {
+            (b - b"0"[0]).to_u32()
+        } else if b >= b"a"[0] && b <= b"f"[0] {
+            (b - b"a"[0] + 10u8).to_u32()
+        } else if b >= b"A"[0] && b <= b"F"[0] {
+            (b - b"A"[0] + 10u8).to_u32()
+        } else {
+            fail std.Malformed { at: i }
+        }
+        if value > 0x0fff_ffffu32 { fail std.Malformed { at: i } }
+        value = (value << 4u32) | digit
+    }
+    value
+}
+
+priv fn direct_boot_symbol(symbols: str, name: str) -> u32 fails { std.Malformed } {
+    for line in symbols.lines() {
+        let words = direct_boot_words(line)
+        if words.len() >= 3u64 && words[words.len() - 1u64] == name {
+            return direct_boot_parse_hex(words[0])?
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// Returns (VMA, size, type) for an allocated section in `llvm-readelf -S`.
+priv fn direct_boot_section(headers: str, name: str) -> (u32, u32, str) fails { std.Malformed } {
+    for line in headers.lines() {
+        let words = direct_boot_words(line)
+        for i in 0..words.len() {
+            if words[i] == name && i + 4u64 < words.len() {
+                let address = direct_boot_parse_hex(words[i + 2u64])?
+                let size = direct_boot_parse_hex(words[i + 4u64])?
+                return (address, size, words[i + 1u64].clone())
+            }
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// Returns (physical address, file size, memory size) for the LOAD segment
+/// whose virtual address is `vma` in `llvm-readelf -l` output.
+priv fn direct_boot_load_segment(headers: str, vma: u32) -> (u32, u32, u32) fails { std.Malformed } {
+    for line in headers.lines() {
+        let words = direct_boot_words(line)
+        if words.len() >= 6u64 && words[0] == "LOAD" {
+            let address = direct_boot_parse_hex(words[2])?
+            if address == vma {
+                let physical = direct_boot_parse_hex(words[3])?
+                let file_size = direct_boot_parse_hex(words[4])?
+                let memory_size = direct_boot_parse_hex(words[5])?
+                return (physical, file_size, memory_size)
+            }
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// File offset of a named section in `llvm-readelf -S` output.
+priv fn direct_boot_section_file_offset(headers: str, name: str) -> u32 fails { std.Malformed } {
+    for line in headers.lines() {
+        let words = direct_boot_words(line)
+        for i in 0..words.len() {
+            if words[i] == name && i + 4u64 < words.len() {
+                return direct_boot_parse_hex(words[i + 3u64])?
+            }
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// File offset of the LOAD segment whose virtual address is `vma`.
+priv fn direct_boot_load_file_offset(headers: str, vma: u32) -> u32 fails { std.Malformed } {
+    for line in headers.lines() {
+        let words = direct_boot_words(line)
+        if words.len() >= 6u64 && words[0] == "LOAD" {
+            let address = direct_boot_parse_hex(words[2])?
+            if address == vma { return direct_boot_parse_hex(words[1])? }
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn direct_boot_load_count(headers: str) -> u64 {
+    let count: u64 = 0u64
+    for line in headers.lines() {
+        let words = direct_boot_words(line)
+        if words.len() > 0u64 && words[0] == "LOAD" { count = count + 1u64 }
+    }
+    count
+}
+
+/// Names of allocated sections, using the flags column in readelf -S output.
+priv fn direct_boot_allocated_sections(headers: str) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    for line in headers.lines() {
+        let words = direct_boot_words(line)
+        for i in 0..words.len() {
+            if words[i].starts_with(".") && i + 6u64 < words.len() {
+                if words[i + 6u64].contains("A") { names.push(words[i].clone()) }
+                break
+            }
+        }
+    }
+    names
+}
+
+priv fn direct_boot_name_count(names: Vec<str>, expected: str) -> u64 {
+    let count: u64 = 0u64
+    for name in names {
+        if name == expected { count = count + 1u64 }
+    }
+    count
+}
+
+/// Compare one raw range with its ELF LOAD bytes, with checked bounds.
+priv fn direct_boot_check_bytes(elf: [u8], image: [u8], elf_offset: u64, raw_offset: u64, size: u64, what: str)
+    needs { std.sys.Stdio }
+    fails { std.Malformed }
+{
+    direct_boot_require(elf_offset + size <= elf.len() && raw_offset + size <= image.len(), "section/LOAD bytes lie outside an input artifact: $what")?
+    for i in 0..size {
+        direct_boot_require(elf[elf_offset + i] == image[raw_offset + i], "raw byte mismatch in $what at offset $i")?
+    }
+}
+
+/// Objcopy's gap-fill bytes are part of the raw image and must be exact too.
+priv fn direct_boot_check_gap(image: [u8], start: u64, end: u64, what: str)
+    needs { std.sys.Stdio }
+    fails { std.Malformed }
+{
+    direct_boot_require(start <= end && end <= image.len(), "invalid raw gap bounds: $what")?
+    for i in start..end {
+        direct_boot_require(image[i] == 0xffu8, "non-0xFF raw gap byte in $what at offset $i")?
+    }
+}
+
+priv fn direct_boot_elf_entry(header: str) -> u32 fails { std.Malformed } {
+    for line in header.lines() {
+        let words = direct_boot_words(line)
+        if words.len() >= 4u64 && words[0] == "Entry" && words[1] == "point" && words[2] == "address:" {
+            return direct_boot_parse_hex(words[words.len() - 1u64])?
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn direct_boot_word_le(data: [u8], offset: u64) -> u32 {
+    data[offset].to_u32()
+        | (data[offset + 1u64].to_u32() << 8u32)
+        | (data[offset + 2u64].to_u32() << 16u32)
+        | (data[offset + 3u64].to_u32() << 24u32)
+}
+
+/// Checks the actual linked ELF and raw image, independently of core.elf_load.
+/// In particular, this verifies the flash offset zero header, the offset-8
+/// entry, the data segment's flash LMA/RAM VMA split, and NOLOAD BSS.
+priv fn validate_direct_boot_artifacts(elf_path: str, bin_path: str, profile: blood_esp32_core.ChipProfile) -> ()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    direct_boot_require(profile.chip == blood_esp32_core.Chip.C6, "direct-boot requires the C6 profile")?
+    direct_boot_require(profile.flash_base == blood_esp32_core.C6_FLASH_BASE && profile.flash_size == blood_esp32_core.C6_FLASH_SIZE, "unexpected C6 flash window")?
+    let image = std.sys.Fs.read(bin_path)?
+    let elf_data = std.sys.Fs.read(elf_path)?
+    let image_size = image.len()
+    direct_boot_require(image_size >= 12u64, "raw image is shorter than two magic words plus an entry word")?
+    direct_boot_require(image_size <= blood_esp32_core.C6_FLASH_SIZE, "raw image exceeds the 16 MiB flash window")?
+    direct_boot_require(direct_boot_word_le(image.view_of(), 0u64) == blood_esp32_core.DIRECT_BOOT_MAGIC, "bad first magic word at bin offset 0")?
+    direct_boot_require(direct_boot_word_le(image.view_of(), 4u64) == blood_esp32_core.DIRECT_BOOT_MAGIC, "bad second magic word at bin offset 4")?
+
+    let section_headers = direct_boot_readelf(elf_path, "-S")?
+    let program_headers = direct_boot_readelf(elf_path, "-l")?
+    let elf_header = direct_boot_readelf(elf_path, "-h")?
+    let symbols = direct_boot_defined_symbols(elf_path)?
+
+    // Fail closed on any new allocated section or LOAD inventory. This keeps
+    // the byte-exhaustive checks below aligned with the linker contract.
+    let allocated = direct_boot_allocated_sections(section_headers)
+    direct_boot_require(allocated.len() == 5u64, "unexpected allocated section count")?
+    for expected in [".direct_boot.header", ".text", ".rodata", ".data", ".bss"] {
+        direct_boot_require(direct_boot_name_count(allocated, expected) == 1u64, "missing or duplicate allocated section: $expected")?
+    }
+    let entry = direct_boot_symbol(symbols, "_esp_bootloader_entry")?
+    direct_boot_require(entry == profile.flash_base + blood_esp32_core.DIRECT_BOOT_ENTRY_OFFSET, "entry symbol is not flash_base + 8")?
+    direct_boot_require(direct_boot_elf_entry(elf_header)? == entry, "ELF header entry differs from _esp_bootloader_entry")?
+
+    let (header_address, header_size, header_type) = direct_boot_section(section_headers, ".direct_boot.header")?
+    direct_boot_require(header_type == "PROGBITS" && header_address == profile.flash_base, "direct-boot header section is not at flash offset 0")?
+    direct_boot_require(header_size >= 12u32 && header_size.to_u64() <= image_size, "direct-boot header section is outside the raw image")?
+    direct_boot_require(entry - header_address == 8u32, "entry is not at offset 8 in its header section")?
+    let (header_physical, header_file_size, header_memory_size) = direct_boot_load_segment(program_headers, header_address)?
+    direct_boot_require(header_physical == header_address && header_file_size == header_size && header_memory_size == header_size, "header LOAD segment mismatch")?
+    let header_section_offset = direct_boot_section_file_offset(section_headers, ".direct_boot.header")?
+    let header_load_offset = direct_boot_load_file_offset(program_headers, header_address)?
+    direct_boot_require(header_section_offset == header_load_offset, "header section/LOAD file offsets disagree")?
+    direct_boot_check_bytes(elf_data.view_of(), image.view_of(), header_load_offset.to_u64(), header_address.to_u64() - profile.flash_base.to_u64(), header_size.to_u64(), "header and offset-8 entry")?
+
+    let (text_address, text_size, text_type) = direct_boot_section(section_headers, ".text")?
+    direct_boot_require(text_type == "PROGBITS" && text_size > 0u32, "missing executable text section")?
+    direct_boot_require(text_address.to_u64() >= header_address.to_u64() + header_size.to_u64(), "text overlaps the direct-boot header")?
+    direct_boot_require(text_address.to_u64() + text_size.to_u64() <= profile.flash_base.to_u64() + profile.flash_size, "text lies outside flash")?
+    let (text_physical, text_file_size, text_memory_size) = direct_boot_load_segment(program_headers, text_address)?
+    direct_boot_require(text_physical == text_address && text_file_size == text_size && text_memory_size == text_size, "text LOAD segment mismatch")?
+    let text_section_offset = direct_boot_section_file_offset(section_headers, ".text")?
+    let text_load_offset = direct_boot_load_file_offset(program_headers, text_address)?
+    direct_boot_require(text_section_offset == text_load_offset, "text section/LOAD file offsets disagree")?
+    direct_boot_check_bytes(elf_data.view_of(), image.view_of(), text_load_offset.to_u64(), text_address.to_u64() - profile.flash_base.to_u64(), text_size.to_u64(), "text")?
+
+    let (rodata_address, rodata_size, _) = direct_boot_section(section_headers, ".rodata")?
+    direct_boot_require(rodata_address.to_u64() >= text_address.to_u64() + text_size.to_u64(), "rodata overlaps text")?
+    direct_boot_require(rodata_address.to_u64() + rodata_size.to_u64() <= profile.flash_base.to_u64() + profile.flash_size, "rodata lies outside flash")?
+    if rodata_size > 0u32 {
+        let (rodata_physical, rodata_file_size, rodata_memory_size) = direct_boot_load_segment(program_headers, rodata_address)?
+        direct_boot_require(rodata_physical == rodata_address && rodata_file_size == rodata_size && rodata_memory_size == rodata_size, "rodata LOAD segment mismatch")?
+        let rodata_section_offset = direct_boot_section_file_offset(section_headers, ".rodata")?
+        let rodata_load_offset = direct_boot_load_file_offset(program_headers, rodata_address)?
+        direct_boot_require(rodata_section_offset == rodata_load_offset, "rodata section/LOAD file offsets disagree")?
+        direct_boot_check_bytes(elf_data.view_of(), image.view_of(), rodata_load_offset.to_u64(), rodata_address.to_u64() - profile.flash_base.to_u64(), rodata_size.to_u64(), "rodata")?
+    }
+
+    let data_start = direct_boot_symbol(symbols, "_data_start")?
+    let data_end = direct_boot_symbol(symbols, "_data_end")?
+    let data_load = direct_boot_symbol(symbols, "_data_load")?
+    direct_boot_require(data_end >= data_start, "data symbols are reversed")?
+    let data_size = (data_end - data_start).to_u64()
+    direct_boot_require(data_start == profile.regions.data_base, "data VMA is not the existing C6 RAM data region")?
+    direct_boot_require(data_start.to_u64() + data_size <= profile.ram_base.to_u64() + profile.ram_size, "data VMA lies outside RAM")?
+    direct_boot_require(data_load.to_u64() >= profile.flash_base.to_u64(), "data LMA is below the flash window")?
+    direct_boot_require(data_load.to_u64() + data_size <= profile.flash_base.to_u64() + profile.flash_size, "data LMA lies outside flash")?
+    direct_boot_require(data_load.to_u64() >= rodata_address.to_u64() + rodata_size.to_u64(), "data LMA overlaps read-only flash sections")?
+    let data_offset = data_load.to_u64() - profile.flash_base.to_u64()
+    direct_boot_require(data_offset + data_size <= image_size, "raw image does not contain the complete data LMA")?
+
+    let (data_address, data_section_size, data_type) = direct_boot_section(section_headers, ".data")?
+    direct_boot_require(data_type == "PROGBITS" && data_address == data_start && data_section_size.to_u64() == data_size, "data section and symbols disagree")?
+    let (data_physical, data_file_size, data_memory_size) = direct_boot_load_segment(program_headers, data_start)?
+    direct_boot_require(data_physical == data_load && data_file_size.to_u64() == data_size && data_memory_size.to_u64() == data_size, "data LOAD segment has the wrong flash LMA or size")?
+    let data_section_offset = direct_boot_section_file_offset(section_headers, ".data")?
+    let data_load_offset = direct_boot_load_file_offset(program_headers, data_start)?
+    direct_boot_require(data_section_offset == data_load_offset, "data section/LOAD file offsets disagree")?
+    direct_boot_check_bytes(elf_data.view_of(), image.view_of(), data_load_offset.to_u64(), data_offset, data_size, "data")?
+
+    // Every non-section byte is objcopy gap fill. Together with the section
+    // comparisons and exact end check below, this covers every raw byte.
+    let header_raw_end: u64 = header_address.to_u64() - profile.flash_base.to_u64() + header_size.to_u64()
+    let text_raw_start: u64 = text_address.to_u64() - profile.flash_base.to_u64()
+    let text_raw_end: u64 = text_raw_start + text_size.to_u64()
+    let rodata_raw_start: u64 = rodata_address.to_u64() - profile.flash_base.to_u64()
+    let rodata_raw_end: u64 = rodata_raw_start + rodata_size.to_u64()
+    let data_raw_end: u64 = data_offset + data_size
+    direct_boot_check_gap(image.view_of(), header_raw_end, text_raw_start, "header-to-text")?
+    direct_boot_check_gap(image.view_of(), text_raw_end, rodata_raw_start, "text-to-rodata")?
+    direct_boot_check_gap(image.view_of(), rodata_raw_end, data_offset, "rodata-to-data")?
+    direct_boot_check_gap(image.view_of(), data_raw_end, image_size, "data-to-image-end")?
+
+    let bss_start = direct_boot_symbol(symbols, "_bss_start")?
+    let bss_end = direct_boot_symbol(symbols, "_bss_end")?
+    direct_boot_require(bss_end >= bss_start, "BSS symbols are reversed")?
+    let bss_size = (bss_end - bss_start).to_u64()
+    let expected_load_count: u64 = 2u64 // header and text are always nonempty
+    if rodata_size > 0u32 { expected_load_count = expected_load_count + 1u64 }
+    if data_size > 0u64 { expected_load_count = expected_load_count + 1u64 }
+    if bss_size > 0u64 { expected_load_count = expected_load_count + 1u64 }
+    direct_boot_require(direct_boot_load_count(program_headers) == expected_load_count, "LOAD count differs from the nonempty section/BSS inventory")?
+    direct_boot_require(bss_start.to_u64() >= profile.ram_base.to_u64() && bss_start.to_u64() + bss_size <= profile.ram_base.to_u64() + profile.ram_size, "BSS lies outside RAM")?
+    let (bss_address, bss_section_size, bss_type) = direct_boot_section(section_headers, ".bss")?
+    direct_boot_require(bss_type == "NOBITS" && bss_address == bss_start && bss_section_size.to_u64() == bss_size, "BSS is not NOLOAD/NOBITS at its RAM VMA")?
+    let (bss_physical, bss_file_size, bss_memory_size) = direct_boot_load_segment(program_headers, bss_start)?
+    direct_boot_require(bss_physical == bss_start && bss_file_size == 0u32 && bss_memory_size.to_u64() == bss_size, "BSS LOAD segment is not NOLOAD at AT(ADDR(.bss))")?
+
+    // Preserve the two runtime state words in their respective sections and
+    // verify the initialized magic in the actual raw data image.
+    let magic_address = direct_boot_symbol(symbols, "_blood_runtime_magic")?
+    let tx_mask_address = direct_boot_symbol(symbols, "_blood_runtime_tx_mask")?
+    direct_boot_require(magic_address.to_u64() >= data_start.to_u64() && magic_address.to_u64() + 4u64 <= data_end.to_u64(), "runtime magic is outside .data")?
+    direct_boot_require(tx_mask_address.to_u64() >= bss_start.to_u64() && tx_mask_address.to_u64() + 4u64 <= bss_end.to_u64(), "runtime TX mask is outside .bss")?
+    let magic_offset = data_offset + (magic_address.to_u64() - data_start.to_u64())
+    direct_boot_require(magic_offset + 4u64 <= image_size, "runtime magic is outside the raw image")?
+    direct_boot_require(direct_boot_word_le(image.view_of(), magic_offset) == 0x4255_4c46u32, "runtime magic word is not preserved in the raw data image")?
+
+    direct_boot_require(direct_boot_symbol(symbols, "_data_lma_end")? == data_load + data_size.to_u32(), "data LMA end symbol mismatch")?
+    direct_boot_require(direct_boot_symbol(symbols, "_heap_start")? == profile.regions.heap_base, "heap start symbol mismatch")?
+    direct_boot_require(direct_boot_symbol(symbols, "_heap_end")? == profile.regions.heap_base + profile.regions.heap_size.to_u32(), "heap end symbol mismatch")?
+    direct_boot_require(direct_boot_symbol(symbols, "_stack_start")? == profile.regions.stack_base, "stack start symbol mismatch")?
+    direct_boot_require(direct_boot_symbol(symbols, "_stack_top")? == profile.stack_top, "stack top symbol mismatch")?
+    direct_boot_require(direct_boot_symbol(symbols, "_ram_start")? == profile.ram_base, "RAM start symbol mismatch")?
+    direct_boot_require(direct_boot_symbol(symbols, "_ram_end")? == profile.ram_base + profile.ram_size.to_u32(), "RAM end symbol mismatch")?
+    let flash_image_end = direct_boot_symbol(symbols, "_flash_image_end")?
+    direct_boot_require(flash_image_end >= profile.flash_base, "flash image end precedes flash base")?
+    let expected_image_size: u64 = flash_image_end.to_u64() - profile.flash_base.to_u64()
+    direct_boot_require(expected_image_size == image_size, "raw image length differs from _flash_image_end - flash_base")?
+    direct_boot_require(flash_image_end.to_u64() >= data_load.to_u64() + data_size, "flash image end precedes the data LMA end")?
+}

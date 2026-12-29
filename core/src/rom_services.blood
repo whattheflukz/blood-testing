@@ -1,0 +1,231 @@
+namespace blood_esp32_core
+
+// Synthetic C6 ROM-service instruction stubs for emulator acceptance tests.
+// Real firmware calls the three mask-ROM addresses below. Only those entry
+// words and the separate emulator-only stub page are executable; every other
+// real ROM address remains unmapped. The stubs record requests, no real time
+// elapses, and no ROM implementation or initial calibration is claimed.
+
+pub const C6_ETS_DELAY_US: u32 = 0x4000_0040u32
+pub const C6_ETS_GET_CPU_FREQUENCY: u32 = 0x4000_0044u32
+pub const C6_ETS_UPDATE_CPU_FREQUENCY: u32 = 0x4000_0048u32
+pub const ROM_SERVICE_PAGE_BASE: u32 = 0x4000_0000u32
+pub const ROM_SERVICE_PAGE_SIZE: u32 = 0x1000u32
+/// Emulator-only instruction page immediately after the documented C6
+/// DROM_MASK region (`0x4004ac00..0x40050000` in esp-idf's C6 memory map).
+/// The real entry JALs reach it within their signed 21-bit range. No target
+/// symbol points here and no real ROM function is impersonated.
+pub const EMU_ROM_STUB_PAGE_BASE: u32 = 0x4005_0000u32
+pub const EMU_ROM_STUB_PAGE_SIZE: u32 = 0x1000u32
+
+/// Synthetic MMIO page used only by the emulator stubs. It is not a C6
+/// peripheral address and must never be emitted as a target MMIO access.
+pub const EMU_ROM_MMIO_BASE: u32 = 0x7000_0000u32
+priv const EMU_DELAY_REQUEST: u32 = 0u32
+priv const EMU_FREQUENCY_VALUE: u32 = 4u32
+priv const EMU_UPDATE_REQUEST: u32 = 8u32
+priv const ROM_LOG_CAPACITY: u64 = 32u64
+
+priv const DELAY_STUB: u32 = 0x4005_0100u32
+priv const GET_FREQUENCY_STUB: u32 = 0x4005_0110u32
+priv const UPDATE_FREQUENCY_STUB: u32 = 0x4005_0120u32
+
+pub struct RomServices {
+    words: Map<u32, u32>,
+    frequency_mhz: u32,
+    delay_calls: Vec<u32>,
+    delay_call_count: u64,
+    delay_total_us: u64,
+    update_calls: Vec<u32>,
+    update_call_count: u64,
+}
+
+/// Encode `jal x0, offset` for the positive offsets used by the synthetic
+/// entry trampolines. All immediate fields are included for independent
+/// inspection; negative offsets are outside this model's scope.
+priv fn rom_jal_x0(offset: u32) -> u32 {
+    ((offset >> 20u32) & 1u32) << 31u32
+        | ((offset >> 1u32) & 0x03ffu32) << 21u32
+        | ((offset >> 11u32) & 1u32) << 20u32
+        | (offset & 0x000f_f000u32)
+        | 0x6fu32
+}
+
+priv fn RomServices.insert_word(mut r: RomServices, addr: u32, word: u32) {
+    r.words.insert(addr, word)
+}
+
+pub fn RomServices.new() -> RomServices {
+    let r = RomServices {
+        words: Map.new<u32, u32>(),
+        // Deterministic emulator default only. Firmware must update this from
+        // its reviewed clock-state calculation before relying on delays.
+        frequency_mhz: 40u32,
+        delay_calls: Vec.new<u32>(),
+        delay_call_count: 0u64,
+        delay_total_us: 0u64,
+        update_calls: Vec.new<u32>(),
+        update_call_count: 0u64,
+    }
+    // One JAL at each public ROM entry, reaching a shared stub without
+    // overlapping the four-byte-spaced ROM symbol addresses.
+    r.insert_word(C6_ETS_DELAY_US, rom_jal_x0(DELAY_STUB - C6_ETS_DELAY_US))
+    r.insert_word(C6_ETS_GET_CPU_FREQUENCY, rom_jal_x0(GET_FREQUENCY_STUB - C6_ETS_GET_CPU_FREQUENCY))
+    r.insert_word(C6_ETS_UPDATE_CPU_FREQUENCY, rom_jal_x0(UPDATE_FREQUENCY_STUB - C6_ETS_UPDATE_CPU_FREQUENCY))
+
+    // Common: lui t0, 0x70000; ret = jalr x0, 0(ra).
+    let lui: u32 = 0x7000_02b7u32
+    let ret: u32 = 0x0000_8067u32
+    // delay: sw a0, 0(t0)
+    r.insert_word(DELAY_STUB, lui)
+    r.insert_word(DELAY_STUB + 4u32, 0x00a2_a023u32)
+    r.insert_word(DELAY_STUB + 8u32, ret)
+    // get frequency: lw a0, 4(t0)
+    r.insert_word(GET_FREQUENCY_STUB, lui)
+    r.insert_word(GET_FREQUENCY_STUB + 4u32, 0x0042_a503u32)
+    r.insert_word(GET_FREQUENCY_STUB + 8u32, ret)
+    // update frequency: sw a0, 8(t0)
+    r.insert_word(UPDATE_FREQUENCY_STUB, lui)
+    r.insert_word(UPDATE_FREQUENCY_STUB + 4u32, 0x00a2_a423u32)
+    r.insert_word(UPDATE_FREQUENCY_STUB + 8u32, ret)
+    r
+}
+
+/// Read little-endian bytes from the exact modeled instruction words.
+/// Unknown addresses, including gaps between stubs, return `.None`.
+pub fn RomServices.read_instruction(r: RomServices, addr: u32, size: u32) -> Option<u32> {
+    if size != 1u32 && size != 2u32 && size != 4u32 { return .None }
+    if size > 1u32 && addr & (size - 1u32) != 0u32 { return .None }
+    let result: u32 = 0u32
+    for i in 0..size.to_u64() {
+        let current: u32 = addr + i.to_u32()
+        let word_addr: u32 = current & ~3u32
+        let .Some(word) = r.words.lookup(word_addr) else { return .None }
+        let byte_shift: u32 = (current & 3u32) * 8u32
+        let byte: u32 = (word >> byte_shift) & 0xffu32
+        result = result | (byte << (i.to_u32() * 8u32))
+    }
+    .Some(result)
+}
+
+pub fn RomServices.mmio_read(r: RomServices, addr: u32) -> Option<u32> {
+    if addr == EMU_ROM_MMIO_BASE + EMU_FREQUENCY_VALUE {
+        return .Some(r.frequency_mhz)
+    }
+    .None
+}
+
+/// Record a synthetic stub MMIO write. Delay history is bounded to 32 values
+/// while exact count/total continue, so an infinite firmware loop cannot grow
+/// host memory without bound.
+pub fn RomServices.mmio_write(mut r: RomServices, addr: u32, value: u32) -> bool {
+    if addr == EMU_ROM_MMIO_BASE + EMU_DELAY_REQUEST {
+        if r.delay_calls.len() < ROM_LOG_CAPACITY { r.delay_calls.push(value) }
+        r.delay_call_count = r.delay_call_count.wrapping_add(1u64)
+        r.delay_total_us = r.delay_total_us.wrapping_add(value.to_u64())
+        return true
+    }
+    if addr == EMU_ROM_MMIO_BASE + EMU_UPDATE_REQUEST {
+        r.frequency_mhz = value
+        if r.update_calls.len() < ROM_LOG_CAPACITY { r.update_calls.push(value) }
+        r.update_call_count = r.update_call_count.wrapping_add(1u64)
+        return true
+    }
+    false
+}
+
+pub fn RomServices.frequency_mhz(r: RomServices) -> u32 {
+    r.frequency_mhz
+}
+
+pub fn RomServices.delay_call_count(r: RomServices) -> u64 {
+    r.delay_call_count
+}
+
+pub fn RomServices.delay_total_us(r: RomServices) -> u64 {
+    r.delay_total_us
+}
+
+pub fn RomServices.delay_calls(r: RomServices) -> Vec<u32> {
+    r.delay_calls.clone()
+}
+
+pub fn RomServices.update_call_count(r: RomServices) -> u64 {
+    r.update_call_count
+}
+
+pub fn RomServices.update_calls(r: RomServices) -> Vec<u32> {
+    r.update_calls.clone()
+}
+
+// --- Tests ---
+
+test "ROM entry JAL encodings and instruction reads are exact" {
+    let r = RomServices.new()
+    assert rom_jal_x0(0xc0u32) == 0x0c00_006fu32
+    assert rom_jal_x0(0xccu32) == 0x0cc0_006fu32
+    assert rom_jal_x0(0xd8u32) == 0x0d80_006fu32
+    // Independent llvm-mc oracle for offsets 0x500c0/0x500cc/0x500d8.
+    assert r.read_instruction(C6_ETS_DELAY_US, 4u32) == .Some(0x0c05_006fu32)
+    assert r.read_instruction(C6_ETS_GET_CPU_FREQUENCY, 4u32) == .Some(0x0cc5_006fu32)
+    assert r.read_instruction(C6_ETS_UPDATE_CPU_FREQUENCY, 4u32) == .Some(0x0d85_006fu32)
+    assert r.read_instruction(C6_ETS_DELAY_US, 2u32) == .Some(0x006fu32)
+    assert r.read_instruction(C6_ETS_DELAY_US + 2u32, 2u32) == .Some(0x0c05u32)
+    assert r.read_instruction(C6_ETS_DELAY_US + 1u32, 1u32) == .Some(0x00u32)
+    assert r.read_instruction(DELAY_STUB, 4u32) == .Some(0x7000_02b7u32)
+    assert r.read_instruction(0x4000_0080u32, 4u32) is .None
+    // Former stub locations belonged to unrelated real ROM functions and
+    // must remain unmapped rather than executing a synthetic implementation.
+    assert r.read_instruction(0x4000_0100u32, 4u32) is .None
+    assert r.read_instruction(0x4000_0110u32, 4u32) is .None
+    assert r.read_instruction(0x4000_0120u32, 4u32) is .None
+    assert r.read_instruction(DELAY_STUB + 1u32, 4u32) is .None
+}
+
+test "synthetic delay stub executes and records without advancing time" {
+    let profile = ChipProfile.for_chip(Chip.C6)
+    let mmu = Mmu.new(profile)
+    let cpu = Cpu.new(C6_ETS_DELAY_US, profile.stack_top)
+    cpu.set_reg(10u32, 25u32)
+    for _ in 0..4u64 {
+        let _ = cpu.step(mut mmu, profile)?
+    }
+    assert cpu.pc() == 0xffff_fffeu32
+    assert mmu.rom_delay_call_count() == 1u64
+    assert mmu.rom_delay_total_us() == 25u64
+    assert mmu.rom_delay_calls() == [25u32]
+}
+
+test "synthetic frequency update and get stubs execute" {
+    let profile = ChipProfile.for_chip(Chip.C6)
+    let mmu = Mmu.new(profile)
+    let update = Cpu.new(C6_ETS_UPDATE_CPU_FREQUENCY, profile.stack_top)
+    update.set_reg(10u32, 80u32)
+    for _ in 0..4u64 {
+        let _ = update.step(mut mmu, profile)?
+    }
+    assert update.pc() == 0xffff_fffeu32
+    assert mmu.rom_frequency_mhz() == 80u32
+    assert mmu.rom_update_call_count() == 1u64
+    assert mmu.rom_update_calls() == [80u32]
+
+    let get = Cpu.new(C6_ETS_GET_CPU_FREQUENCY, profile.stack_top)
+    for _ in 0..4u64 {
+        let _ = get.step(mut mmu, profile)?
+    }
+    assert get.pc() == 0xffff_fffeu32
+    assert get.reg(10u32) == 80u32
+}
+
+test "ROM request history is bounded while count and total continue" {
+    let r = RomServices.new()
+    for i in 0..40u64 {
+        assert r.mmio_write(EMU_ROM_MMIO_BASE + EMU_DELAY_REQUEST, i.to_u32())
+    }
+    assert r.delay_call_count() == 40u64
+    assert r.delay_total_us() == 780u64
+    assert r.delay_calls().len() == ROM_LOG_CAPACITY
+    assert !r.mmio_write(EMU_ROM_MMIO_BASE + EMU_FREQUENCY_VALUE, 1u32)
+    assert r.mmio_read(EMU_ROM_MMIO_BASE + EMU_FREQUENCY_VALUE) == .Some(40u32)
+    assert r.mmio_read(EMU_ROM_MMIO_BASE) is .None
+}

@@ -1,0 +1,98 @@
+namespace blood_esp32_target.hal.timg
+
+// Allocation-free ESP32-C6 TIMG0 watchdog disable sequence.
+// This is the Blood MMIO counterpart of the emulator's core/src/timg.blood
+// model. It does not claim to model the ROM's complete handoff or a watchdog
+// counter; it only performs the register sequence needed by the new entry.
+
+pub const TIMG0_BASE: u64 = 0x6000_8000u64
+pub const WDTCONFIG0_OFFSET: u64 = 0x48u64
+pub const WDTWPROTECT_OFFSET: u64 = 0x64u64
+pub const WDT_UNLOCK_KEY: u32 = 0x50d8_3aa1u32
+pub const WDT_FLASHBOOT_MOD_EN: u32 = 1u32 << 14u32
+pub const WDT_CONF_UPDATE_EN: u32 = 1u32 << 22u32
+pub const WDT_EN: u32 = 1u32 << 31u32
+
+priv fn read32(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+priv fn write32(addr: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(value)
+}
+
+@derive(Copy)
+pub struct Timg0 {
+    base: u64,
+}
+
+pub fn Timg0.new(base: u64) -> Timg0 {
+    Timg0 { base: base }
+}
+
+/// Clear both ROM flash-boot mode and MWDT enable without accidentally
+/// committing a previously read commit-strobe bit in the same data write.
+pub fn Timg0.clear_enable_bits(config: u32) -> u32 {
+    config & ~(WDT_FLASHBOOT_MOD_EN | WDT_EN | WDT_CONF_UPDATE_EN)
+}
+
+/// Set conf_update_en while preserving every other configuration bit.
+pub fn Timg0.with_conf_update(config: u32) -> u32 {
+    config | WDT_CONF_UPDATE_EN
+}
+
+/// Clear both enable bits, request one asynchronous configuration commit,
+/// relock, and verify the enable/flashboot readback mask. Bit 22 is a
+/// writer-only commit strobe and is deliberately not required to read back as
+/// set. False is fail-closed; register readback is not proof of internal
+/// watchdog cessation on hardware.
+pub fn Timg0.disable_rom_watchdog_checked(t: Timg0) -> bool needs { std.Unsafe } {
+    write32(t.base + WDTWPROTECT_OFFSET, WDT_UNLOCK_KEY)
+    let config = read32(t.base + WDTCONFIG0_OFFSET)
+    write32(t.base + WDTCONFIG0_OFFSET, Timg0.clear_enable_bits(config))
+    let apply = read32(t.base + WDTCONFIG0_OFFSET)
+    write32(t.base + WDTCONFIG0_OFFSET, Timg0.with_conf_update(apply))
+    write32(t.base + WDTWPROTECT_OFFSET, 0u32)
+
+    let final = read32(t.base + WDTCONFIG0_OFFSET)
+    final & (WDT_FLASHBOOT_MOD_EN | WDT_EN) == 0u32
+}
+
+/// Compatibility wrapper for the pre-LCD USB fixture. New hardware-facing
+/// entries must call `disable_rom_watchdog_checked` and stop on false.
+pub fn Timg0.disable_rom_watchdog(t: Timg0) needs { std.Unsafe } {
+    let _ = t.disable_rom_watchdog_checked()
+}
+
+/// Disable and verify the C6 TIMG0 watchdog at its fixed peripheral base.
+pub fn disable_rom_watchdog_checked() -> bool needs { std.Unsafe } {
+    let timg = Timg0.new(TIMG0_BASE)
+    timg.disable_rom_watchdog_checked()
+}
+
+/// Best-effort compatibility wrapper; new entries must use the checked form.
+pub fn disable_rom_watchdog() needs { std.Unsafe } {
+    let _ = disable_rom_watchdog_checked()
+}
+
+test "timg target disable transform clears both enables before one commit" {
+    // Include a stale commit-strobe bit to prove the data write cannot commit
+    // accidentally; the following preserving RMW is the sole explicit commit.
+    let armed: u32 = 0x8040_4000u32 | 0x20u32
+    let cleared = Timg0.clear_enable_bits(armed)
+    assert cleared & WDT_FLASHBOOT_MOD_EN == 0u32
+    assert cleared & WDT_EN == 0u32
+    assert cleared & WDT_CONF_UPDATE_EN == 0u32
+    assert cleared & 0x20u32 != 0u32
+    let result = Timg0.with_conf_update(cleared)
+    assert result & WDT_CONF_UPDATE_EN != 0u32
+    assert result & 0x20u32 != 0u32
+    assert result & (WDT_FLASHBOOT_MOD_EN | WDT_EN) == 0u32
+}
+
+test "timg target register addresses" {
+    let timg = Timg0.new(TIMG0_BASE)
+    assert timg.base + WDTCONFIG0_OFFSET == 0x6000_8048u64
+    assert timg.base + WDTWPROTECT_OFFSET == 0x6000_8064u64
+    assert WDT_UNLOCK_KEY == 0x50d8_3aa1u32
+}

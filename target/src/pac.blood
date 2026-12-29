@@ -9,6 +9,7 @@ pub const UART_STATUS_TXFIFO_SHIFT: u32 = 16
 
 /// GPIO register offsets (from esp-pacs gpio register block).
 pub const GPIO_IN: u64 = 0x3c
+pub const GPIO_ENABLE: u64 = 0x20
 pub const GPIO_OUT_W1TS: u64 = 0x08
 pub const GPIO_OUT_W1TC: u64 = 0x0c
 pub const GPIO_ENABLE_W1TS: u64 = 0x24
@@ -17,6 +18,29 @@ pub const GPIO_FUNC_OUT_SEL_BASE: u64 = 0x554
 pub const GPIO_FUNC_OUT_SEL_STRIDE: u64 = 4
 /// GPIO output signal 128 (simple GPIO output path).
 pub const GPIO_SIGNAL_OUT: u32 = 128
+/// Select the GPIO enable register as the output-enable source (bit 9).
+/// Manual GPIO output requires both OUT_SEL=128 and OEN_SEL=1.
+pub const GPIO_FUNC_OUT_OEN_SEL: u32 = 1u32 << 9u32
+/// Inverting that enable would defeat a cleared GPIO_ENABLE bit.
+pub const GPIO_FUNC_OUT_OEN_INV_SEL: u32 = 1u32 << 10u32
+pub const GPIO_MANUAL_OUT_SEL: u32 = GPIO_SIGNAL_OUT | GPIO_FUNC_OUT_OEN_SEL
+pub const GPIO_ENABLE_W1TC: u64 = 0x28
+/// Per-pin configuration base; indexed by pin: base + pin * 4.
+pub const GPIO_PIN_CONFIG_BASE: u64 = 0x74
+pub const GPIO_PIN_CONFIG_STRIDE: u64 = 4
+pub const GPIO_PIN_PAD_DRIVER_OPEN_DRAIN: u32 = 1u32 << 2u32
+
+/// C6 IO_MUX base and per-pin register layout (GPIO0..30).
+pub const C6_IO_MUX_BASE: u64 = 0x6009_0000u64
+pub const IO_MUX_GPIO_BASE: u64 = 0x04
+pub const IO_MUX_GPIO_STRIDE: u64 = 4
+pub const IO_MUX_SLP_SEL: u32 = 1u32 << 1u32
+pub const IO_MUX_FUN_WPD: u32 = 1u32 << 7u32
+pub const IO_MUX_FUN_WPU: u32 = 1u32 << 8u32
+pub const IO_MUX_FUN_IE: u32 = 1u32 << 9u32
+pub const IO_MUX_FUN_DRV_MASK: u32 = 3u32 << 10u32
+pub const IO_MUX_MCU_SEL_MASK: u32 = 7u32 << 12u32
+pub const IO_MUX_MCU_SEL_GPIO: u32 = 1u32 << 12u32
 
 /// Compute a UART register address from the chip's UART0 base.
 pub fn uart_reg(base: u64, offset: u64) -> u64 {
@@ -31,4 +55,14 @@ pub fn gpio_reg(base: u64, offset: u64) -> u64 {
 /// Compute the GPIO FUNC_OUT_SEL register address for a pin.
 pub fn gpio_func_out_sel(base: u64, pin: u64) -> u64 {
     base + GPIO_FUNC_OUT_SEL_BASE + pin * GPIO_FUNC_OUT_SEL_STRIDE
+}
+
+/// Compute the GPIO PIN(n) configuration register address for a pin.
+pub fn gpio_pin_config(base: u64, pin: u64) -> u64 {
+    base + GPIO_PIN_CONFIG_BASE + pin * GPIO_PIN_CONFIG_STRIDE
+}
+
+/// Compute the C6 IO_MUX GPIO(n) register address for a pin.
+pub fn io_mux_gpio(base: u64, pin: u64) -> u64 {
+    base + IO_MUX_GPIO_BASE + pin * IO_MUX_GPIO_STRIDE
 }

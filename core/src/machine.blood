@@ -87,6 +87,21 @@ pub fn Machine.load_elf_and_reset(mut m: Machine, data: [u8]) -> ElfLoadResult f
     result
 }
 
+/// Loads a raw ESP32-C6 ROM direct-boot image into the machine's flash window
+/// and resets the CPU to the image entry (flash_base + 8) with the profile's
+/// stack top, mirroring `load_elf_and_reset`. The CPU reset and instruction
+/// count reset happen only after the loader's full preflight succeeds, so a
+/// failed load leaves the machine untouched. Existing peripheral state is
+/// preserved. Returns the load result.
+pub fn Machine.load_direct_boot_and_reset(mut m: Machine, data: [u8]) -> DirectBootResult
+    fails { DirectBootError, AccessFault }
+{
+    let result: DirectBootResult = direct_boot_load(mut m.mmu, data)?
+    m.cpu = Cpu.new(result.entry, m.profile.stack_top)
+    m.instruction_count = 0u64
+    result
+}
+
 /// Executes exactly one instruction, draining UART/GPIO outputs into internal
 /// buffers. Returns the step outcome with running/halted status and the total
 /// instruction count. If the machine is already halted, returns `.Halted`
@@ -222,6 +237,27 @@ pub fn Machine.gpio_pin_count(m: Machine) -> u32 {
     m.mmu.gpio_pin_count()
 }
 
+/// Aggregate GPIO output/output-enable bits and per-pin routing inspection.
+pub fn Machine.gpio_out(m: Machine) -> u32 {
+    m.mmu.gpio_out()
+}
+
+pub fn Machine.gpio_enable(m: Machine) -> u32 {
+    m.mmu.gpio_enable()
+}
+
+pub fn Machine.gpio_func_sel(m: Machine, pin: u32) -> u32 {
+    m.mmu.gpio_func_sel(pin)
+}
+
+pub fn Machine.gpio_pin_config(m: Machine, pin: u32) -> u32 {
+    m.mmu.gpio_pin_config(pin)
+}
+
+pub fn Machine.io_mux_pin_value(m: Machine, pin: u32) -> Option<u32> {
+    m.mmu.io_mux_pin_value(pin)
+}
+
 /// Injects one deterministic GPIO input level between instructions.
 pub fn Machine.set_gpio_input(mut m: Machine, pin: u32, high: bool) -> bool {
     m.mmu.set_gpio_input(pin, high)
@@ -240,6 +276,84 @@ pub fn Machine.inject_uart_rx(mut m: Machine, data: [u8]) -> bool {
 /// Current queued UART RX byte count.
 pub fn Machine.uart_rx_count(m: Machine) -> u32 {
     m.mmu.uart_rx_count()
+}
+
+pub fn Machine.timg_wdtconfig0(m: Machine) -> u32 {
+    m.mmu.timg_wdtconfig0()
+}
+
+pub fn Machine.timg_wdtwprotect(m: Machine) -> u32 {
+    m.mmu.timg_wdtwprotect()
+}
+
+pub fn Machine.timg_write_protected(m: Machine) -> bool {
+    m.mmu.timg_write_protected()
+}
+
+/// Bounded TIMG0 write journal and exact total for integration inspection.
+pub fn Machine.timg_write_count(m: Machine) -> u64 {
+    m.mmu.timg_write_count()
+}
+
+pub fn Machine.timg_writes(m: Machine) -> Vec<TimgWrite> {
+    m.mmu.timg_writes()
+}
+
+/// Explicitly model a ROM-armed watchdog handoff; never implicit in reset or
+/// direct-boot loading. The new target clears both armed bits regardless.
+pub fn Machine.arm_rom_watchdog(mut m: Machine) {
+    m.mmu.arm_rom_watchdog()
+}
+
+/// CPU-clock PCR inspection and explicit integration-test injection.
+pub fn Machine.pcr_sysclk_conf(m: Machine) -> u32 {
+    m.mmu.pcr_sysclk_conf()
+}
+
+pub fn Machine.pcr_cpu_freq_conf(m: Machine) -> u32 {
+    m.mmu.pcr_cpu_freq_conf()
+}
+
+pub fn Machine.pcr_freq_query_0(m: Machine) -> u32 {
+    m.mmu.pcr_freq_query_0()
+}
+
+pub fn Machine.pcr_read_count(m: Machine) -> u64 {
+    m.mmu.pcr_read_count()
+}
+
+pub fn Machine.pcr_read_mask(m: Machine) -> u32 {
+    m.mmu.pcr_read_mask()
+}
+
+pub fn Machine.set_pcr_cpu_registers_for_test(mut m: Machine, sysclk: u32, cpu_conf: u32, query: u32) {
+    m.mmu.set_pcr_cpu_registers_for_test(sysclk, cpu_conf, query)
+}
+
+/// Synthetic ROM-service inspection for direct-boot acceptance tests. These
+/// observe emulator requests only; they do not model real elapsed time.
+pub fn Machine.rom_frequency_mhz(m: Machine) -> u32 {
+    m.mmu.rom_frequency_mhz()
+}
+
+pub fn Machine.rom_delay_call_count(m: Machine) -> u64 {
+    m.mmu.rom_delay_call_count()
+}
+
+pub fn Machine.rom_delay_total_us(m: Machine) -> u64 {
+    m.mmu.rom_delay_total_us()
+}
+
+pub fn Machine.rom_delay_calls(m: Machine) -> Vec<u32> {
+    m.mmu.rom_delay_calls()
+}
+
+pub fn Machine.rom_update_call_count(m: Machine) -> u64 {
+    m.mmu.rom_update_call_count()
+}
+
+pub fn Machine.rom_update_calls(m: Machine) -> Vec<u32> {
+    m.mmu.rom_update_calls()
 }
 
 /// Loads raw code bytes at `addr` into the machine's MMU (for tests).
@@ -610,4 +724,69 @@ test "run preserves instruction limit via step_once path" {
     assert is_limit
     // The machine executed exactly 5 instructions before the limit check.
     assert machine.instructions_executed() == 5u64
+}
+
+// --- Direct-boot tests ---
+
+/// Builds a minimal valid C6 raw direct-boot image: magic twice, then
+/// `addi a0, x0, 42; ret` at flash offset 8.
+priv fn setup_direct_boot_image() -> Vec<u8> {
+    let addi_a0: u32 = (42u32 << 20u32) | (0u32 << 15u32) | (0u32 << 12u32) | (10u32 << 7u32) | 0x13u32
+    let ret: u32 = (0u32 << 20u32) | (1u32 << 15u32) | (0u32 << 12u32) | (0u32 << 7u32) | 0x67u32
+    let words: [u32; 4] = [DIRECT_BOOT_MAGIC, DIRECT_BOOT_MAGIC, addi_a0, ret]
+    let image = Vec.with_capacity<u8>(16u64)
+    for w in words {
+        image.push(w.to_u8())
+        image.push((w >> 8u32).to_u8())
+        image.push((w >> 16u32).to_u8())
+        image.push((w >> 24u32).to_u8())
+    }
+    image
+}
+
+test "machine direct boot fetches and executes from flash" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let machine: Machine = Machine.new(profile, 0u32)
+    let image = setup_direct_boot_image()
+    let result: DirectBootResult = machine.load_direct_boot_and_reset(image.view_of())?
+    assert result.entry == 0x4200_0008u32
+    assert result.bytes_loaded == 16u64
+    // CPU reset to the flash entry with the profile stack top and ra sentinel.
+    assert machine.pc() == 0x4200_0008u32
+    assert machine.reg(2u32) == profile.stack_top
+    assert machine.reg(1u32) == 0xffff_ffffu32
+    assert machine.instructions_executed() == 0u64
+    // Execute from the flash window: addi a0, x0, 42; ret via the ra sentinel.
+    let run: RunResult = machine.run(DEFAULT_MAX_INSTRUCTIONS)?
+    assert run.exit_code == 42u8
+    assert run.instructions_executed == 2u64
+    assert machine.is_halted()
+    // Reloading resets the CPU and the instruction count again.
+    let image2 = setup_direct_boot_image()
+    let _ = machine.load_direct_boot_and_reset(image2.view_of())?
+    assert machine.pc() == 0x4200_0008u32
+    assert machine.instructions_executed() == 0u64
+    assert !machine.is_halted()
+}
+
+test "machine direct boot failed load leaves machine untouched" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let machine: Machine = Machine.new(profile, 0u32)
+    let image = setup_direct_boot_image()
+    let _ = machine.load_direct_boot_and_reset(image.view_of())?
+    let run: RunResult = machine.run(DEFAULT_MAX_INSTRUCTIONS)?
+    assert run.exit_code == 42u8
+    // A bad image fails the preflight: pc, count, and flash stay as they were.
+    let bad = Vec.filled<u8>(16u64, 0u8)
+    let failed: bool = try {
+        let _ = machine.load_direct_boot_and_reset(bad.view_of())?
+        false
+    } catch {
+        DirectBootError.BadMagic0 { .. } => true,
+        _ => ?,
+    }
+    assert failed
+    assert machine.is_halted()
+    assert machine.instructions_executed() == 2u64
+    assert machine.reg(10u32) == 42u32
 }

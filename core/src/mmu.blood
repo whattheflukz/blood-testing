@@ -26,13 +26,29 @@ pub struct AccessFault {
 ///
 /// C3 models the IRAM/DRAM alias: both 0x4038_0000+ and 0x3fc8_0000+ map to the
 /// same physical SRAM buffer. C6 has a single unified RAM window at 0x4080_0000+.
+/// C6 also declares a ROM direct-boot flash window at 0x4200_0000 (16 MiB):
+/// reads return loaded image bytes where present and 0xFF for erased/unloaded
+/// bytes; writes always fail ReadOnly.
 pub struct Mmu {
     profile: ChipProfile,
     /// Physical SRAM bytes. Index 0 corresponds to `profile.ram_base` (DRAM view)
     /// and, on C3, also to `profile.iram_base` (IRAM view).
     ram: Vec<u8>,
+    /// Loaded raw flash image for the C6 direct-boot window. Starts empty (no
+    /// 16 MiB allocation per Mmu); `load_flash` is the sole mutation path.
+    /// Reads at offsets beyond the loaded length but inside the declared
+    /// window return 0xFF (erased flash).
+    flash: Vec<u8>,
     uart: Uart,
     gpio: Gpio,
+    /// C6-only IO_MUX per-pin configuration registers.
+    io_mux: IoMux,
+    /// C6-only read-only CPU-clock PCR registers for boot acceptance.
+    pcr: Pcr,
+    /// C6-only TIMG0 watchdog register model.
+    timg: Timg,
+    /// Synthetic ROM-service instruction stubs and request logs.
+    rom_services: RomServices,
 }
 
 pub fn Mmu.new(profile: ChipProfile) -> Mmu {
@@ -40,9 +56,19 @@ pub fn Mmu.new(profile: ChipProfile) -> Mmu {
     Mmu {
         profile,
         ram: Vec.filled<u8>(profile.ram_size, 0u8),
+        flash: Vec.new<u8>(),
         uart: Uart.new(profile.chip),
         gpio: Gpio.new(pin_count),
+        io_mux: IoMux.new(),
+        pcr: Pcr.new(),
+        timg: Timg.new(),
+        rom_services: RomServices.new(),
     }
+}
+
+/// Returns the chip profile (memory map, MMIO bases, flash window).
+pub fn Mmu.profile(m: Mmu) -> ChipProfile {
+    m.profile
 }
 
 /// Maps a CPU address to a physical SRAM offset, or `.None` if not in RAM.
@@ -65,6 +91,47 @@ priv fn Mmu.is_uart(m: Mmu, addr: u32) -> bool {
 /// True if `addr` lies in the GPIO MMIO page.
 priv fn Mmu.is_gpio(m: Mmu, addr: u32) -> bool {
     addr >= m.profile.gpio_base && addr < m.profile.gpio_base + 0x1000u32
+}
+
+/// True if `addr` lies in the C6 IO_MUX MMIO page.
+priv fn Mmu.is_io_mux(m: Mmu, addr: u32) -> bool {
+    m.profile.chip == Chip.C6 && addr >= C6_IO_MUX_BASE && addr < C6_IO_MUX_BASE + 0x1000u32
+}
+
+/// True only for the three CPU-clock PCR registers modeled read-only here.
+priv fn Mmu.is_pcr_cpu_clock(m: Mmu, addr: u32) -> bool {
+    m.profile.chip == Chip.C6 && (addr == C6_PCR_SYSCLK_CONF
+        || addr == C6_PCR_CPU_FREQ_CONF || addr == C6_PCR_SYSCLK_FREQ_QUERY_0)
+}
+
+/// True if `addr` lies in the C6 TIMG0 MMIO page.
+priv fn Mmu.is_timg(m: Mmu, addr: u32) -> bool {
+    m.profile.chip == Chip.C6 && addr >= C6_TIMG0_BASE
+        && addr < C6_TIMG0_BASE + 0x1000u32
+}
+
+/// True only for the three-entry ROM page and the separate emulator-only
+/// stub page after DROM_MASK. Other real ROM addresses stay unmapped.
+priv fn Mmu.is_rom_service_page(m: Mmu, addr: u32) -> bool {
+    if m.profile.chip != Chip.C6 { return false }
+    let in_entries: bool = addr >= ROM_SERVICE_PAGE_BASE
+        && addr < ROM_SERVICE_PAGE_BASE + ROM_SERVICE_PAGE_SIZE
+    let in_stubs: bool = addr >= EMU_ROM_STUB_PAGE_BASE
+        && addr < EMU_ROM_STUB_PAGE_BASE + EMU_ROM_STUB_PAGE_SIZE
+    in_entries || in_stubs
+}
+
+/// True only for the synthetic emulator MMIO page used by those stubs.
+priv fn Mmu.is_rom_service_mmio(m: Mmu, addr: u32) -> bool {
+    m.profile.chip == Chip.C6 && addr >= EMU_ROM_MMIO_BASE
+        && addr < EMU_ROM_MMIO_BASE + 0x1000u32
+}
+
+/// Reads one byte of the flash window at window offset `off`: the loaded
+/// image byte where present, 0xFF for erased/never-loaded bytes inside the
+/// declared window. Callers must have already bounds-checked `off`.
+priv fn Mmu.flash_byte(m: Mmu, off: u64) -> u32 {
+    if off < m.flash.len() { m.flash[off].to_u32() } else { 0xffu32 }
 }
 
 /// Reads `size` bytes (1, 2, or 4) at `addr`. Little-endian.
@@ -105,6 +172,55 @@ pub fn Mmu.read(mut m: Mmu, addr: u32, size: u32) -> u32 fails { AccessFault } {
             },
             _ => fail AccessFault { addr, size, is_write: false, kind: .BadRegister },
         }
+    } else if m.is_io_mux(addr) {
+        let offset: u32 = addr - C6_IO_MUX_BASE
+        if size != 4u32 {
+            fail AccessFault { addr, size, is_write: false, kind: .BadRegister }
+        }
+        match m.io_mux.read(offset) {
+            .Some(v) => v,
+            .None => fail AccessFault { addr, size, is_write: false, kind: .BadRegister },
+        }
+    } else if m.is_pcr_cpu_clock(addr) {
+        if size != 4u32 {
+            fail AccessFault { addr, size, is_write: false, kind: .BadRegister }
+        }
+        match m.pcr.read(addr - C6_PCR_BASE) {
+            .Some(v) => v,
+            .None => fail AccessFault { addr, size, is_write: false, kind: .BadRegister },
+        }
+    } else if m.is_timg(addr) {
+        let offset: u32 = addr - C6_TIMG0_BASE
+        if size != 4u32 {
+            fail AccessFault { addr, size, is_write: false, kind: .BadRegister }
+        }
+        match m.timg.read(offset) {
+            .Some(v) => v,
+            .None => fail AccessFault { addr, size, is_write: false, kind: .BadRegister },
+        }
+    } else if m.is_rom_service_page(addr) {
+        match m.rom_services.read_instruction(addr, size) {
+            .Some(v) => v,
+            .None => fail AccessFault { addr, size, is_write: false, kind: .Unmapped },
+        }
+    } else if m.is_rom_service_mmio(addr) {
+        if size != 4u32 {
+            fail AccessFault { addr, size, is_write: false, kind: .BadRegister }
+        }
+        match m.rom_services.mmio_read(addr) {
+            .Some(v) => v,
+            .None => fail AccessFault { addr, size, is_write: false, kind: .BadRegister },
+        }
+    } else if m.profile.flash_range(addr, size.to_u64()) is .Some(range) {
+        // C6 ROM direct-boot flash window: loaded bytes where present, 0xFF
+        // for erased/unloaded bytes. flash_range rejects boundary crossings.
+        let foff: u64 = range.0
+        match size {
+            1u32 => m.flash_byte(foff),
+            2u32 => m.flash_byte(foff) | (m.flash_byte(foff + 1u64) << 8u32),
+            _ => m.flash_byte(foff) | (m.flash_byte(foff + 1u64) << 8u32)
+                | (m.flash_byte(foff + 2u64) << 16u32) | (m.flash_byte(foff + 3u64) << 24u32),
+        }
     } else {
         fail AccessFault { addr, size, is_write: false, kind: .Unmapped }
     }
@@ -139,6 +255,32 @@ pub fn Mmu.write(mut m: Mmu, addr: u32, size: u32, value: u32) fails { AccessFau
         if size != 4u32 || !m.gpio.write(offset, value) {
             fail AccessFault { addr, size, is_write: true, kind: .BadRegister }
         }
+    } else if m.is_io_mux(addr) {
+        let offset: u32 = addr - C6_IO_MUX_BASE
+        if size != 4u32 || !m.io_mux.write(offset, value) {
+            fail AccessFault { addr, size, is_write: true, kind: .BadRegister }
+        }
+    } else if m.is_pcr_cpu_clock(addr) {
+        // The LCD boot path must decode, never reprogram, the live CPU clock.
+        fail AccessFault { addr, size, is_write: true, kind: .BadRegister }
+    } else if m.is_timg(addr) {
+        let offset: u32 = addr - C6_TIMG0_BASE
+        if size != 4u32 || !m.timg.write(offset, value) {
+            fail AccessFault { addr, size, is_write: true, kind: .BadRegister }
+        }
+    } else if m.is_rom_service_page(addr) {
+        if m.rom_services.read_instruction(addr, size) is .Some(_) {
+            fail AccessFault { addr, size, is_write: true, kind: .ReadOnly }
+        }
+        fail AccessFault { addr, size, is_write: true, kind: .Unmapped }
+    } else if m.is_rom_service_mmio(addr) {
+        if size != 4u32 || !m.rom_services.mmio_write(addr, value) {
+            fail AccessFault { addr, size, is_write: true, kind: .BadRegister }
+        }
+    } else if m.profile.flash_offset(addr) is .Some(_) {
+        // The flash window is read-only to the CPU; `load_flash` is the sole
+        // mutation path.
+        fail AccessFault { addr, size, is_write: true, kind: .ReadOnly }
     } else {
         fail AccessFault { addr, size, is_write: true, kind: .Unmapped }
     }
@@ -160,6 +302,26 @@ pub fn Mmu.load_bytes(mut m: Mmu, addr: u32, data: [u8]) fails { AccessFault } {
     } else {
         fail AccessFault { addr, size, is_write: true, kind: .Unmapped }
     }
+}
+
+/// Replaces the loaded flash image with `data` (flash offset 0 maps to
+/// `profile.flash_base`). Validates that the chip declares a flash window and
+/// that `data` fits within it; on failure the previous image is left
+/// untouched. This loader-only path is the sole mutation of flash contents:
+/// CPU writes to the flash window always fail ReadOnly.
+pub fn Mmu.load_flash(mut m: Mmu, data: [u8]) fails { AccessFault } {
+    let size: u64 = data.len()
+    if m.profile.flash_size == 0u64 {
+        fail AccessFault { addr: 0u32, size: size.to_u32(), is_write: true, kind: .Unmapped }
+    }
+    if size > m.profile.flash_size {
+        fail AccessFault { addr: m.profile.flash_base, size: size.to_u32(), is_write: true, kind: .Unmapped }
+    }
+    let image = Vec.with_capacity<u8>(size)
+    for i in 0..size {
+        image.push(data[i])
+    }
+    m.flash = image
 }
 
 /// Reads a 32-bit instruction word at `pc`. With the C extension, instruction
@@ -188,6 +350,83 @@ pub fn Mmu.drain_gpio_diag(mut m: Mmu, mut out: Vec<u8>) -> u64 {
     m.gpio.drain_diag(mut out)
 }
 
+pub fn Mmu.timg_wdtconfig0(m: Mmu) -> u32 {
+    m.timg.wdtconfig0_value()
+}
+
+pub fn Mmu.timg_wdtwprotect(m: Mmu) -> u32 {
+    m.timg.wdtwprotect_value()
+}
+
+pub fn Mmu.timg_write_protected(m: Mmu) -> bool {
+    m.timg.write_protected()
+}
+
+/// Bounded TIMG0 write journal and exact total for integration inspection.
+pub fn Mmu.timg_write_count(m: Mmu) -> u64 {
+    m.timg.write_count()
+}
+
+pub fn Mmu.timg_writes(m: Mmu) -> Vec<TimgWrite> {
+    m.timg.writes()
+}
+
+/// CPU-clock PCR inspection and explicit integration-test injection.
+pub fn Mmu.pcr_sysclk_conf(m: Mmu) -> u32 {
+    m.pcr.sysclk_conf_value()
+}
+
+pub fn Mmu.pcr_cpu_freq_conf(m: Mmu) -> u32 {
+    m.pcr.cpu_freq_conf_value()
+}
+
+pub fn Mmu.pcr_freq_query_0(m: Mmu) -> u32 {
+    m.pcr.freq_query_0_value()
+}
+
+pub fn Mmu.pcr_read_count(m: Mmu) -> u64 {
+    m.pcr.read_count()
+}
+
+pub fn Mmu.pcr_read_mask(m: Mmu) -> u32 {
+    m.pcr.read_mask()
+}
+
+pub fn Mmu.set_pcr_cpu_registers_for_test(mut m: Mmu, sysclk: u32, cpu_conf: u32, query: u32) {
+    m.pcr.set_cpu_registers_for_test(sysclk, cpu_conf, query)
+}
+
+/// Synthetic ROM-service inspection for acceptance tests.
+pub fn Mmu.rom_frequency_mhz(m: Mmu) -> u32 {
+    m.rom_services.frequency_mhz()
+}
+
+pub fn Mmu.rom_delay_call_count(m: Mmu) -> u64 {
+    m.rom_services.delay_call_count()
+}
+
+pub fn Mmu.rom_delay_total_us(m: Mmu) -> u64 {
+    m.rom_services.delay_total_us()
+}
+
+pub fn Mmu.rom_delay_calls(m: Mmu) -> Vec<u32> {
+    m.rom_services.delay_calls()
+}
+
+pub fn Mmu.rom_update_call_count(m: Mmu) -> u64 {
+    m.rom_services.update_call_count()
+}
+
+pub fn Mmu.rom_update_calls(m: Mmu) -> Vec<u32> {
+    m.rom_services.update_calls()
+}
+
+/// Explicitly select the ROM-armed watchdog state for an integration test.
+/// This is intentionally not implicit in `Mmu.new` or direct-boot loading.
+pub fn Mmu.arm_rom_watchdog(mut m: Mmu) {
+    m.timg.arm_rom_flashboot()
+}
+
 /// GPIO output value (for tests/inspection).
 pub fn Mmu.gpio_out(m: Mmu) -> u32 {
     m.gpio.out_value()
@@ -196,6 +435,11 @@ pub fn Mmu.gpio_out(m: Mmu) -> u32 {
 /// GPIO output enable (for tests/inspection).
 pub fn Mmu.gpio_enable(m: Mmu) -> u32 {
     m.gpio.enable_value()
+}
+
+/// Per-pin output function select (for tests/inspection).
+pub fn Mmu.gpio_func_sel(m: Mmu, pin: u32) -> u32 {
+    m.gpio.func_sel(pin)
 }
 
 /// UART pending host-TX byte count (for tests/inspection).
@@ -231,6 +475,15 @@ pub fn Mmu.gpio_pin_state(m: Mmu, pin: u32) -> GpioPinState {
 /// Number of GPIO pins modelled.
 pub fn Mmu.gpio_pin_count(m: Mmu) -> u32 {
     m.gpio.pin_count()
+}
+
+/// PIN(n) configuration and IO_MUX value for integration inspection.
+pub fn Mmu.gpio_pin_config(m: Mmu, pin: u32) -> u32 {
+    m.gpio.pin_config_value(pin)
+}
+
+pub fn Mmu.io_mux_pin_value(m: Mmu, pin: u32) -> Option<u32> {
+    m.io_mux.pin_value(pin)
 }
 
 /// Drains pending structured GPIO events into `out`.
@@ -336,6 +589,33 @@ test "mmu c6 gpio base" {
     assert m.gpio_out() == 0x4u32
 }
 
+test "mmu c6 io mux and pin config mmio" {
+    let p = ChipProfile.for_chip(Chip.C6)
+    let m = Mmu.new(p)
+    let io_mux_addr: u32 = C6_IO_MUX_BASE + IO_MUX_GPIO_OFFSET_BASE + 6u32 * 4u32
+    assert Mmu.read(mut m, io_mux_addr, 4u32)? == IO_MUX_GPIO_RESET
+    Mmu.write(mut m, io_mux_addr, 4u32, 0x1000u32)?
+    assert Mmu.read(mut m, io_mux_addr, 4u32)? == 0x1000u32
+    assert m.io_mux_pin_value(6u32) == .Some(0x1000u32)
+    let pin_addr: u32 = p.gpio_base + GPIO_PIN_CONFIG_BASE + 6u32 * 4u32
+    Mmu.write(mut m, pin_addr, 4u32, 0x4u32)?
+    assert Mmu.read(mut m, pin_addr, 4u32)? == 0x4u32
+    assert m.gpio_pin_config(6u32) == 0x4u32
+    let bad = try { Mmu.read(mut m, C6_IO_MUX_BASE, 4u32)? }
+    assert bad is .Err(AccessFault { kind: .BadRegister, .. })
+    let wrong_size = try { Mmu.write(mut m, io_mux_addr, 2u32, 0u32)? }
+    assert wrong_size is .Err(AccessFault { kind: .BadRegister, .. })
+}
+
+test "mmu c3 io mux address remains unmapped" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    let read_result = try { Mmu.read(mut m, C6_IO_MUX_BASE + 4u32, 4u32)? }
+    assert read_result is .Err(AccessFault { kind: .Unmapped, .. })
+    let write_result = try { Mmu.write(mut m, C6_IO_MUX_BASE + 4u32, 4u32, 0u32)? }
+    assert write_result is .Err(AccessFault { kind: .Unmapped, .. })
+}
+
 test "mmu load_bytes and fetch" {
     let p = ChipProfile.for_chip(Chip.C3)
     let m = Mmu.new(p)
@@ -369,4 +649,133 @@ test "mmu fetch32 permits 2-byte instruction alignment but data lw does not" {
     assert Mmu.fetch32(mut m, base + 2u32)? == 0x0000_0013u32
     let data_read = try { Mmu.read(mut m, base + 2u32, 4u32)? }
     assert data_read is .Err(AccessFault { kind: .Misaligned, .. })
+}
+
+// --- C6 direct-boot flash window tests ---
+
+test "mmu c6 flash erased bytes read 0xff" {
+    let p = ChipProfile.for_chip(Chip.C6)
+    let m = Mmu.new(p)
+    let base: u32 = p.flash_base
+    // No image loaded: the whole declared window reads as erased flash.
+    assert Mmu.read(mut m, base, 4u32)? == 0xffff_ffffu32
+    assert Mmu.read(mut m, base + 0x100u32, 1u32)? == 0xffu32
+    assert Mmu.read(mut m, base + p.flash_size.to_u32() - 4u32, 4u32)? == 0xffff_ffffu32
+}
+
+test "mmu c6 flash boundary crossings fail unmapped" {
+    let p = ChipProfile.for_chip(Chip.C6)
+    let m = Mmu.new(p)
+    let base: u32 = p.flash_base
+    let end: u32 = base + p.flash_size.to_u32()
+    // Start at the first byte past the end.
+    let r2 = try { Mmu.read(mut m, end, 1u32)? }
+    assert r2 is .Err(AccessFault { kind: .Unmapped, .. })
+    let r2b = try { Mmu.read(mut m, end, 4u32)? }
+    assert r2b is .Err(AccessFault { kind: .Unmapped, .. })
+    // Start below the window.
+    let r3 = try { Mmu.read(mut m, base - 4u32, 4u32)? }
+    assert r3 is .Err(AccessFault { kind: .Unmapped, .. })
+    // Last valid word and halfword inside the window still read.
+    assert Mmu.read(mut m, end - 4u32, 4u32)? == 0xffff_ffffu32
+    assert Mmu.read(mut m, end - 2u32, 2u32)? == 0xffffu32
+    // fetch32 at the last halfword crosses the boundary on its second
+    // parcel: the access fails Unmapped rather than wrapping or reading
+    // garbage.
+    let r4 = try { Mmu.fetch32(mut m, end - 2u32)? }
+    assert r4 is .Err(AccessFault { kind: .Unmapped, .. })
+    // The global alignment contract still applies first: a misaligned
+    // access that would cross the boundary fails Misaligned, exactly like
+    // RAM accesses do.
+    let r5 = try { Mmu.read(mut m, end - 2u32, 4u32)? }
+    assert r5 is .Err(AccessFault { kind: .Misaligned, .. })
+}
+
+test "mmu c6 flash writes fail read-only" {
+    let p = ChipProfile.for_chip(Chip.C6)
+    let m = Mmu.new(p)
+    let base: u32 = p.flash_base
+    let r1 = try { Mmu.write(mut m, base, 4u32, 0xdead_beefu32)? }
+    assert r1 is .Err(AccessFault { kind: .ReadOnly, .. })
+    let r2 = try { Mmu.write(mut m, base + 8u32, 1u32, 0x41u32)? }
+    assert r2 is .Err(AccessFault { kind: .ReadOnly, .. })
+    // Writes stay read-only after an image is loaded.
+    let image: [u8; 4] = [0x1du8, 0x04u8, 0xdbu8, 0xaeu8]
+    Mmu.load_flash(mut m, image)?
+    let r3 = try { Mmu.write(mut m, base, 4u32, 0u32)? }
+    assert r3 is .Err(AccessFault { kind: .ReadOnly, .. })
+    // A write starting inside the window near the end is still read-only.
+    let end: u32 = base + p.flash_size.to_u32()
+    let r4 = try { Mmu.write(mut m, end - 2u32, 2u32, 0u32)? }
+    assert r4 is .Err(AccessFault { kind: .ReadOnly, .. })
+    // A write starting past the end is unmapped, not read-only.
+    let r5 = try { Mmu.write(mut m, end, 2u32, 0u32)? }
+    assert r5 is .Err(AccessFault { kind: .Unmapped, .. })
+}
+
+test "mmu c6 flash loaded image and fetch" {
+    let p = ChipProfile.for_chip(Chip.C6)
+    let m = Mmu.new(p)
+    let base: u32 = p.flash_base
+    // Two magic words, a nop at offset 8, then two payload bytes.
+    let image: [u8; 14] = [
+        0x1du8, 0x04u8, 0xdbu8, 0xaeu8,
+        0x1du8, 0x04u8, 0xdbu8, 0xaeu8,
+        0x13u8, 0x00u8, 0x00u8, 0x00u8,
+        0x42u8, 0x43u8,
+    ]
+    Mmu.load_flash(mut m, image)?
+    assert Mmu.read(mut m, base, 4u32)? == 0xaedb_041du32
+    assert Mmu.read(mut m, base + 4u32, 4u32)? == 0xaedb_041du32
+    assert Mmu.read(mut m, base + 8u32, 2u32)? == 0x0013u32
+    // Instruction fetch goes through the same read path.
+    assert Mmu.fetch32(mut m, base + 8u32)? == 0x0000_0013u32
+    assert Mmu.fetch16(mut m, base + 8u32)? == 0x0013u32
+    // Beyond the loaded image but inside the window: erased 0xFF.
+    assert Mmu.read(mut m, base + 16u32, 4u32)? == 0xffff_ffffu32
+    assert Mmu.read(mut m, base + 14u32, 2u32)? == 0xffffu32
+    // A read straddling the loaded-image tail mixes loaded and erased bytes:
+    // offsets 12..13 are loaded (0x42, 0x43), offsets 14..15 are erased.
+    assert Mmu.read(mut m, base + 12u32, 4u32)? == 0xffff_4342u32
+    assert Mmu.read(mut m, base + 12u32, 2u32)? == 0x4342u32
+}
+
+test "mmu c6 flash image replacement" {
+    let p = ChipProfile.for_chip(Chip.C6)
+    let m = Mmu.new(p)
+    let base: u32 = p.flash_base
+    let first: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    Mmu.load_flash(mut m, first)?
+    assert Mmu.read(mut m, base, 4u32)? == 0x0403_0201u32
+    assert Mmu.read(mut m, base + 4u32, 4u32)? == 0x0807_0605u32
+    // Replace with a shorter image: the old tail must not survive.
+    let second: [u8; 4] = [0xaau8, 0xbbu8, 0xccu8, 0xddu8]
+    Mmu.load_flash(mut m, second)?
+    assert Mmu.read(mut m, base, 4u32)? == 0xddcc_bbaau32
+    assert Mmu.read(mut m, base + 4u32, 4u32)? == 0xffff_ffffu32
+}
+
+test "mmu load_flash rejects oversize and chip without window" {
+    let p6 = ChipProfile.for_chip(Chip.C6)
+    let m6 = Mmu.new(p6)
+    // One byte over the 16 MiB window.
+    let big = Vec.filled<u8>(p6.flash_size + 1u64, 0u8)
+    let r1 = try { Mmu.load_flash(mut m6, big.view_of())? }
+    assert r1 is .Err(AccessFault { kind: .Unmapped, .. })
+    // Failed load leaves the previous image untouched.
+    let small: [u8; 4] = [9u8, 9u8, 9u8, 9u8]
+    Mmu.load_flash(mut m6, small)?
+    let big2 = Vec.filled<u8>(p6.flash_size + 4u64, 0u8)
+    let r2 = try { Mmu.load_flash(mut m6, big2.view_of())? }
+    assert r2 is .Err(AccessFault { kind: .Unmapped, .. })
+    assert Mmu.read(mut m6, p6.flash_base, 4u32)? == 0x0909_0909u32
+    // C3 declares no flash window: load_flash fails and reads are unchanged.
+    let p3 = ChipProfile.for_chip(Chip.C3)
+    let m3 = Mmu.new(p3)
+    let r3 = try { Mmu.load_flash(mut m3, small)? }
+    assert r3 is .Err(AccessFault { kind: .Unmapped, .. })
+    let r4 = try { Mmu.read(mut m3, 0x4200_0000u32, 4u32)? }
+    assert r4 is .Err(AccessFault { kind: .Unmapped, .. })
+    let r5 = try { Mmu.write(mut m3, 0x4200_0000u32, 4u32, 0u32)? }
+    assert r5 is .Err(AccessFault { kind: .Unmapped, .. })
 }

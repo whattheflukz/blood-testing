@@ -41,3 +41,17 @@ test "gpio func_out_sel address for pin 2" {
 test "gpio func_out_sel address for pin 0" {
     assert gpio_func_out_sel(0x6000_4000u64, 0u64) == 0x6000_4554u64
 }
+
+test "C6 LCD pin configuration addresses match the PAC layout" {
+    let gpio: u64 = 0x6009_1000u64
+    let io_mux: u64 = 0x6009_0000u64
+    assert gpio_pin_config(gpio, 6u64) == 0x6009_108cu64
+    assert gpio_pin_config(gpio, 22u64) == 0x6009_10ccu64
+    assert io_mux_gpio(io_mux, 6u64) == 0x6009_001cu64
+    assert io_mux_gpio(io_mux, 7u64) == 0x6009_0020u64
+    assert io_mux_gpio(io_mux, 14u64) == 0x6009_003cu64
+    assert io_mux_gpio(io_mux, 15u64) == 0x6009_0040u64
+    assert io_mux_gpio(io_mux, 21u64) == 0x6009_0058u64
+    assert io_mux_gpio(io_mux, 22u64) == 0x6009_005cu64
+    assert gpio_func_out_sel(gpio, 22u64) == 0x6009_15acu64
+}

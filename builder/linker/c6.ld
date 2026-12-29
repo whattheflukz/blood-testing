@@ -32,6 +32,11 @@ EXTERN(__blood_trap_heap_budget_exceeded)
 EXTERN(__blood_trap_utf8_boundary)
 EXTERN(_blood_abi_probe)
 
+/* ESP32-C6 mask-ROM services (esp-rom-sys esp32c6.rom.ld). */
+PROVIDE(ets_delay_us = 0x40000040);
+PROVIDE(ets_get_cpu_frequency = 0x40000044);
+PROVIDE(ets_update_cpu_frequency = 0x40000048);
+
 MEMORY {
     IRAM (rx)     : ORIGIN = __TEXT_BASE__,      LENGTH = __TEXT_SIZE__
     DATA (rw)     : ORIGIN = __DATA_BASE__,      LENGTH = __DATA_SIZE__

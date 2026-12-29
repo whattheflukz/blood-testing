@@ -1,0 +1,281 @@
+namespace blood_esp32_core
+
+// Minimal ESP32-C6 TIMG0 watchdog register model.
+//
+// WDTCONFIG0 starts at the PAC reset value 0x0004c000. WDTWPROTECT also
+// starts at its PAC reset value, 0x50d83aa1, which is the unlock key: the
+// reset state is therefore unlocked. Writing any other protect value locks
+// configuration writes; writing the key unlocks them again. Locked config
+// writes are accepted by the MMIO dispatch but ignored.
+//
+// The ROM may hand off with flashboot_mod_en and wdt_en armed, which is not
+// the same as the PAC reset state. `arm_rom_flashboot` is an explicit test /
+// integration hook for that state; it is not silently applied by Mmu.new or
+// by the direct-boot loader. No watchdog counter, reset signal, or asynchronous
+// conf_update timing is modeled. Bit 22 reads as zero by default (writer-only
+// strobe), while exact writes remain journaled; a test-only sticky mode proves
+// consumers ignore either readback value.
+
+pub const C6_TIMG0_BASE: u32 = 0x6000_8000u32
+pub const TIMG0_WDTCONFIG0_OFFSET: u32 = 0x48u32
+pub const TIMG0_WDTWPROTECT_OFFSET: u32 = 0x64u32
+
+pub const TIMG0_WDTCONFIG0_RESET: u32 = 0x0004_c000u32
+pub const TIMG0_WDTWPROTECT_RESET: u32 = 0x50d8_3aa1u32
+pub const TIMG0_WDT_UNLOCK_KEY: u32 = TIMG0_WDTWPROTECT_RESET
+pub const TIMG0_WDT_FLASHBOOT_MOD_EN: u32 = 1u32 << 14u32
+pub const TIMG0_WDT_CONF_UPDATE_EN: u32 = 1u32 << 22u32
+pub const TIMG0_WDT_EN: u32 = 1u32 << 31u32
+
+pub const TIMG_WRITE_LOG_CAPACITY: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub struct TimgWrite {
+    pub offset: u32,
+    pub value: u32,
+    /// False when a known configuration write was ignored because locked.
+    pub applied: bool,
+}
+
+pub struct Timg {
+    wdtconfig0: u32,
+    wdtwprotect: u32,
+    writes: Vec<TimgWrite>,
+    write_count: u64,
+    /// Test-only readback mode. Default false models bit 22 as writer-only;
+    /// true preserves a raw set bit to prove consumers ignore its readback.
+    commit_readback_sticky: bool,
+}
+
+pub fn Timg.new() -> Timg {
+    Timg {
+        wdtconfig0: TIMG0_WDTCONFIG0_RESET,
+        wdtwprotect: TIMG0_WDTWPROTECT_RESET,
+        writes: Vec.new<TimgWrite>(),
+        write_count: 0u64,
+        commit_readback_sticky: false,
+    }
+}
+
+/// Visible configuration readback. Bit 22 is a writer-only commit strobe by
+/// default; the write journal still preserves the exact value written.
+priv fn Timg.visible_config(t: Timg) -> u32 {
+    if t.commit_readback_sticky {
+        t.wdtconfig0
+    } else {
+        t.wdtconfig0 & ~TIMG0_WDT_CONF_UPDATE_EN
+    }
+}
+
+priv fn Timg.known_offset(t: Timg, offset: u32) -> bool {
+    match offset {
+        TIMG0_WDTCONFIG0_OFFSET => true,
+        TIMG0_WDTWPROTECT_OFFSET => true,
+        _ => false,
+    }
+}
+
+/// Read one implemented TIMG0 register, or `.None` for an unknown offset.
+pub fn Timg.read(t: Timg, offset: u32) -> Option<u32> {
+    if !t.known_offset(offset) { return .None }
+    match offset {
+        TIMG0_WDTCONFIG0_OFFSET => .Some(t.visible_config()),
+        TIMG0_WDTWPROTECT_OFFSET => .Some(t.wdtwprotect),
+        _ => .None,
+    }
+}
+
+/// Write one implemented TIMG0 register. Configuration writes are ignored
+/// while the protect register differs from the unlock key. Known writes are
+/// journaled with their applied/ignored result; history is bounded while the
+/// exact count continues.
+pub fn Timg.write(mut t: Timg, offset: u32, value: u32) -> bool {
+    if !t.known_offset(offset) { return false }
+    let outcome: (bool, bool) = match offset {
+        TIMG0_WDTCONFIG0_OFFSET => {
+            let applied: bool = t.wdtwprotect == TIMG0_WDT_UNLOCK_KEY
+            if applied { t.wdtconfig0 = value }
+            (true, applied)
+        },
+        TIMG0_WDTWPROTECT_OFFSET => {
+            t.wdtwprotect = value
+            (true, true)
+        },
+        _ => (false, false),
+    }
+    if outcome.0 {
+        if t.writes.len() < TIMG_WRITE_LOG_CAPACITY {
+            t.writes.push(TimgWrite { offset: offset, value: value, applied: outcome.1 })
+        }
+        t.write_count = t.write_count + 1u64
+    }
+    outcome.0
+}
+
+/// Clear both flashboot mode and watchdog enable without carrying a stale
+/// commit-strobe bit into the data write. The following preserving RMW sets
+/// bit 22 as the sole explicit configuration commit.
+pub fn Timg.clear_enable_bits(config: u32) -> u32 {
+    config & ~(TIMG0_WDT_FLASHBOOT_MOD_EN | TIMG0_WDT_EN | TIMG0_WDT_CONF_UPDATE_EN)
+}
+
+/// Request that the configuration be applied.
+pub fn Timg.with_conf_update(config: u32) -> u32 {
+    config | TIMG0_WDT_CONF_UPDATE_EN
+}
+
+/// Combined final-value helper for pure tests only. Firmware must perform
+/// `clear_enable_bits` and `with_conf_update` as two separate MMIO writes.
+pub fn Timg.disabled_config(config: u32) -> u32 {
+    Timg.with_conf_update(Timg.clear_enable_bits(config))
+}
+
+/// Explicitly model a ROM-style armed handoff for a test or integration
+/// caller. Only flashboot_mod_en and wdt_en are ROM-armed facts; bit 22 is
+/// set later by the disable sequence. This is not applied implicitly.
+pub fn Timg.arm_rom_flashboot(mut t: Timg) {
+    t.wdtconfig0 = t.wdtconfig0 | TIMG0_WDT_FLASHBOOT_MOD_EN | TIMG0_WDT_EN
+}
+
+pub fn Timg.wdtconfig0_value(t: Timg) -> u32 {
+    t.visible_config()
+}
+
+pub fn Timg.wdtwprotect_value(t: Timg) -> u32 {
+    t.wdtwprotect
+}
+
+pub fn Timg.write_protected(t: Timg) -> bool {
+    t.wdtwprotect != TIMG0_WDT_UNLOCK_KEY
+}
+
+pub fn Timg.write_count(t: Timg) -> u64 {
+    t.write_count
+}
+
+pub fn Timg.writes(t: Timg) -> Vec<TimgWrite> {
+    t.writes.clone()
+}
+
+// --- Focused model tests ---
+
+test "timg reset values and reset unlock key" {
+    let t = Timg.new()
+    assert t.read(TIMG0_WDTCONFIG0_OFFSET) == .Some(TIMG0_WDTCONFIG0_RESET)
+    assert t.read(TIMG0_WDTWPROTECT_OFFSET) == .Some(TIMG0_WDTWPROTECT_RESET)
+    assert !t.write_protected()
+    assert TIMG0_WDTCONFIG0_RESET & TIMG0_WDT_FLASHBOOT_MOD_EN != 0u32
+    // The PAC reset value has bit 14 set, but bit 22 and bit 31 clear;
+    // the target explicitly sets bit 22 when applying its disable write.
+    assert TIMG0_WDTCONFIG0_RESET & TIMG0_WDT_CONF_UPDATE_EN == 0u32
+    assert TIMG0_WDTCONFIG0_RESET & TIMG0_WDT_EN == 0u32
+}
+
+test "timg locked config writes are ignored and key unlocks" {
+    let t = Timg.new()
+    let original: u32 = t.wdtconfig0_value()
+    assert t.write(TIMG0_WDTWPROTECT_OFFSET, 0u32)
+    assert t.write_protected()
+    assert t.write(TIMG0_WDTCONFIG0_OFFSET, 0u32)
+    assert t.wdtconfig0_value() == original
+    assert t.write(TIMG0_WDTWPROTECT_OFFSET, TIMG0_WDT_UNLOCK_KEY)
+    assert !t.write_protected()
+    assert t.write(TIMG0_WDTCONFIG0_OFFSET, 0x1234_5678u32)
+    let visible_expected: u32 = 0x1234_5678u32 & ~TIMG0_WDT_CONF_UPDATE_EN
+    assert t.wdtconfig0_value() == visible_expected
+    assert t.writes()[3].value == 0x1234_5678u32 // journal keeps the raw write
+    assert t.write(TIMG0_WDTWPROTECT_OFFSET, 0u32)
+    assert t.write(TIMG0_WDTCONFIG0_OFFSET, 0u32)
+    assert t.wdtconfig0_value() == visible_expected
+    assert t.write_count() == 6u64
+    assert t.writes().len() == 6u64
+    assert !t.writes()[1].applied
+    assert t.writes()[1].offset == TIMG0_WDTCONFIG0_OFFSET
+    assert t.writes()[3].applied
+    assert !t.writes()[5].applied
+}
+
+test "timg explicit ROM armed state can be disabled committed and relocked" {
+    let t = Timg.new()
+    t.arm_rom_flashboot()
+    let armed: u32 = t.wdtconfig0_value()
+    assert armed & TIMG0_WDT_FLASHBOOT_MOD_EN != 0u32
+    assert armed & TIMG0_WDT_EN != 0u32
+    assert armed & TIMG0_WDT_CONF_UPDATE_EN == 0u32
+
+    // Exact target sequence: unlock; clear bits 14/31 without a stale commit
+    // strobe; one preserving read/modify/write sets bit 22; then relock.
+    assert t.write(TIMG0_WDTWPROTECT_OFFSET, TIMG0_WDT_UNLOCK_KEY)
+    let config: u32 = t.read(TIMG0_WDTCONFIG0_OFFSET) ?? 0u32
+    assert t.write(TIMG0_WDTCONFIG0_OFFSET, Timg.clear_enable_bits(config))
+    let cleared: u32 = t.wdtconfig0_value()
+    assert cleared & (TIMG0_WDT_FLASHBOOT_MOD_EN | TIMG0_WDT_EN) == 0u32
+    assert cleared & TIMG0_WDT_CONF_UPDATE_EN == 0u32
+    let apply: u32 = t.read(TIMG0_WDTCONFIG0_OFFSET) ?? 0u32
+    assert t.write(TIMG0_WDTCONFIG0_OFFSET, Timg.with_conf_update(apply))
+    assert t.write(TIMG0_WDTWPROTECT_OFFSET, 0u32)
+
+    let final: u32 = t.wdtconfig0_value()
+    assert final & TIMG0_WDT_FLASHBOOT_MOD_EN == 0u32
+    assert final & TIMG0_WDT_EN == 0u32
+    // Default readback masks the writer-only commit strobe.
+    assert final & TIMG0_WDT_CONF_UPDATE_EN == 0u32
+    assert t.write_protected()
+    assert t.write_count() == 4u64
+    assert t.writes().len() == 4u64
+    assert t.writes()[0].offset == TIMG0_WDTWPROTECT_OFFSET
+    assert t.writes()[0].value == TIMG0_WDT_UNLOCK_KEY
+    assert t.writes()[1].value == Timg.clear_enable_bits(config)
+    assert t.writes()[2].value == Timg.with_conf_update(apply)
+    assert t.writes()[3].offset == TIMG0_WDTWPROTECT_OFFSET
+    assert t.writes()[3].value == 0u32
+    for i in 0..4u64 {
+        assert t.writes()[i].applied
+    }
+}
+
+test "timg stale or sticky commit readback cannot change disable decision" {
+    let t = Timg.new()
+    t.arm_rom_flashboot()
+    // Test-only raw handoff: bit 22 is already set and reads back set.
+    t.wdtconfig0 = t.wdtconfig0 | TIMG0_WDT_CONF_UPDATE_EN
+    t.commit_readback_sticky = true
+    let initial: u32 = t.read(TIMG0_WDTCONFIG0_OFFSET) ?? 0u32
+    assert initial & TIMG0_WDT_CONF_UPDATE_EN != 0u32
+
+    assert t.write(TIMG0_WDTWPROTECT_OFFSET, TIMG0_WDT_UNLOCK_KEY)
+    let config: u32 = t.read(TIMG0_WDTCONFIG0_OFFSET) ?? 0u32
+    let cleared_write: u32 = Timg.clear_enable_bits(config)
+    assert cleared_write & TIMG0_WDT_CONF_UPDATE_EN == 0u32
+    assert t.write(TIMG0_WDTCONFIG0_OFFSET, cleared_write)
+    let apply: u32 = t.read(TIMG0_WDTCONFIG0_OFFSET) ?? 0u32
+    assert t.write(TIMG0_WDTCONFIG0_OFFSET, Timg.with_conf_update(apply))
+    assert t.write(TIMG0_WDTWPROTECT_OFFSET, 0u32)
+
+    let final: u32 = t.read(TIMG0_WDTCONFIG0_OFFSET) ?? 0u32
+    assert final & TIMG0_WDT_CONF_UPDATE_EN != 0u32 // sticky readback is intentional
+    assert final & (TIMG0_WDT_FLASHBOOT_MOD_EN | TIMG0_WDT_EN) == 0u32
+    assert t.write_count() == 4u64
+    assert t.writes()[1].value == cleared_write
+    assert t.writes()[2].value == Timg.with_conf_update(apply)
+}
+
+test "timg journal retains its first bounded window and exact total" {
+    let t = Timg.new()
+    for i in 0..20u64 {
+        assert t.write(TIMG0_WDTWPROTECT_OFFSET, i.to_u32())
+    }
+    assert t.write_count() == 20u64
+    assert t.writes().len() == TIMG_WRITE_LOG_CAPACITY
+    assert t.writes()[0].value == 0u32
+    assert t.writes()[15].value == 15u32
+    assert !t.write(0u32, 0u32)
+    assert t.write_count() == 20u64
+}
+
+test "timg unknown offsets are rejected" {
+    let t = Timg.new()
+    assert t.read(0u32) is .None
+    assert !t.write(0u32, 0u32)
+    assert t.read(0x4cu32) is .None
+}

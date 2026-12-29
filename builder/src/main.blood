@@ -24,8 +24,25 @@ namespace blood_esp32_builder
 // .data and clear .bss. The emulator's SP/ra sentinel remains a legacy fallback.
 //
 // Usage:
-//   blood run -- --chip c3|c6 --target PATH --out DIR [--opt 0|1] [--entry NAME]
-// Defaults: --chip c3 --target ../target --out ../build/<chip> --opt 1
+//   blood run -- --chip c3|c6 --target PATH --out DIR [--opt 0|1] [--entry NAME] [--format ram|direct-boot]
+// Defaults: --chip c3 --target ../target --out ../build/<chip> --opt 1 --format ram
+// Direct-boot defaults to ../build/<chip>/direct-boot and is C6-only.
+
+/// Firmware container/boot format. RAM is the original emulator ELF flow;
+/// direct-boot is the raw ESP32-C6 ROM image flow.
+@derive(Copy, Eq, Show)
+pub enum BuildFormat { Ram, DirectBoot }
+
+pub fn BuildFormat.from_str(s: str) -> Option<BuildFormat> {
+    if s == "ram" { .Some(.Ram) } else if s == "direct-boot" { .Some(.DirectBoot) } else { .None }
+}
+
+pub fn BuildFormat.name(format: BuildFormat) -> str {
+    match format {
+        .Ram => "ram",
+        .DirectBoot => "direct-boot",
+    }
+}
 
 /// CLI configuration parsed from arguments.
 struct Config {
@@ -34,16 +51,18 @@ struct Config {
     out_dir: str,
     opt: str,
     entry_override: str,
+    format: BuildFormat,
 }
 
 /// Parse CLI arguments into a Config.
-/// Supports: --chip c3|c6, --target PATH, --out DIR
-priv fn parse_args(args: Vec<str>) -> Config fails { std.Malformed } {
+/// Supports: --chip c3|c6, --target PATH, --out DIR, --format ram|direct-boot
+priv fn parse_args(args: Vec<str>) -> Config needs { std.sys.Stdio } fails { std.Malformed } {
     let chip: blood_esp32_builder.chip.Chip = .C3
     let target_dir: str = "../target"
     let out_dir: str = ""
     let opt: str = "1"
     let entry_override: str = ""
+    let format: BuildFormat = .Ram
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -71,16 +90,41 @@ priv fn parse_args(args: Vec<str>) -> Config fails { std.Malformed } {
         } else if a == "--entry" && i + 1 < args.len() {
             entry_override = args[i + 1].clone()
             i = i + 2
+        } else if a == "--format" {
+            if i + 1 >= args.len() {
+                fail std.Malformed { at: i }
+            }
+            let parsed = BuildFormat.from_str(args[i + 1])
+            if parsed is .None {
+                fail std.Malformed { at: i }
+            }
+            format = parsed.unwrap_or(.Ram)
+            i = i + 2
+        } else if a.starts_with("--format=") {
+            let parsed = BuildFormat.from_str(a[9..])
+            if parsed is .None {
+                fail std.Malformed { at: i }
+            }
+            format = parsed.unwrap_or(.Ram)
+            i = i + 1
         } else {
             i = i + 1
         }
     }
+    if format is .DirectBoot && chip is .C3 {
+        std.sys.Stdio.eprintln("builder: --format direct-boot requires --chip c6; C3 direct-boot is not implemented in this C6-only builder")
+        fail std.Malformed { at: 0 }
+    }
     let final_out = if out_dir.is_empty() {
-        "../build/${chip.name()}"
+        if format is .DirectBoot {
+            "../build/${chip.name()}/direct-boot"
+        } else {
+            "../build/${chip.name()}"
+        }
     } else {
         out_dir
     }
-    Config { chip: chip, target_dir: target_dir, out_dir: final_out, opt: opt, entry_override: entry_override }
+    Config { chip: chip, target_dir: target_dir, out_dir: final_out, opt: opt, entry_override: entry_override, format: format }
 }
 
 /// Read the package name from a package.blood file.
@@ -101,8 +145,9 @@ priv fn read_package_name(pkg_path: str) -> str needs { std.sys.Fs } fails { std
 
 /// Reads a chip linker template from either the builder directory or the
 /// repository root, matching the paths used by CLI and workspace tests.
-priv fn read_linker_template(chip: blood_esp32_builder.chip.Chip) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let relative = "linker/${chip.linker_script()}"
+priv fn read_linker_template(chip: blood_esp32_builder.chip.Chip, format: BuildFormat) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let script_name = if format is .DirectBoot { "c6_direct_boot.ld" } else { chip.linker_script() }
+    let relative = "linker/$script_name"
     if std.sys.Fs.exists(relative)? { return std.sys.Fs.read_text(relative)? }
     if std.sys.Fs.exists("builder/$relative")? { return std.sys.Fs.read_text("builder/$relative")? }
     std.sys.Fs.read_text("../builder/$relative")?
@@ -250,10 +295,14 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
 priv fn build(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
         let chip = cfg.chip
         let chip_name = chip.name()
+        if cfg.format is .DirectBoot && chip is .C3 {
+            std.sys.Stdio.eprintln("builder: C3 direct-boot is not implemented in this C6-only builder; use --chip c6")
+            fail std.Malformed { at: 0 }
+        }
 
         check_blood_version()
 
-        std.sys.Stdio.eprintln("builder: chip=$chip_name target=${cfg.target_dir} out=${cfg.out_dir}")
+        std.sys.Stdio.eprintln("builder: chip=$chip_name format=${cfg.format.name()} target=${cfg.target_dir} out=${cfg.out_dir}")
 
         // Resolve paths to absolute (subprocess cwd changes to target_dir)
         let out_dir_abs = std.sys.Fs.resolve(cfg.out_dir)?
@@ -325,6 +374,13 @@ priv fn build(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.St
         rv_text.push("\n")
         rv_text.push(blood_esp32_builder.linker.reset_stub(entry_symbol))
         rv_text.push("\n")
+        if cfg.format is .DirectBoot {
+            // No fence/fence.i is emitted in this emulator-only vertical:
+            // the MMU has no instruction cache to synchronize. Avoiding those
+            // instructions also keeps the RAM target features/artifacts unchanged.
+            rv_text.push(blood_esp32_builder.linker.direct_boot_entry_stub())
+            rv_text.push("\n")
+        }
         rv_text.push(blood_esp32_builder.linker.runtime_trampolines(runtime_symbols.clone())?)
         if blood_esp32_builder.linker.phase3_requested(entry_prefix) {
             rv_text.push("\n")
@@ -361,7 +417,7 @@ priv fn build(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.St
         run_cmd(clang_cmd, "clang")?
 
         // Step 5: link with ld.lld
-        let ld_script_text = read_linker_template(chip)?
+        let ld_script_text = read_linker_template(chip, cfg.format)?
         let profile = blood_esp32_builder.linker.profile_for(chip)
         let ld_script_final = blood_esp32_builder.linker.render(ld_script_text, profile)
         let ld_script_path = "${out_dir_abs}/link.ld"
@@ -381,6 +437,22 @@ priv fn build(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.St
 
         // Step 6: verify the actual linked artifact, not just the IR.
         ensure_no_undefined_symbols(elf_path)?
+        if cfg.format is .DirectBoot {
+            // Raw direct-boot images are not RAM ELFs.  Do not send them
+            // through core.elf_load; validate the actual ELF metadata and
+            // objcopy-produced bytes instead, then return before the RAM-only
+            // alias-aware validation below.
+            let bin_path = "${out_dir_abs}/firmware.bin"
+            direct_boot_objcopy(elf_path, bin_path)?
+            validate_direct_boot_artifacts(elf_path, bin_path, profile)?
+            std.sys.Stdio.eprintln("builder: raw direct-boot artifacts validated")
+            std.sys.Stdio.eprintln("builder: OK")
+            std.sys.Stdio.eprintln("builder: reset entry: _esp_bootloader_entry (flash offset 8)")
+            std.sys.Stdio.eprintln("builder: Blood main symbol: $entry_symbol")
+            std.sys.Stdio.eprintln("builder: output: $elf_path")
+            std.sys.Stdio.eprintln("builder: raw output: $bin_path")
+            return 0u8
+        }
         let elf_data = std.sys.Fs.read(elf_path)?
         let mmu = blood_esp32_core.Mmu.new(profile)
         let _ = try {

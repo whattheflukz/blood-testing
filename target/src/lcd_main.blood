@@ -1,0 +1,85 @@
+namespace blood_esp32_target.lcd_main
+
+// Waveshare ESP32-C6-LCD-1.47 ST7789 transfer acceptance entry.
+//
+// Emulator-validated only; NOT hardware-ready. The consolidated boot review
+// leaves RWDT/super-watchdog, live ROM-delay calibration, early-copy coherence,
+// and backlight clock/polarity gates unresolved. Held/stale pad state and
+// partial configuration failure are also outside the fresh-reset emulator
+// model. This entry therefore keeps the backlight OFF: colored pixels are
+// verified in the decoded GPIO-latch protocol, not on physical hardware.
+//
+// Select with:
+//   blood run -- --chip c6 --format direct-boot \
+//     --entry blood_esp32_target.lcd_main.main
+//
+// Both success and failure end in a local non-returning loop. Failure paths
+// make a best-effort latch/route transition without calling ROM delays; this
+// is not a held-pad or analog safety proof. In the fresh-reset model TF_CS is
+// driven HIGH before shared-bus activity and LCD_CS is the only asserted CS.
+
+// Empty by design: acceptance resolves this symbol in the final ELF and
+// proves the actual O0/O1 jump cycle. It performs no MMIO and never returns.
+@inline(never)
+priv fn halt() {
+    while true { () }
+}
+
+priv fn fail_before_runtime(gpio: blood_esp32_target.hal.gpio.Gpio) -> u8 needs { std.Unsafe } {
+    // The fixed handle and pins are valid by construction. Reapplying the
+    // configuration is best-effort if watchdog readback failed; held/stale
+    // pad state and partial failure are not modeled or claimed safe.
+    let bus = blood_esp32_target.hal.st7789.St7789Bus.new(gpio)
+    let _ = bus.configure_pins()
+    halt()
+    2u8 // unreachable; documents the failure class for source readers
+}
+
+@inline(never)
+priv fn fail_after_configure(bus: blood_esp32_target.hal.st7789.St7789Bus, code: u8) -> u8 needs { std.Unsafe } {
+    bus.safe_failure()
+    halt()
+    code // unreachable; the local halt above is the actual termination
+}
+
+@export("blood_esp32_target_c6_lcd_main")
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { blood_esp32_target.runtime.LinkerSymbols, blood_esp32_target.hal.rom.C6Rom } {
+            let gpio = blood_esp32_target.hal.gpio.Gpio.new_with_io_mux(
+                blood_esp32_target.chip.Chip.C6.gpio_base(),
+                blood_esp32_target.pac.C6_IO_MUX_BASE,
+            )
+
+            // The documented ROM path arms TIMG0. Stop on register-readback
+            // failure; this is not proof of complete hardware watchdog safety.
+            if !blood_esp32_target.hal.timg.disable_rom_watchdog_checked() {
+                return fail_before_runtime(gpio)
+            }
+
+            let runtime_address = blood_esp32_target.runtime.reset(
+                blood_esp32_target.chip.Chip.C6.uart_tx_fifo_mask(),
+            )
+            blood_esp32_target.runtime.keepalive(runtime_address)
+
+            let bus = blood_esp32_target.hal.st7789.St7789Bus.new(gpio)
+            // Request TF_CS HIGH, backlight LOW, LCD_CS HIGH, and idle bus
+            // levels before clock initialization or any ROM delay call. Final
+            // pad hold/route/level readback remains a hardware-gate item.
+            if !bus.configure_pins() {
+                return fail_after_configure(bus, 3u8)
+            }
+            if !blood_esp32_target.hal.clocks.initialize_rom_cpu_frequency() {
+                return fail_after_configure(bus, 4u8)
+            }
+
+            bus.init_panel()
+            if !bus.draw_test_pattern() {
+                return fail_after_configure(bus, 5u8)
+            }
+            bus.safe_idle()
+            halt()
+            0u8 // unreachable; success also never returns through RA
+        }
+    }
+}

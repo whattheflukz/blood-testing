@@ -1,0 +1,583 @@
+namespace blood_esp32_builder
+
+// Real project-entry direct-boot acceptance. Executes the actual linked image
+// and checks decoded protocol bytes/pixels, register routes, watchdog writes,
+// and the proven local halt. Held pads and electrical behavior are not modeled.
+priv const LCD_EXPECTED_BYTES: u64 = 22_094u64
+priv const LCD_EXPECTED_DELAY_CALLS: u64 = 353_530u64
+priv const LCD_EXPECTED_DELAY_TOTAL_US: u64 = 1_887_635u64
+priv const LCD_MAX_INSTRUCTIONS: u64 = 150_000_000u64
+
+priv fn lcd_expected_color(row: u16) -> u16 {
+    if row < 16u16 { return 0xf800u16 }
+    if row < 32u16 { return 0x07e0u16 }
+    if row < 48u16 { return 0x001fu16 }
+    0xffffu16
+}
+
+@derive(Copy)
+priv struct LcdSymbolRange {
+    start: u32,
+    size: u32,
+}
+
+priv fn lcd_symbol_range(elf_path: str, marker: str) -> LcdSymbolRange
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let symbols = run_nm(elf_path, "-S")?
+    for line in symbols.lines() {
+        let words = direct_boot_words(line)
+        if words.len() >= 4u64 && words[words.len() - 1u64].contains(marker) {
+            let range = LcdSymbolRange {
+                start: parse_hex_u32(words[0])?,
+                size: parse_hex_u32(words[1])?,
+            }
+            if range.size == 0u32 { fail std.Malformed { at: 0 } }
+            return range
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn lcd_pc_in_range(pc: u32, range: LcdSymbolRange) -> bool {
+    pc >= range.start && pc.to_u64() < range.start.to_u64() + range.size.to_u64()
+}
+
+/// Smallest exact periodic suffix with at least two complete cycles. A short
+/// prefix is allowed for the halt function's one-time prologue. Returns zero
+/// for a non-repeating or too-short stream.
+priv fn lcd_pc_period(pcs: Vec<u32>) -> u64 {
+    let count: u64 = pcs.len()
+    let start: u64 = 0u64
+    while start < count && start < 32u64 {
+        let period: u64 = 1u64
+        while period <= 32u64 && start + period * 2u64 <= count {
+            let matches: bool = true
+            let i: u64 = start
+            while i + period < count {
+                if pcs[i] != pcs[i + period] {
+                    matches = false
+                    break
+                }
+                i = i + 1u64
+            }
+            if matches { return period }
+            period = period + 1u64
+        }
+        start = start + 1u64
+    }
+    0u64
+}
+
+priv fn lcd_route_valid(state: blood_esp32_core.GpioPinState, io_mux: Option<u32>) -> bool {
+    state.output_enable && state.func_sel == blood_esp32_core.ST7789_MANUAL_ROUTE
+        && io_mux == .Some(0x1000u32)
+}
+
+priv fn lcd_test_route_state(enabled: bool, route: u32) -> blood_esp32_core.GpioPinState {
+    blood_esp32_core.GpioPinState {
+        output_level: false,
+        output_enable: enabled,
+        func_sel: route,
+        input_level: false,
+    }
+}
+
+/// Once a pin has been configured, every later instruction must preserve its
+/// enable, manual route, and IO_MUX selection. Returns the configured bit mask.
+priv fn lcd_check_routes(machine: blood_esp32_core.Machine, configured: u32) -> u32 {
+    let updated: u32 = configured
+    for pin in [4u32, 6u32, 7u32, 14u32, 15u32, 21u32, 22u32] {
+        let bit: u32 = 1u32 << pin
+        let state = machine.gpio_pin_state(pin)
+        if configured & bit != 0u32 {
+            assert lcd_route_valid(state, machine.io_mux_pin_value(pin))
+        } else if state.output_enable {
+            assert lcd_route_valid(state, machine.io_mux_pin_value(pin))
+            updated = updated | bit
+        }
+    }
+    updated
+}
+
+/// On every high SCLK sample, TF_CS must be effectively high and backlight
+/// effectively off in the register model, with the expected routes present.
+priv fn lcd_check_shared_safe(machine: blood_esp32_core.Machine) {
+    if machine.gpio_pin_state(7u32).output_level {
+        let tf = machine.gpio_pin_state(4u32)
+        let backlight = machine.gpio_pin_state(22u32)
+        assert lcd_route_valid(tf, machine.io_mux_pin_value(4u32)) && tf.output_level
+        assert lcd_route_valid(backlight, machine.io_mux_pin_value(22u32)) && !backlight.output_level
+    }
+}
+
+priv fn inspect_lcd_success(elf_path: str, path: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, blood_esp32_core.DirectBootError, blood_esp32_core.AccessFault, blood_esp32_core.CpuError }
+{
+    let halt_range = lcd_symbol_range(elf_path, ".lcd_main.halt$")?
+    let failure_range = lcd_symbol_range(elf_path, ".lcd_main.fail_after_config")?
+    let data = std.sys.Fs.read(path)?
+    let profile = blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C6)
+    let machine = blood_esp32_core.Machine.new(profile, 0u32)
+    machine.arm_rom_watchdog()
+    // Present the detected board's standard 480 MHz SPLL / 160 MHz preset.
+    machine.set_pcr_cpu_registers_for_test(0x2801_0200u32, 0u32, 0x0001_e014u32)
+    let loaded = machine.load_direct_boot_and_reset(data.view_of())?
+    assert loaded.entry == profile.flash_base + 8u32
+    assert loaded.bytes_loaded == data.len()
+
+    let config = blood_esp32_core.St7789Config {
+        mosi_pin: 6u32,
+        sclk_pin: 7u32,
+        cs_pin: 14u32,
+        dc_pin: 15u32,
+        width: 172u16,
+        height: 320u16,
+        x_offset: 34u16,
+        y_offset: 0u16,
+    }
+    let display = blood_esp32_core.St7789.new(config)
+    let bytes = Vec.new<blood_esp32_core.DecodedByte>()
+    let initial_pins = blood_esp32_core.St7789Pins {
+        mosi: machine.gpio_pin_state(config.mosi_pin),
+        sclk: machine.gpio_pin_state(config.sclk_pin),
+        cs: machine.gpio_pin_state(config.cs_pin),
+        dc: machine.gpio_pin_state(config.dc_pin),
+    }
+    let _ = display.observe_pins(initial_pins, 0u64)
+
+    let steps: u64 = 0u64
+    let completed: bool = false
+    let tf_seen_high: bool = false
+    let configured_routes: u32 = 0u32
+    while steps < LCD_MAX_INSTRUCTIONS {
+        let _ = machine.step_once()?
+        steps = steps + 1u64
+        configured_routes = lcd_check_routes(machine, configured_routes)
+        lcd_check_shared_safe(machine)
+        let pc = machine.pc()
+        assert !lcd_pc_in_range(pc, halt_range)
+        assert !lcd_pc_in_range(pc, failure_range)
+        let pins = blood_esp32_core.St7789Pins {
+            mosi: machine.gpio_pin_state(config.mosi_pin),
+            sclk: machine.gpio_pin_state(config.sclk_pin),
+            cs: machine.gpio_pin_state(config.cs_pin),
+            dc: machine.gpio_pin_state(config.dc_pin),
+        }
+        let decoded = display.observe_pins(pins, machine.instructions_executed())
+        if decoded is .Some(b) { bytes.push(b) }
+
+        // Once TF_CS has been configured high it must never go low again.
+        if machine.gpio_pin_state(4u32).output_level {
+            tf_seen_high = true
+        } else if tf_seen_high {
+            std.sys.Stdio.eprintln("LCD_INSPECT_FAIL TF_CS dropped low")
+            return 7u8
+        }
+        // This fixture has no backlight stage: the pin must remain low throughout.
+        if machine.gpio_pin_state(22u32).output_level {
+            std.sys.Stdio.eprintln("LCD_INSPECT_FAIL backlight turned on")
+            return 6u8
+        }
+        if machine.rom_delay_call_count() > LCD_EXPECTED_DELAY_CALLS {
+            std.sys.Stdio.eprintln("LCD_INSPECT_FAIL excess ROM delays ${machine.rom_delay_call_count()}")
+            return 8u8
+        }
+        if display.snapshot().pixels_written == 11_008u64
+            && machine.gpio_pin_state(config.cs_pin).output_level
+            && machine.rom_delay_call_count() == LCD_EXPECTED_DELAY_CALLS
+        {
+            completed = true
+            break
+        }
+        if machine.is_halted() {
+            std.sys.Stdio.eprintln("LCD_INSPECT_FAIL unexpected halt at ${steps}")
+            return 4u8
+        }
+    }
+    if !completed {
+        std.sys.Stdio.eprintln("LCD_INSPECT_FAIL limit steps=${steps} bytes=${bytes.len()} pixels=${display.snapshot().pixels_written} delays=${machine.rom_delay_call_count()} error=${display.snapshot().protocol_error}")
+        return 5u8
+    }
+
+    assert tf_seen_high
+    assert bytes.len() == LCD_EXPECTED_BYTES
+    let snapshot = display.snapshot()
+    assert snapshot.protocol_error is .None
+    assert snapshot.display_on
+    assert snapshot.madctl == 0x48u8
+    assert snapshot.color_mode == 0x55u8
+    assert snapshot.window_valid
+    assert snapshot.pixels_written == 11_008u64
+    assert snapshot.ramwr_saturated
+    assert machine.rom_delay_call_count() == LCD_EXPECTED_DELAY_CALLS
+    assert machine.rom_delay_total_us() == LCD_EXPECTED_DELAY_TOTAL_US
+    assert machine.rom_update_calls() == [160u32]
+    assert machine.rom_frequency_mhz() == 160u32
+    assert machine.pcr_sysclk_conf() == 0x2801_0200u32
+    assert machine.pcr_cpu_freq_conf() == 0u32
+    assert machine.pcr_freq_query_0() == 0x0001_e014u32
+    assert machine.pcr_read_count() >= 3u64
+    assert machine.pcr_read_mask() == blood_esp32_core.PCR_READ_ALL_CPU
+    assert machine.timg_wdtconfig0() & (1u32 << 14u32) == 0u32
+    assert machine.timg_wdtconfig0() & (1u32 << 31u32) == 0u32
+    assert machine.timg_wdtconfig0() & (1u32 << 22u32) == 0u32
+    assert machine.timg_write_protected()
+    let timg_writes = machine.timg_writes()
+    assert machine.timg_write_count() == 4u64
+    assert timg_writes.len() == 4u64
+    assert timg_writes[0].offset == 0x64u32
+    assert timg_writes[0].value == 0x50d8_3aa1u32
+    assert timg_writes[1].offset == 0x48u32
+    assert timg_writes[1].value == 0x0004_8000u32
+    assert timg_writes[2].offset == 0x48u32
+    assert timg_writes[2].value == 0x0044_8000u32
+    assert timg_writes[3].offset == 0x64u32
+    assert timg_writes[3].value == 0u32
+    for write in timg_writes { assert write.applied }
+
+    // Exact vendor init stream: value, then whether it is parameter data.
+    let expected = [
+        (0x11u8, false),
+        (0x36u8, false), (0x00u8, true),
+        (0x3au8, false), (0x55u8, true),
+        (0xb0u8, false), (0x00u8, true), (0xe8u8, true),
+        (0xb2u8, false), (0x0cu8, true), (0x0cu8, true), (0x00u8, true), (0x33u8, true), (0x33u8, true),
+        (0xb7u8, false), (0x75u8, true),
+        (0xbbu8, false), (0x1au8, true),
+        (0xc0u8, false), (0x80u8, true),
+        (0xc2u8, false), (0x01u8, true), (0xffu8, true),
+        (0xc3u8, false), (0x13u8, true),
+        (0xc4u8, false), (0x20u8, true),
+        (0xc6u8, false), (0x0fu8, true),
+        (0xd0u8, false), (0xa4u8, true),
+        (0xe0u8, false), (0xd0u8, true), (0x0du8, true), (0x14u8, true), (0x0du8, true), (0x0du8, true), (0x09u8, true), (0x38u8, true), (0x44u8, true), (0x4eu8, true), (0x3au8, true), (0x17u8, true), (0x18u8, true), (0x2fu8, true), (0x30u8, true),
+        (0xe1u8, false), (0xd0u8, true), (0x09u8, true), (0x0fu8, true), (0x08u8, true), (0x07u8, true), (0x14u8, true), (0x37u8, true), (0x44u8, true), (0x4du8, true), (0x38u8, true), (0x15u8, true), (0x16u8, true), (0x2cu8, true), (0x2eu8, true),
+        (0x21u8, false),
+        (0x29u8, false),
+        (0x2cu8, false),
+        (0x36u8, false), (0x48u8, true),
+        (0x29u8, false),
+    ]
+    assert expected.len() == 67u64
+    for i in 0..expected.len() {
+        assert bytes[i].value == expected[i].0
+        assert bytes[i].is_data == expected[i].1
+    }
+
+    // Pattern command bytes begin immediately after the 67 init bytes.
+    let pattern_header = [
+        (0x2au8, false), (0x00u8, true), (0x22u8, true), (0x00u8, true), (0xcdu8, true),
+        (0x2bu8, false), (0x00u8, true), (0x80u8, true), (0x00u8, true), (0xbfu8, true),
+        (0x2cu8, false),
+    ]
+    for i in 0..pattern_header.len() {
+        assert bytes[67u64 + i].value == pattern_header[i].0
+        assert bytes[67u64 + i].is_data == pattern_header[i].1
+    }
+
+    // Independently check every wire pixel byte and every decoded pixel.
+    let row: u16 = 0u16
+    while row < 64u16 {
+        let color = lcd_expected_color(row)
+        let high: u8 = (color >> 8u16).to_u8()
+        let low: u8 = color.to_u8()
+        let column: u16 = 0u16
+        while column < 172u16 {
+            let pixel_index: u64 = row.to_u64() * 172u64 + column.to_u64()
+            let wire_index: u64 = 78u64 + pixel_index * 2u64
+            assert bytes[wire_index].is_data
+            assert bytes[wire_index].value == high
+            assert bytes[wire_index + 1u64].is_data
+            assert bytes[wire_index + 1u64].value == low
+            assert display.pixel(column, 128u16 + row) == .Some(color)
+            column = column + 1u16
+        }
+        row = row + 1u16
+    }
+
+    // Enter the actual non-inlined halt symbol and record 128 consecutive PCs.
+    // The exact period check requires at least two complete cycles; any PC
+    // outside that symbol fails instead of accepting an arbitrary revisit.
+    let halt_pcs = Vec.new<u32>()
+    let halt_entered: bool = false
+    let halt_steps: u64 = 0u64
+    while halt_steps < 4_096u64 && halt_pcs.len() < 128u64 {
+        assert !machine.is_halted()
+        let _ = machine.step_once()?
+        steps = steps + 1u64
+        configured_routes = lcd_check_routes(machine, configured_routes)
+        lcd_check_shared_safe(machine)
+        let pins = blood_esp32_core.St7789Pins {
+            mosi: machine.gpio_pin_state(config.mosi_pin),
+            sclk: machine.gpio_pin_state(config.sclk_pin),
+            cs: machine.gpio_pin_state(config.cs_pin),
+            dc: machine.gpio_pin_state(config.dc_pin),
+        }
+        let decoded = display.observe_pins(pins, machine.instructions_executed())
+        if decoded is .Some(b) { bytes.push(b) }
+        assert bytes.len() == LCD_EXPECTED_BYTES
+        assert machine.rom_delay_call_count() == LCD_EXPECTED_DELAY_CALLS
+        assert machine.gpio_pin_state(4u32).output_level
+        assert !machine.gpio_pin_state(22u32).output_level
+        let pc = machine.pc()
+        assert !lcd_pc_in_range(pc, failure_range)
+        if lcd_pc_in_range(pc, halt_range) { halt_entered = true }
+        if halt_entered {
+            assert lcd_pc_in_range(pc, halt_range)
+            halt_pcs.push(pc)
+        }
+        halt_steps = halt_steps + 1u64
+    }
+    assert halt_entered
+    assert halt_pcs.len() == 128u64
+    assert lcd_pc_period(halt_pcs) > 0u64
+
+    for _ in 0..256u64 {
+        assert !machine.is_halted()
+        let _ = machine.step_once()?
+        steps = steps + 1u64
+        assert lcd_pc_in_range(machine.pc(), halt_range)
+        configured_routes = lcd_check_routes(machine, configured_routes)
+        lcd_check_shared_safe(machine)
+        let pins = blood_esp32_core.St7789Pins {
+            mosi: machine.gpio_pin_state(config.mosi_pin),
+            sclk: machine.gpio_pin_state(config.sclk_pin),
+            cs: machine.gpio_pin_state(config.cs_pin),
+            dc: machine.gpio_pin_state(config.dc_pin),
+        }
+        let decoded = display.observe_pins(pins, machine.instructions_executed())
+        if decoded is .Some(b) { bytes.push(b) }
+        assert bytes.len() == LCD_EXPECTED_BYTES
+        assert machine.rom_delay_call_count() == LCD_EXPECTED_DELAY_CALLS
+        assert machine.gpio_pin_state(4u32).output_level
+        assert !machine.gpio_pin_state(22u32).output_level
+    }
+    assert configured_routes == ((1u32 << 4u32) | (1u32 << 6u32) | (1u32 << 7u32)
+        | (1u32 << 14u32) | (1u32 << 15u32) | (1u32 << 21u32) | (1u32 << 22u32))
+
+    // Refresh all decoder state after the soak so a late partial-CS/protocol
+    // error cannot hide behind the earlier successful snapshot.
+    let final_snapshot = display.snapshot()
+    assert final_snapshot.protocol_error is .None
+    assert final_snapshot.display_on
+    assert final_snapshot.madctl == 0x48u8
+    assert final_snapshot.color_mode == 0x55u8
+    assert final_snapshot.window_valid
+    assert final_snapshot.pixels_written == 11_008u64
+    assert final_snapshot.ramwr_saturated
+
+    // Final safe pin state; PWM is intentionally not part of this entry.
+    assert machine.gpio_pin_state(4u32).output_level
+    assert machine.gpio_pin_state(4u32).output_enable
+    assert machine.gpio_func_sel(4u32) == 0x280u32
+    assert !machine.gpio_pin_state(22u32).output_level
+    assert machine.gpio_pin_state(22u32).output_enable
+    assert machine.gpio_func_sel(22u32) == 0x280u32
+    assert machine.gpio_pin_state(14u32).output_level
+    assert !machine.gpio_pin_state(7u32).output_level
+    assert machine.gpio_pin_state(21u32).output_level
+    assert !machine.is_halted()
+
+    std.sys.Stdio.eprintln("LCD_INSPECT_OK steps=${steps} bytes=${bytes.len()} pixels=${final_snapshot.pixels_written} delays=${machine.rom_delay_call_count()} delay_total_us=${machine.rom_delay_total_us()} tf_cs_high=true backlight_off=true")
+    0u8
+}
+
+priv fn inspect_lcd_clock_failure(elf_path: str, path: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, blood_esp32_core.DirectBootError, blood_esp32_core.AccessFault, blood_esp32_core.CpuError }
+{
+    let halt_range = lcd_symbol_range(elf_path, ".lcd_main.halt$")?
+    let failure_range = lcd_symbol_range(elf_path, ".lcd_main.fail_after_config")?
+    let data = std.sys.Fs.read(path)?
+    let profile = blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C6)
+    let machine = blood_esp32_core.Machine.new(profile, 0u32)
+    machine.arm_rom_watchdog()
+    // FOSC is intentionally unsupported by the fail-closed ROM-delay decoder.
+    machine.set_pcr_cpu_registers_for_test(0x2802_0200u32, 0u32, 0x0001_e014u32)
+    let loaded = machine.load_direct_boot_and_reset(data.view_of())?
+    assert loaded.entry == profile.flash_base + 8u32
+
+    let config = blood_esp32_core.St7789Config {
+        mosi_pin: 6u32,
+        sclk_pin: 7u32,
+        cs_pin: 14u32,
+        dc_pin: 15u32,
+        width: 172u16,
+        height: 320u16,
+        x_offset: 34u16,
+        y_offset: 0u16,
+    }
+    let display = blood_esp32_core.St7789.new(config)
+    let bytes = Vec.new<blood_esp32_core.DecodedByte>()
+    let initial_pins = blood_esp32_core.St7789Pins {
+        mosi: machine.gpio_pin_state(config.mosi_pin),
+        sclk: machine.gpio_pin_state(config.sclk_pin),
+        cs: machine.gpio_pin_state(config.cs_pin),
+        dc: machine.gpio_pin_state(config.dc_pin),
+    }
+    let _ = display.observe_pins(initial_pins, 0u64)
+
+    let steps: u64 = 0u64
+    let tf_seen_high: bool = false
+    let failure_seen: bool = false
+    let halt_entered: bool = false
+    let halt_pcs = Vec.new<u32>()
+    let configured_routes: u32 = 0u32
+    while steps < LCD_MAX_INSTRUCTIONS && halt_pcs.len() < 128u64 {
+        assert !machine.is_halted()
+        let _ = machine.step_once()?
+        steps = steps + 1u64
+        configured_routes = lcd_check_routes(machine, configured_routes)
+        lcd_check_shared_safe(machine)
+        let pins = blood_esp32_core.St7789Pins {
+            mosi: machine.gpio_pin_state(config.mosi_pin),
+            sclk: machine.gpio_pin_state(config.sclk_pin),
+            cs: machine.gpio_pin_state(config.cs_pin),
+            dc: machine.gpio_pin_state(config.dc_pin),
+        }
+        let decoded = display.observe_pins(pins, machine.instructions_executed())
+        if decoded is .Some(b) { bytes.push(b) }
+        assert bytes.len() == 0u64
+        assert machine.rom_delay_call_count() == 0u64
+        assert !machine.gpio_pin_state(22u32).output_level
+        if machine.gpio_pin_state(4u32).output_level {
+            tf_seen_high = true
+        } else {
+            assert !tf_seen_high
+        }
+
+        let pc = machine.pc()
+        if lcd_pc_in_range(pc, failure_range) {
+            // Entering safe_failure before all three PCR reads is a failure.
+            assert machine.pcr_read_mask() == blood_esp32_core.PCR_READ_ALL_CPU
+            failure_seen = true
+        }
+        if lcd_pc_in_range(pc, halt_range) {
+            assert failure_seen
+            assert machine.pcr_read_mask() == blood_esp32_core.PCR_READ_ALL_CPU
+            halt_entered = true
+        }
+        if halt_entered {
+            assert lcd_pc_in_range(pc, halt_range)
+            halt_pcs.push(pc)
+        }
+    }
+    assert failure_seen
+    assert halt_entered
+    assert halt_pcs.len() == 128u64
+    assert lcd_pc_period(halt_pcs) > 0u64
+    assert tf_seen_high
+    assert machine.pcr_read_count() >= 3u64
+    assert machine.pcr_read_mask() == blood_esp32_core.PCR_READ_ALL_CPU
+    assert machine.timg_write_count() == 4u64
+    assert machine.timg_wdtconfig0() & (1u32 << 14u32) == 0u32
+    assert machine.timg_wdtconfig0() & (1u32 << 31u32) == 0u32
+    assert machine.timg_write_protected()
+    assert machine.rom_update_call_count() == 0u64
+    assert machine.rom_update_calls().len() == 0u64
+    assert machine.rom_delay_total_us() == 0u64
+    assert machine.pcr_sysclk_conf() == 0x2802_0200u32
+    assert machine.pcr_cpu_freq_conf() == 0u32
+    assert machine.pcr_freq_query_0() == 0x0001_e014u32
+
+    // Soak inside the proven halt symbol: no return, wire data, delay, route
+    // regression, or unsafe output transition is permitted.
+    for _ in 0..256u64 {
+        assert !machine.is_halted()
+        let _ = machine.step_once()?
+        steps = steps + 1u64
+        assert lcd_pc_in_range(machine.pc(), halt_range)
+        configured_routes = lcd_check_routes(machine, configured_routes)
+        lcd_check_shared_safe(machine)
+        let pins = blood_esp32_core.St7789Pins {
+            mosi: machine.gpio_pin_state(config.mosi_pin),
+            sclk: machine.gpio_pin_state(config.sclk_pin),
+            cs: machine.gpio_pin_state(config.cs_pin),
+            dc: machine.gpio_pin_state(config.dc_pin),
+        }
+        let decoded = display.observe_pins(pins, machine.instructions_executed())
+        if decoded is .Some(b) { bytes.push(b) }
+        assert bytes.len() == 0u64
+        assert machine.rom_delay_call_count() == 0u64
+        assert machine.gpio_pin_state(4u32).output_level
+        assert !machine.gpio_pin_state(22u32).output_level
+    }
+    assert configured_routes == ((1u32 << 4u32) | (1u32 << 6u32) | (1u32 << 7u32)
+        | (1u32 << 14u32) | (1u32 << 15u32) | (1u32 << 21u32) | (1u32 << 22u32))
+    let final_snapshot = display.snapshot()
+
+    assert machine.gpio_pin_state(4u32).output_level
+    assert machine.gpio_pin_state(4u32).output_enable
+    assert !machine.gpio_pin_state(22u32).output_level
+    assert machine.gpio_pin_state(22u32).output_enable
+    assert machine.gpio_pin_state(14u32).output_level
+    assert machine.gpio_pin_state(14u32).output_enable
+    assert !machine.gpio_pin_state(7u32).output_level
+    assert !machine.gpio_pin_state(6u32).output_level
+    assert !machine.gpio_pin_state(15u32).output_level
+    assert !machine.gpio_pin_state(21u32).output_level
+    assert machine.gpio_pin_state(21u32).output_enable
+    assert final_snapshot.pixels_written == 0u64
+    assert final_snapshot.protocol_error is .None
+    assert !machine.is_halted()
+
+    std.sys.Stdio.eprintln("LCD_CLOCK_FAILURE_OK steps=${steps} bytes=0 delays=0 tf_cs_high=true backlight_off=true reset_low=true")
+    0u8
+}
+
+test "LCD acceptance helpers reject noncycles and incorrect routes" {
+    let cyclic = Vec.new<u32>()
+    let noncycle = Vec.new<u32>()
+    for i in 0..12u64 {
+        cyclic.push((i % 3u64).to_u32())
+        noncycle.push(i.to_u32())
+    }
+    assert lcd_pc_period(cyclic) == 3u64
+    assert lcd_pc_period(noncycle) == 0u64
+
+    let valid = lcd_test_route_state(true, blood_esp32_core.ST7789_MANUAL_ROUTE)
+    assert lcd_route_valid(valid, .Some(0x1000u32))
+    assert !lcd_route_valid(valid, .Some(0x0800u32))
+    assert !lcd_route_valid(valid, .None)
+    assert !lcd_route_valid(lcd_test_route_state(true, 0u32), .Some(0x1000u32))
+    assert !lcd_route_valid(lcd_test_route_state(false, blood_esp32_core.ST7789_MANUAL_ROUTE), .Some(0x1000u32))
+}
+
+priv fn lcd_fixture_config(opt: str, out: str) -> Config
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    fresh_directory(out)?
+    Config {
+        chip: blood_esp32_builder.chip.Chip.C6,
+        target_dir: target_directory()?,
+        out_dir: out.clone(),
+        opt: opt.clone(),
+        entry_override: "blood_esp32_target.lcd_main.main",
+        format: .DirectBoot,
+    }
+}
+
+@timeout(ms: 60000)
+test "LCD project entry O1 protocol pixels routes halt and clock failure" {
+    provide { std.sys.Host } {
+        let out = "/tmp/blood-lcd-acceptance/o1"
+        let cfg = lcd_fixture_config("1", out)?
+        assert build(cfg)? == 0u8
+        assert inspect_lcd_success("$out/firmware.elf", "$out/firmware.bin")? == 0u8
+        assert inspect_lcd_clock_failure("$out/firmware.elf", "$out/firmware.bin")? == 0u8
+    }
+}
+
+@timeout(ms: 180000)
+test "LCD project entry O0 repeats the register-level protocol and pixel oracle" {
+    provide { std.sys.Host } {
+        let out = "/tmp/blood-lcd-acceptance/o0"
+        let cfg = lcd_fixture_config("0", out)?
+        assert build(cfg)? == 0u8
+        assert inspect_lcd_success("$out/firmware.elf", "$out/firmware.bin")? == 0u8
+    }
+}

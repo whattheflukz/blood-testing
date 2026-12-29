@@ -28,6 +28,9 @@ Package {
         "_blood_phase3_read_mcause",
         "_blood_phase3_read_mtval",
         "_blood_phase3_read_mstatus",
+        "ets_delay_us",
+        "ets_get_cpu_frequency",
+        "ets_update_cpu_frequency",
         "@indirect",
     ] }
 }

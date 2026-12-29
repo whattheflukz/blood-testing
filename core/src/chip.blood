@@ -46,6 +46,14 @@ pub struct ChipProfile {
     pub iram_dram_offset: u32,
     /// Disjoint linker regions within the physical RAM window.
     pub regions: MemoryRegions,
+    /// Modeled flash-window base CPU address. C6 ROM direct boot maps flash
+    /// offset 0 here for both instruction and data access. Zero means that no
+    /// flash window is modeled; C3's split-IROM/DROM direct boot is outside
+    /// this C6-only model, not absent from the hardware.
+    pub flash_base: u32,
+    /// Modeled flash-window size in bytes (C6: 16 MiB); zero when no window is
+    /// modeled.
+    pub flash_size: u64,
 }
 
 pub const UART_FIFO_OFFSET: u32 = 0x00u32
@@ -72,6 +80,12 @@ pub const C3_DRAM_BASE: u32 = 0x3fc8_0000u32
 pub const C3_IRAM_BASE: u32 = 0x4038_0000u32
 pub const C3_IRAM_DRAM_OFFSET: u32 = C3_IRAM_BASE - C3_DRAM_BASE // 0x0070_0000
 pub const C6_RAM_BASE: u32 = 0x4080_0000u32
+
+/// C6 ROM direct-boot flash window base: the ROM maps flash offset 0 at this
+/// CPU address for both instruction and data access.
+pub const C6_FLASH_BASE: u32 = 0x4200_0000u32
+/// C6 ROM direct-boot flash window size: 16 MiB.
+pub const C6_FLASH_SIZE: u64 = 0x100_0000u64
 
 pub const C3_UART_BASE: u32 = 0x6000_0000u32
 pub const C3_GPIO_BASE: u32 = 0x6000_4000u32
@@ -128,6 +142,8 @@ pub fn ChipProfile.for_chip(chip: Chip) -> ChipProfile {
                 stack_top: stack_top,
                 iram_dram_offset: C3_IRAM_DRAM_OFFSET,
                 regions: regions,
+                flash_base: 0u32,
+                flash_size: 0u64,
             }
         }
         Chip.C6 => {
@@ -145,6 +161,8 @@ pub fn ChipProfile.for_chip(chip: Chip) -> ChipProfile {
                 stack_top: stack_top,
                 iram_dram_offset: 0u32,
                 regions: regions,
+                flash_base: C6_FLASH_BASE,
+                flash_size: C6_FLASH_SIZE,
             }
         }
     }
@@ -172,6 +190,26 @@ pub fn ChipProfile.physical_range(p: ChipProfile, addr: u32, size: u64) -> Optio
     .Some((start, start + size))
 }
 
+/// Maps a CPU address to a modeled flash-window byte offset, or `.None` when
+/// the profile has no modeled window or `addr` lies outside it. All arithmetic
+/// is done in u64 so window-edge checks cannot overflow.
+pub fn ChipProfile.flash_offset(p: ChipProfile, addr: u32) -> Option<u64> {
+    if p.flash_size == 0u64 { return .None }
+    if addr >= p.flash_base {
+        let off: u64 = (addr - p.flash_base).to_u64()
+        if off < p.flash_size { return .Some(off) }
+    }
+    .None
+}
+
+/// Returns the flash-window half-open range `[start, end)` for `size` bytes at
+/// `addr`, or `.None` when any part lies outside the declared flash window.
+pub fn ChipProfile.flash_range(p: ChipProfile, addr: u32, size: u64) -> Option<(u64, u64)> {
+    let .Some(start) = p.flash_offset(addr) else { return .None }
+    if size > p.flash_size - start { return .None }
+    .Some((start, start + size))
+}
+
 /// Parses a `--chip` value.
 pub fn Chip.parse(s: str) -> Option<Chip> {
     if s == "c3" { .Some(Chip.C3) } else if s == "c6" { .Some(Chip.C6) } else { .None }
@@ -193,6 +231,9 @@ test "c3 profile" {
     assert p.regions.data_lma_base == 0x3fcc_6710u32
     assert p.regions.heap_base == 0x3fcd_6710u32
     assert p.regions.stack_base == 0x3fcd_a710u32
+    // C3 split-IROM/DROM direct boot is not modeled in this C6-only profile.
+    assert p.flash_base == 0u32
+    assert p.flash_size == 0u64
 }
 
 test "c6 profile" {
@@ -209,6 +250,9 @@ test "c6 profile" {
     assert p.regions.data_lma_base == 0x4086_6610u32
     assert p.regions.heap_base == 0x4087_6610u32
     assert p.regions.stack_base == 0x4087_a610u32
+    // C6 ROM direct boot maps flash offset 0 at 0x4200_0000 for 16 MiB.
+    assert p.flash_base == 0x4200_0000u32
+    assert p.flash_size == 0x100_0000u64
 }
 
 test "memory regions are contiguous in physical RAM" {
@@ -245,4 +289,27 @@ test "chip parse" {
     assert Chip.parse("c3") == .Some(Chip.C3)
     assert Chip.parse("c6") == .Some(Chip.C6)
     assert Chip.parse("c5") is .None
+}
+
+test "c6 flash window helpers" {
+    let p = ChipProfile.for_chip(Chip.C6)
+    assert p.flash_offset(0x4200_0000u32) == .Some(0u64)
+    assert p.flash_offset(0x4200_0008u32) == .Some(8u64)
+    assert p.flash_offset(0x42ff_fffcu32) == .Some(0xff_fffcu64)
+    // One past the window end and below the window base are outside.
+    assert p.flash_offset(0x4300_0000u32) is .None
+    assert p.flash_offset(0x41ff_ffffu32) is .None
+    assert p.flash_range(0x4200_0000u32, 4u64) == .Some((0u64, 4u64))
+    assert p.flash_range(0x42ff_fffcu32, 4u64) == .Some((0xff_fffcu64, 0x100_0000u64))
+    // Ranges crossing the window boundary are rejected.
+    assert p.flash_range(0x42ff_fffcu32, 8u64) is .None
+    assert p.flash_range(0x4300_0000u32, 1u64) is .None
+    assert p.flash_range(0x41ff_ffffu32, 4u64) is .None
+}
+
+test "c3 flash window is not modeled" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    assert p.flash_offset(0x4200_0000u32) is .None
+    assert p.flash_offset(0u32) is .None
+    assert p.flash_range(0x4200_0000u32, 4u64) is .None
 }

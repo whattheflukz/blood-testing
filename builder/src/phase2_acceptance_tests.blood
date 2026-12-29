@@ -30,6 +30,7 @@ priv fn fixture_config(chip: blood_esp32_builder.chip.Chip, opt: str, entry: str
         opt: opt.clone(),
         entry_override: entry.clone(),
         out_dir: out.clone(),
+        format: .Ram,
     }
 }
 
