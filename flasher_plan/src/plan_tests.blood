@@ -1,0 +1,531 @@
+namespace blood_esp32_flasher_plan
+
+// Offline planner acceptance tests. Golden digest constants were derived
+// independently with Python hashlib (development-time oracle only), using the
+// exact fixture constructions below. No hardware, filesystem, or network is
+// accessed. std.crypto remains UNAUDITED upstream; these vectors are not an
+// audit of that implementation.
+
+priv fn pattern_byte(i: u64) -> u8 {
+    ((i * 37u64 + 11u64) % 256u64).to_u8()
+}
+
+priv fn pattern_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push(pattern_byte(i))
+    }
+    out
+}
+
+priv fn direct_image(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    out.push_u32_le(blood_esp32_core.DIRECT_BOOT_MAGIC)
+    out.push_u32_le(blood_esp32_core.DIRECT_BOOT_MAGIC)
+    for i in 8u64..n {
+        out.push(pattern_byte(i))
+    }
+    out
+}
+
+/// Builds the exact 48-byte-minimum ESP fixture used by the independent
+/// oracle, then appends deterministic trailing bytes to reach `n`. Trailing
+/// bytes are intentionally outside the ESP checksum/digest and are accepted
+/// and reported by the core parser.
+priv fn esp_image(n: u64, min_rev: u8, min_full: u16, max_full: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    out.push(0xE9u8)
+    out.push(1u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u32_le(0x40800000u32)
+    out.push(0xEEu8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u16_le(13u16)
+    out.push(min_rev)
+    out.push_u16_le(min_full)
+    out.push_u16_le(max_full)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8) // append_digest = 0
+    out.push_u32_le(0x40800000u32)
+    out.push_u32_le(4u32)
+    out.push_bytes([0x01u8, 0x02u8, 0x03u8, 0x04u8])
+    let pos: u64 = out.len()
+    let checksum_offset: u64 = pos | 0x0Fu64
+    for _ in 0..(checksum_offset - pos) {
+        out.push(0u8)
+    }
+    out.push(0xEBu8) // 0xEF ^ 1 ^ 2 ^ 3 ^ 4
+    for i in out.len()..n {
+        out.push(pattern_byte(i))
+    }
+    out
+}
+
+priv fn constraints() -> PlanConstraints {
+    PlanConstraints {
+        flash_bound: .None,
+        chip_revision: .None,
+        direct_boot_ack: true,
+    }
+}
+
+priv fn direct_plan(data: [u8], offset: u64) -> WritePlan fails { PlanError } {
+    build_write_plan(data, offset, .Auto, .None, constraints())?
+}
+
+// --- Independent digest vectors ---
+
+test "plan md5 RFC 1321 empty and abc vectors" {
+    assert md5_hex([]) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert md5_hex([0x61u8, 0x62u8, 0x63u8]) == "900150983cd24fb0d6963f7d28e17f72"
+}
+
+test "plan md5 independent padding and multiblock vectors" {
+    assert md5_hex(pattern_bytes(55u64).view_of()) == "d872aa0473a24da995ce4ac518ade767"
+    assert md5_hex(pattern_bytes(56u64).view_of()) == "e23567645846677c205de80f9779081b"
+    assert md5_hex(pattern_bytes(63u64).view_of()) == "4775b66278a8fc132ff80923378216cd"
+    assert md5_hex(pattern_bytes(64u64).view_of()) == "71e123b70c7aa64826fcfe472694cd1c"
+    assert md5_hex(pattern_bytes(65u64).view_of()) == "5949948f26e35203661075214faa3966"
+    assert md5_hex(pattern_bytes(1000u64).view_of()) == "c3cb8ae118768782aa1896d7fb2827ef"
+}
+
+// --- TV-1: basic preparation and logical/wire separation ---
+
+test "plan TV-1 prepared size blocks wire padding and logical MD5" {
+    let image: Vec<u8> = direct_image(0x601u64)
+    let plan: WritePlan = direct_plan(image.view_of(), 0u64)?
+    assert plan.format == .DirectBoot
+    assert plan.image_size == 0x601u64
+    assert plan.image_sha256 == "d59d28e89a4a182d96c0ddcf155c5c40b70f80dd37b739ae3c05750c9b5f3470"
+    assert plan.sector_prefix == 0u64
+    assert plan.base_address == 0u64
+    assert plan.prepared_size == 0x604u64
+    assert plan.num_blocks == 2u64
+    assert plan.wire_size == 0x800u64
+    assert plan.wire_padding == 0x1FCu64
+    assert plan.erase_size == 0x604u64
+    assert plan.erase_end == 0x1000u64
+    assert plan.md5_address == 0u64
+    assert plan.md5_size == 0x604u64
+    assert plan.prepared_md5 == "afadcf7e27f2c46ea63a9fc05b7bdd9d"
+    assert !plan.revision_checked
+    for i in 0..image.len() {
+        assert plan.prepared[i] == image[i]
+    }
+    for i in image.len()..plan.prepared.len() {
+        assert plan.prepared[i] == 0xFFu8
+    }
+    let .Some(first) = plan_chunk(plan, 0u64) else { assert false }
+    let .Some(second) = plan_chunk(plan, 1u64) else { assert false }
+    assert first.len() == 0x400u64
+    assert second.len() == 0x204u64
+    assert plan_chunk(plan, 2u64) is .None
+}
+
+test "plan TV-1 canonical form and plan hash match independent oracle" {
+    let image: Vec<u8> = direct_image(0x601u64)
+    let plan: WritePlan = direct_plan(image.view_of(), 0u64)?
+    let expected: str = r#"version=blood-c6-write-plan-v1
+format=direct-boot
+image_size=1537
+image_sha256=d59d28e89a4a182d96c0ddcf155c5c40b70f80dd37b739ae3c05750c9b5f3470
+requested_offset=0
+sector_prefix=0
+base_address=0
+prepared_size=1540
+num_blocks=2
+wire_size=2048
+wire_padding=508
+erase_size=1540
+erase_end=4096
+md5_address=0
+md5_size=1540
+prepared_md5=afadcf7e27f2c46ea63a9fc05b7bdd9d
+flash_bound=16777216
+revision_checked=0
+"#
+    assert canonical_plan(plan) == expected
+    assert plan.plan_sha256 == "70e51c3587b7b09c8d9fbfb1a17b4770649479f1f3e021b590a04d5a4d77769f"
+}
+
+// --- TV-2: sector prefix on a valid ESP image ---
+
+test "plan TV-2 sector prefix is logical but wire tail is not" {
+    let image: Vec<u8> = esp_image(0x100u64, 0u8, 0u16, 0u16)
+    let cs: PlanConstraints = PlanConstraints {
+        flash_bound: .None,
+        chip_revision: .Some(ChipRevision { major: 0u32, minor: 2u32 }),
+        direct_boot_ack: false,
+    }
+    let plan: WritePlan = build_write_plan(image.view_of(), 0x1800u64, .Auto, .None, cs)?
+    assert plan.format == .Esp
+    assert plan.revision_checked
+    assert plan.image_sha256 == "a81905c9323d7d8372dcc2dbeb6297d867cb46faa5760ee08cf93fd85fc7eb0b"
+    assert plan.requested_offset == 0x1800u64
+    assert plan.sector_prefix == 0x800u64
+    assert plan.base_address == 0x1000u64
+    assert plan.prepared_size == 0x900u64
+    assert plan.num_blocks == 3u64
+    assert plan.wire_size == 0xC00u64
+    assert plan.wire_padding == 0x300u64
+    assert plan.erase_size == 0x900u64
+    assert plan.erase_end == 0x2000u64
+    assert plan.md5_address == 0x1000u64
+    assert plan.md5_size == 0x900u64
+    assert plan.prepared_md5 == "522799ca5e5d2f0114681b54492b0ef7"
+    for i in 0..0x800u64 {
+        assert plan.prepared[i] == 0xFFu8
+    }
+    for i in 0..image.len() {
+        assert plan.prepared[0x800u64 + i] == image[i]
+    }
+    let .Some(chunk0) = plan_chunk(plan, 0u64) else { assert false }
+    let .Some(chunk1) = plan_chunk(plan, 1u64) else { assert false }
+    let .Some(chunk2) = plan_chunk(plan, 2u64) else { assert false }
+    assert chunk0.len() == 0x400u64
+    assert chunk1.len() == 0x400u64
+    assert chunk2.len() == 0x100u64
+}
+
+test "plan combined sector prefix and 4-byte pad preserve requested offset" {
+    let image: Vec<u8> = esp_image(0x101u64, 0u8, 0u16, 0u16)
+    let plan: WritePlan = direct_plan(image.view_of(), 0x1801u64)?
+    assert plan.sector_prefix == 0x801u64
+    assert plan.base_address == 0x1000u64
+    assert plan.prepared_size == 0x905u64
+    assert plan.wire_padding == 0x2FBu64
+    assert plan.erase_end == 0x2000u64
+    assert plan.prepared_md5 == "2cc80851efda37df58e40510550ba45c"
+    for i in 0..0x801u64 {
+        assert plan.prepared[i] == 0xFFu8
+    }
+    for i in 0..image.len() {
+        assert plan.prepared[0x801u64 + i] == image[i]
+    }
+    for i in 0x801u64 + image.len()..plan.prepared.len() {
+        assert plan.prepared[i] == 0xFFu8
+    }
+    assert plan.base_address + plan.sector_prefix == plan.requested_offset
+}
+
+// --- TV-3: exact wire boundary ---
+
+test "plan TV-3 exact 0x400 image has no wire padding" {
+    let image: Vec<u8> = direct_image(0x400u64)
+    let plan: WritePlan = direct_plan(image.view_of(), 0u64)?
+    assert plan.prepared_size == 0x400u64
+    assert plan.num_blocks == 1u64
+    assert plan.wire_size == 0x400u64
+    assert plan.wire_padding == 0u64
+    assert plan.erase_size == 0x400u64
+    assert plan.erase_end == 0x1000u64
+    assert plan.prepared_md5 == "c6e2dedd512144d76477eee317b15955"
+    let .Some(chunk) = plan_chunk(plan, 0u64) else { assert false }
+    assert chunk.len() == 0x400u64
+}
+
+// --- Format and direct-boot policy ---
+
+test "plan direct-boot requires offset zero and explicit no-chip-id ack" {
+    let image: Vec<u8> = direct_image(0x100u64)
+    let nonzero: bool = try {
+        let _ = direct_plan(image.view_of(), 0x1000u64)?
+        false
+    } catch {
+        PlanError.DirectBootOffsetNotZero { offset } => offset == 0x1000u64,
+        _ => ?,
+    }
+    assert nonzero
+
+    let no_ack: PlanConstraints = PlanConstraints {
+        flash_bound: .None,
+        chip_revision: .None,
+        direct_boot_ack: false,
+    }
+    let ack_required: bool = try {
+        let _ = build_write_plan(image.view_of(), 0u64, .Auto, .None, no_ack)?
+        false
+    } catch {
+        PlanError.DirectBootAckRequired => true,
+        _ => ?,
+    }
+    assert ack_required
+}
+
+test "plan format mismatch unknown empty and oversize inputs fail" {
+    let image: Vec<u8> = direct_image(0x100u64)
+    let mismatch: bool = try {
+        let _ = build_write_plan(image.view_of(), 0u64, .Esp, .None, constraints())?
+        false
+    } catch {
+        PlanError.FormatMismatch { .. } => true,
+        _ => ?,
+    }
+    assert mismatch
+    let unknown: bool = try {
+        let _ = direct_plan(pattern_bytes(32u64).view_of(), 0u64)?
+        false
+    } catch {
+        PlanError.UnknownFormat => true,
+        _ => ?,
+    }
+    assert unknown
+    let empty: bool = try {
+        let _ = direct_plan([], 0u64)?
+        false
+    } catch {
+        PlanError.EmptyImage => true,
+        _ => ?,
+    }
+    assert empty
+}
+
+// --- Expected whole-file SHA-256 identity ---
+
+test "plan expected SHA-256 accepts exact identity and rejects changes" {
+    let image: Vec<u8> = direct_image(0x100u64)
+    let good: WritePlan = build_write_plan(
+        image.view_of(),
+        0u64,
+        .Auto,
+        .Some(plan_image_sha(image.view_of())),
+        constraints(),
+    )?
+    assert good.image_size == 0x100u64
+
+    let bad: bool = try {
+        let _ = build_write_plan(
+            image.view_of(),
+            0u64,
+            .Auto,
+            .Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            constraints(),
+        )?
+        false
+    } catch {
+        PlanError.ExpectedSha256Mismatch { .. } => true,
+        _ => ?,
+    }
+    assert bad
+
+    let malformed: bool = try {
+        let _ = build_write_plan(image.view_of(), 0u64, .Auto, .Some("ABC"), constraints())?
+        false
+    } catch {
+        PlanError.InvalidExpectedSha256 => true,
+        _ => ?,
+    }
+    assert malformed
+}
+
+priv fn plan_image_sha(data: [u8]) -> str {
+    sha256_hex(data)
+}
+
+// --- Revision compatibility: exact esptool selection rules ---
+
+test "plan revision legacy min_rev uses C6 major revision" {
+    let image: Vec<u8> = esp_image(0x100u64, 2u8, 0u16, 0u16)
+    let info: blood_esp32_core.EspImageInfo = blood_esp32_core.esp_image_parse(image.view_of())?
+    assert !esp_revision_compatible(info, ChipRevision { major: 1u32, minor: 99u32 })
+    assert esp_revision_compatible(info, ChipRevision { major: 2u32, minor: 0u32 })
+}
+
+test "plan revision default max full falls back to legacy when min full is zero" {
+    let image: Vec<u8> = esp_image(0x100u64, 2u8, 0u16, 0xFFFFu16)
+    let info: blood_esp32_core.EspImageInfo = blood_esp32_core.esp_image_parse(image.view_of())?
+    assert !esp_revision_compatible(info, ChipRevision { major: 1u32, minor: 0u32 })
+    assert esp_revision_compatible(info, ChipRevision { major: 2u32, minor: 0u32 })
+}
+
+test "plan revision full range includes both endpoints" {
+    let image: Vec<u8> = esp_image(0x100u64, 0u8, 200u16, 302u16)
+    let info: blood_esp32_core.EspImageInfo = blood_esp32_core.esp_image_parse(image.view_of())?
+    assert !esp_revision_compatible(info, ChipRevision { major: 0u32, minor: 2u32 })
+    assert esp_revision_compatible(info, ChipRevision { major: 2u32, minor: 0u32 })
+    assert esp_revision_compatible(info, ChipRevision { major: 3u32, minor: 2u32 })
+    assert !esp_revision_compatible(info, ChipRevision { major: 3u32, minor: 3u32 })
+}
+
+test "plan revision default max full with min full uses full range" {
+    let image: Vec<u8> = esp_image(0x100u64, 0u8, 200u16, 0xFFFFu16)
+    let info: blood_esp32_core.EspImageInfo = blood_esp32_core.esp_image_parse(image.view_of())?
+    assert !esp_revision_compatible(info, ChipRevision { major: 1u32, minor: 99u32 })
+    assert esp_revision_compatible(info, ChipRevision { major: 2u32, minor: 0u32 })
+}
+
+test "plan incompatible live revision stops before preparation" {
+    let image: Vec<u8> = esp_image(0x100u64, 0u8, 300u16, 302u16)
+    let cs: PlanConstraints = PlanConstraints {
+        flash_bound: .None,
+        chip_revision: .Some(ChipRevision { major: 0u32, minor: 2u32 }),
+        direct_boot_ack: false,
+    }
+    let rejected: bool = try {
+        let _ = build_write_plan(image.view_of(), 0u64, .Auto, .None, cs)?
+        false
+    } catch {
+        PlanError.RevisionIncompatible { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "plan live revision recheck uses image metadata not offline what-if flag" {
+    let image: Vec<u8> = esp_image(0x100u64, 0u8, 300u16, 302u16)
+    let cs: PlanConstraints = PlanConstraints {
+        flash_bound: .None,
+        chip_revision: .Some(ChipRevision { major: 3u32, minor: 0u32 }),
+        direct_boot_ack: false,
+    }
+    let plan: WritePlan = build_write_plan(image.view_of(), 0u64, .Auto, .None, cs)?
+    assert plan.revision_checked
+    assert plan_revision_compatible(plan, ChipRevision { major: 3u32, minor: 0u32 })
+    assert !plan_revision_compatible(plan, ChipRevision { major: 0u32, minor: 2u32 })
+
+    let raw: Vec<u8> = direct_image(0x100u64)
+    let raw_plan: WritePlan = direct_plan(raw.view_of(), 0u64)?
+    assert !plan_revision_compatible(raw_plan, ChipRevision { major: 0u32, minor: 2u32 })
+}
+
+// --- Bounds and overflow ---
+
+test "plan offline and detected flash bounds include sector-rounded erase end" {
+    let image: Vec<u8> = esp_image(0x100u64, 0u8, 0u16, 0u16)
+    let cs: PlanConstraints = PlanConstraints {
+        flash_bound: .Some(0x1FFFu64),
+        chip_revision: .None,
+        direct_boot_ack: false,
+    }
+    let too_small: bool = try {
+        let _ = build_write_plan(image.view_of(), 0x1800u64, .Auto, .None, cs)?
+        false
+    } catch {
+        PlanError.RangeExceedsFlash { erase_end, flash_bound, .. } =>
+            erase_end == 0x2000u64 && flash_bound == 0x1FFFu64,
+        _ => ?,
+    }
+    assert too_small
+
+    let plan: WritePlan = direct_plan(image.view_of(), 0x1800u64)?
+    validate_plan_bounds(plan, 0x2000u64)?
+    let detected_too_small: bool = try {
+        validate_plan_bounds(plan, 0x1FFFu64)?
+        false
+    } catch {
+        PlanError.RangeExceedsFlash { .. } => true,
+        _ => ?,
+    }
+    assert detected_too_small
+    let zero: bool = try {
+        validate_plan_bounds(plan, 0u64)?
+        false
+    } catch {
+        PlanError.InvalidFlashBound { size } => size == 0u64,
+        _ => ?,
+    }
+    assert zero
+}
+
+test "plan offset arithmetic cannot wrap or truncate u32" {
+    let image: Vec<u8> = esp_image(0x100u64, 0u8, 0u16, 0u16)
+    let too_large: bool = try {
+        let _ = direct_plan(image.view_of(), 0x1_0000_0000u64)?
+        false
+    } catch {
+        PlanError.RangeDoesNotFitU32 { .. } => true,
+        _ => ?,
+    }
+    assert too_large
+
+    let overflow: bool = try {
+        let _ = direct_plan(image.view_of(), 0xFFFF_FFFF_FFFF_FFFFu64)?
+        false
+    } catch {
+        PlanError.ArithmeticOverflow { .. } => true,
+        _ => ?,
+    }
+    assert overflow
+}
+
+test "plan integrity accepts valid plans and rejects mutable field tampering" {
+    let image: Vec<u8> = direct_image(0x601u64)
+    let plan: WritePlan = direct_plan(image.view_of(), 0u64)?
+    validate_plan_integrity(plan)?
+
+    let bad_blocks: WritePlan = direct_plan(image.view_of(), 0u64)?
+    bad_blocks.num_blocks = bad_blocks.num_blocks + 1u64
+    let blocks_rejected: bool = try {
+        validate_plan_integrity(bad_blocks)?
+        false
+    } catch {
+        PlanError.IntegrityMismatch { .. } => true,
+        _ => ?,
+    }
+    assert blocks_rejected
+
+    let bad_hash: WritePlan = direct_plan(image.view_of(), 0u64)?
+    bad_hash.plan_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+    let hash_rejected: bool = try {
+        validate_plan_integrity(bad_hash)?
+        false
+    } catch {
+        PlanError.IntegrityMismatch { .. } => true,
+        _ => ?,
+    }
+    assert hash_rejected
+
+    let bad_bytes: WritePlan = direct_plan(image.view_of(), 0u64)?
+    bad_bytes.prepared[0u64] = bad_bytes.prepared[0u64] ^ 0xFFu8
+    let bytes_rejected: bool = try {
+        validate_plan_integrity(bad_bytes)?
+        false
+    } catch {
+        PlanError.IntegrityMismatch { .. } => true,
+        _ => ?,
+    }
+    assert bytes_rejected
+}
+
+test "plan integrity rechecks ESP revision metadata against original bytes" {
+    let image: Vec<u8> = esp_image(0x100u64, 0u8, 200u16, 302u16)
+    let plan: WritePlan = direct_plan(image.view_of(), 0x1800u64)?
+    validate_plan_integrity(plan)?
+    let .Some(fields) = plan.esp_revision else { assert false }
+    plan.esp_revision = .Some(EspRevision {
+        min_rev: fields.min_rev,
+        min_rev_full: 0u16,
+        max_rev_full: fields.max_rev_full,
+    })
+    let rejected: bool = try {
+        validate_plan_integrity(plan)?
+        false
+    } catch {
+        PlanError.IntegrityMismatch { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "plan chunk rejects overflow and inconsistent mutable bounds without trapping" {
+    let image: Vec<u8> = direct_image(0x100u64)
+    let plan: WritePlan = direct_plan(image.view_of(), 0u64)?
+    plan.num_blocks = 0xFFFF_FFFF_FFFF_FFFFu64
+    assert plan_chunk(plan, 0xFFFF_FFFF_FFFF_FFFEu64) is .None
+    plan.prepared_size = 0xFFFF_FFFF_FFFF_FFFFu64
+    assert plan_chunk(plan, 0u64) is .None
+}
+
+test "plan revision word decoding matches captured C6 bit layout" {
+    let word: u32 = (1u32 << 24u32) | (0u32 << 22u32) | (2u32 << 18u32)
+    let rev: ChipRevision = ChipRevision.from_efuse_word(word)
+    assert rev.major == 0u32
+    assert rev.minor == 2u32
+    assert ChipRevision.full(rev) == 2u64
+}

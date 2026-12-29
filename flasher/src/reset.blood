@@ -1,0 +1,893 @@
+namespace blood_esp32_flasher
+
+// Native-USB reset sequence planner and executor.
+//
+// Reference: esp_pylib 5.7.0 serial_reset.py (read-only, never executed)
+// and esptool 5.7.0 reset.py (USBJTAGSerialReset / HardReset).
+//
+// Boolean convention matches esp_pylib: PIN_LOW=True (asserted, drives the
+// line LOW), PIN_HIGH=False (deasserted).
+//
+// Every LOGICAL set_rts(state) in the reference expands to TWO primitive
+// writes: raw SetRts(state) THEN raw SetDtr(current_dtr) unconditionally.
+// This is the Windows usbser.sys workaround (some adapters only emit
+// SET_CONTROL_LINE_STATE when both DTR and RTS are written); it is harmless
+// on Unix so it runs unconditionally. Current DTR is tracked across the
+// sequence by the planner. Intermediate order matters — do not omit
+// repeated writes or substitute atomic set_dtr_rts.
+//
+// These operations do NOT require prior identity validation (reset happens
+// before sync). Reconnect requires close + fresh LinuxTty/RomClient and
+// fresh identity validation.
+//
+// No real pulse train is issued by this milestone. The effectful executor
+// is provided for future live use; all tests use the pure fake interpreter
+// with a fake clock (instantaneous, nonzero durations recorded).
+
+/// PIN_LOW: asserted/active (drives the line LOW). Matches esp_pylib.
+pub const PIN_LOW: bool = true
+/// PIN_HIGH: deasserted/inactive. Matches esp_pylib.
+pub const PIN_HIGH: bool = false
+
+/// Default settle delay for USB-JTAG bootloader reset (100ms).
+pub const RESET_SETTLE_NS: u64 = 100_000_000u64
+/// Default hold delay for native-USB hard reset (200ms).
+pub const RESET_USB_HOLD_NS: u64 = 200_000_000u64
+/// Default post-release delay for native-USB hard reset (200ms).
+pub const RESET_USB_POST_NS: u64 = 200_000_000u64
+
+/// A single primitive action in a reset plan.
+///
+/// SetDtr/SetRts are RAW single-ioctl primitives (TIOCMBIS/TIOCMBIC on the
+/// TTY variant). SleepNs is a duration the executor waits (fake clock in
+/// tests). The planner expands logical RTS into SetRts + SetDtr pairs.
+@derive(Copy, Show)
+pub enum ResetAction {
+    /// Raw DTR write: set (true) or clear (false) the DTR bit only.
+    SetDtr { on: bool },
+    /// Raw RTS write: set (true) or clear (false) the RTS bit only.
+    SetRts { on: bool },
+    /// Sleep for the given nanoseconds.
+    SleepNs { ns: u64 },
+}
+
+// --- Pure planner ---
+
+/// Plans the USB-JTAG bootloader reset sequence.
+///
+/// Logical sequence (esp_pylib usb_jtag_bootloader_reset, settle=100ms):
+///   1. logical RTS(false); DTR(false)          [idle]
+///   2. sleep settle
+///   3. DTR(true); logical RTS(false)           [set IO0]
+///   4. sleep settle
+///   5. logical RTS(true); DTR(false); logical RTS(true)  [reset, walk (1,1)]
+///   6. sleep settle
+///   7. DTR(false); logical RTS(false)          [chip out of reset]
+///
+/// Each logical RTS(state) expands to: raw SetRts(state) THEN raw
+/// SetDtr(current_dtr). The current_dtr tracker starts at `initial_dtr`
+/// and updates on every SetDtr action.
+///
+/// For initial_dtr=false, settle=100ms, the primitive vector is exactly:
+///   Rts0 Dtr0 Dtr0 Sleep100 Dtr1 Rts0 Dtr1 Sleep100
+///   Rts1 Dtr1 Dtr0 Rts1 Dtr0 Sleep100 Dtr0 Rts0 Dtr0
+/// Final state: DTR=false, RTS=false.
+pub fn plan_usb_jtag_bootloader_reset(initial_dtr: bool, settle_ns: u64) -> Vec<ResetAction> {
+    let actions: Vec<ResetAction> = Vec.new<ResetAction>()
+    let current_dtr: bool = initial_dtr
+
+    // Step 1: logical RTS(false); DTR(false)
+    // logical RTS(false) -> SetRts(false), SetDtr(current_dtr)
+    actions.push(.SetRts { on: false })
+    actions.push(.SetDtr { on: current_dtr })
+    // explicit DTR(false) idle write
+    actions.push(.SetDtr { on: false })
+    current_dtr = false
+
+    // Step 2: sleep settle
+    actions.push(.SleepNs { ns: settle_ns })
+
+    // Step 3: DTR(true); logical RTS(false)
+    actions.push(.SetDtr { on: true })
+    current_dtr = true
+    // logical RTS(false) -> SetRts(false), SetDtr(current_dtr=true)
+    actions.push(.SetRts { on: false })
+    actions.push(.SetDtr { on: current_dtr })
+
+    // Step 4: sleep settle
+    actions.push(.SleepNs { ns: settle_ns })
+
+    // Step 5: logical RTS(true); DTR(false); logical RTS(true)
+    // logical RTS(true) -> SetRts(true), SetDtr(current_dtr=true)
+    actions.push(.SetRts { on: true })
+    actions.push(.SetDtr { on: current_dtr })
+    // DTR(false)
+    actions.push(.SetDtr { on: false })
+    current_dtr = false
+    // logical RTS(true) -> SetRts(true), SetDtr(current_dtr=false)
+    actions.push(.SetRts { on: true })
+    actions.push(.SetDtr { on: current_dtr })
+
+    // Step 6: sleep settle
+    actions.push(.SleepNs { ns: settle_ns })
+
+    // Step 7: DTR(false); logical RTS(false)
+    actions.push(.SetDtr { on: false })
+    current_dtr = false
+    // logical RTS(false) -> SetRts(false), SetDtr(current_dtr=false)
+    actions.push(.SetRts { on: false })
+    actions.push(.SetDtr { on: current_dtr })
+
+    actions
+}
+
+/// Plans the native-USB hard reset sequence (esptool HardReset uses_usb=true).
+///
+/// Logical sequence (esp_pylib hard_reset, non-flow-control):
+///   logical RTS(true)   [EN=LOW, assert reset]
+///   sleep hold_ns       [UNCONDITIONAL, even at zero]
+///   logical RTS(false)  [EN=HIGH, release reset]
+///   sleep post_ns       [CONDITIONAL: only when post_ns != 0]
+///
+/// Each logical RTS expands to raw SetRts(state) + raw SetDtr(current_dtr).
+/// The DTR tracker starts at `initial_dtr` and is unchanged by this sequence
+/// (no explicit DTR writes outside the RTS reapplication).
+///
+/// Post-delay semantics match esp_pylib: `time.sleep(hold_delay)` is
+/// unconditional, but `if post_release_delay: time.sleep(post_release_delay)`
+/// is conditional. With post_ns=0 the plan has 5 actions (no trailing sleep).
+/// With default 200ms/200ms the plan has 6 actions.
+///
+/// For initial_dtr=false, hold=200ms, post=200ms:
+///   Rts1 Dtr0 Sleep200 Rts0 Dtr0 Sleep200
+/// Final state: DTR=false, RTS=false.
+pub fn plan_hard_reset_usb(initial_dtr: bool, hold_ns: u64, post_ns: u64) -> Vec<ResetAction> {
+    let actions: Vec<ResetAction> = Vec.new<ResetAction>()
+    let current_dtr: bool = initial_dtr
+
+    // logical RTS(true) -> SetRts(true), SetDtr(current_dtr)
+    actions.push(.SetRts { on: true })
+    actions.push(.SetDtr { on: current_dtr })
+
+    // Hold sleep is UNCONDITIONAL (even at zero), matching esp_pylib's
+    // `time.sleep(hold_delay)`.
+    actions.push(.SleepNs { ns: hold_ns })
+
+    // logical RTS(false) -> SetRts(false), SetDtr(current_dtr)
+    actions.push(.SetRts { on: false })
+    actions.push(.SetDtr { on: current_dtr })
+
+    // Post-release sleep is CONDITIONAL: only emitted when post_ns != 0,
+    // matching esp_pylib's `if post_release_delay: time.sleep(...)`.
+    if post_ns != 0u64 {
+        actions.push(.SleepNs { ns: post_ns })
+    }
+
+    actions
+}
+
+// --- Effectful executor (for future live use; not exercised against real hardware) ---
+
+/// Executes a reset plan against a transport via the public modem forwarding.
+///
+/// SetDtr/SetRts dispatch to `Transport.set_dtr_io`/`set_rts_io` (raw single
+/// ioctl each). SleepNs uses `std.sys.Clock.sleep`.
+///
+/// This function is provided for the future CLI/reset milestone. No real
+/// pulse train is issued in this milestone — tests use the pure fake
+/// interpreter below. On a real TTY, a PTY returns ENOTTY for modem ioctls.
+pub fn execute_reset_plan(mut t: Transport, plan: [ResetAction]) -> ()
+    needs { std.os.Libc, std.sys.Clock }
+    fails { FlasherError }
+{
+    for action in plan {
+        match action {
+            .SetDtr { on } => { t.set_dtr_io(on)? }
+            .SetRts { on } => { t.set_rts_io(on)? }
+            .SleepNs { ns } => { std.sys.Clock.sleep(std.time.nanos(ns)) }
+        }
+    }
+}
+
+/// Executes a reset plan through the client's private transport.
+///
+/// External packages cannot access `RomClient.transport` (priv/sealed), so
+/// this method is the public path for executing reset plans on a client-
+/// owned transport. Clears `identity_validated` BEFORE execution — any
+/// modem write may reset the chip, invalidating prior validation.
+///
+/// Same package/namespace as client.blood, so private field access is
+/// permitted. The free `execute_reset_plan(Transport)` remains for
+/// pre-client (transport-only) use.
+pub fn RomClient.execute_reset_plan(mut c: RomClient, plan: [ResetAction]) -> ()
+    needs { std.os.Libc, std.sys.Clock }
+    fails { FlasherError }
+{
+    c.identity_validated = false
+    for action in plan {
+        match action {
+            .SetDtr { on } => { c.transport.set_dtr_io(on)? }
+            .SetRts { on } => { c.transport.set_rts_io(on)? }
+            .SleepNs { ns } => { std.sys.Clock.sleep(std.time.nanos(ns)) }
+        }
+    }
+}
+
+/// High-level USB-JTAG bootloader reset through the client.
+///
+/// Reads current modem lines via TIOCMGET to determine the initial DTR
+/// state, builds the plan with `plan_usb_jtag_bootloader_reset`, and
+/// executes it through `RomClient.execute_reset_plan`. This prevents
+/// callers from supplying a stale or wrong `initial_dtr`.
+///
+/// Clears the identity latch (any modem write may reset the chip).
+/// Does NOT require prior identity validation — reset happens before sync.
+pub fn RomClient.usb_jtag_bootloader_reset(mut c: RomClient, settle_ns: u64) -> ()
+    needs { std.os.Libc, std.sys.Clock }
+    fails { FlasherError }
+{
+    let bits: u32 = c.get_modem_lines()?
+    let initial_dtr: bool = (bits & LINUX_TIOCM_DTR) != 0u32
+    let plan: Vec<ResetAction> = plan_usb_jtag_bootloader_reset(initial_dtr, settle_ns)
+    c.execute_reset_plan(plan.view_of())?
+}
+
+/// High-level native-USB hard reset through the client.
+///
+/// Reads current modem lines to determine initial DTR, builds the plan
+/// with `plan_hard_reset_usb`, and executes it. The post-release sleep is
+/// omitted when `post_ns == 0` (esp_pylib conditional semantics).
+///
+/// Clears the identity latch. Does NOT require prior identity validation.
+pub fn RomClient.hard_reset_usb(mut c: RomClient, hold_ns: u64, post_ns: u64) -> ()
+    needs { std.os.Libc, std.sys.Clock }
+    fails { FlasherError }
+{
+    let bits: u32 = c.get_modem_lines()?
+    let initial_dtr: bool = (bits & LINUX_TIOCM_DTR) != 0u32
+    let plan: Vec<ResetAction> = plan_hard_reset_usb(initial_dtr, hold_ns, post_ns)
+    c.execute_reset_plan(plan.view_of())?
+}
+
+// --- Pure fake interpreter (instantaneous, records everything) ---
+
+/// Pure interpreter state for testing reset plans without real hardware
+/// or real sleeps. Tracks final modem state, records every action, and
+/// accumulates total sleep time on a fake clock.
+pub struct FakeResetInterpreter {
+    /// Current DTR state.
+    pub dtr: bool,
+    /// Current RTS state.
+    pub rts: bool,
+    /// Every action executed, in order.
+    pub actions: Vec<ResetAction>,
+    /// Total nanoseconds slept on the fake clock.
+    pub total_sleep_ns: u64,
+}
+
+/// Creates a fake interpreter with the given initial modem state.
+pub fn FakeResetInterpreter.new(initial_dtr: bool, initial_rts: bool) -> FakeResetInterpreter {
+    FakeResetInterpreter {
+        dtr: initial_dtr,
+        rts: initial_rts,
+        actions: Vec.new<ResetAction>(),
+        total_sleep_ns: 0u64,
+    }
+}
+
+/// Executes a plan on the fake interpreter. Sleeps are instantaneous;
+/// durations are accumulated in `total_sleep_ns`. Every action (including
+/// repeated writes and DTR reapplications) is recorded in `actions`.
+pub fn FakeResetInterpreter.execute(mut f: FakeResetInterpreter, plan: [ResetAction]) {
+    for action in plan {
+        f.actions.push(action)
+        match action {
+            .SetDtr { on } => { f.dtr = on }
+            .SetRts { on } => { f.rts = on }
+            .SleepNs { ns } => { f.total_sleep_ns = f.total_sleep_ns + ns }
+        }
+    }
+}
+
+// --- Tests ---
+
+// Helper: format a ResetAction as a compact string for vector comparison.
+priv fn action_str(a: ResetAction) -> str {
+    match a {
+        .SetDtr { on: true } => "Dtr1",
+        .SetDtr { on: false } => "Dtr0",
+        .SetRts { on: true } => "Rts1",
+        .SetRts { on: false } => "Rts0",
+        .SleepNs { ns } => {
+            if ns == 100_000_000u64 { "Sleep100" }
+            else if ns == 200_000_000u64 { "Sleep200" }
+            else if ns == 0u64 { "Sleep0" }
+            else {
+                // Exact format for unrecognized durations: Sleep${ns}.
+                let s: str = "Sleep"
+                std.text.push_u64(mut s, ns)
+                s
+            }
+        }
+    }
+}
+
+// Helper: compare a plan against an expected vector of action strings.
+priv fn assert_plan_matches(plan: [ResetAction], expected: [str]) {
+    assert plan.len() == expected.len()
+    for i in 0..plan.len() {
+        let actual: str = action_str(plan[i])
+        assert actual == expected[i]
+    }
+}
+
+test "reset usb_jtag plan initial DTR=false exact primitive vector" {
+    let plan: Vec<ResetAction> = plan_usb_jtag_bootloader_reset(false, RESET_SETTLE_NS)
+    // Hand-derived from esp_pylib serial_reset.py usb_jtag_bootloader_reset.
+    // Each logical RTS expands to SetRts + SetDtr(current_dtr).
+    let expected: [str; 17] = [
+        "Rts0", "Dtr0", "Dtr0", "Sleep100",
+        "Dtr1", "Rts0", "Dtr1", "Sleep100",
+        "Rts1", "Dtr1", "Dtr0", "Rts1", "Dtr0", "Sleep100",
+        "Dtr0", "Rts0", "Dtr0",
+    ]
+    assert_plan_matches(plan.view_of(), expected)
+}
+
+test "reset usb_jtag plan initial DTR=true exact primitive vector" {
+    let plan: Vec<ResetAction> = plan_usb_jtag_bootloader_reset(true, RESET_SETTLE_NS)
+    // Same logical sequence but the first logical RTS re-applies DTR=true.
+    let expected: [str; 17] = [
+        "Rts0", "Dtr1", "Dtr0", "Sleep100",
+        "Dtr1", "Rts0", "Dtr1", "Sleep100",
+        "Rts1", "Dtr1", "Dtr0", "Rts1", "Dtr0", "Sleep100",
+        "Dtr0", "Rts0", "Dtr0",
+    ]
+    assert_plan_matches(plan.view_of(), expected)
+}
+
+test "reset usb_jtag fake interpreter final state DTR=false RTS=false" {
+    let plan: Vec<ResetAction> = plan_usb_jtag_bootloader_reset(false, RESET_SETTLE_NS)
+    let f: FakeResetInterpreter = FakeResetInterpreter.new(false, false)
+    f.execute(plan.view_of())
+    assert f.dtr == false
+    assert f.rts == false
+    assert f.total_sleep_ns == 300_000_000u64 // 3 x 100ms
+    assert f.actions.len() == 17u64
+}
+
+test "reset usb_jtag fake interpreter initial DTR=true final state" {
+    let plan: Vec<ResetAction> = plan_usb_jtag_bootloader_reset(true, RESET_SETTLE_NS)
+    let f: FakeResetInterpreter = FakeResetInterpreter.new(true, false)
+    f.execute(plan.view_of())
+    assert f.dtr == false
+    assert f.rts == false
+    assert f.total_sleep_ns == 300_000_000u64
+}
+
+test "reset usb_jtag custom settle duration" {
+    let plan: Vec<ResetAction> = plan_usb_jtag_bootloader_reset(false, 50_000_000u64)
+    let f: FakeResetInterpreter = FakeResetInterpreter.new(false, false)
+    f.execute(plan.view_of())
+    assert f.total_sleep_ns == 150_000_000u64 // 3 x 50ms
+    // Sleeps are present at positions 3, 7, 13 (0-indexed).
+    match plan[3u64] {
+        .SleepNs { ns } => assert ns == 50_000_000u64,
+        _ => assert false,
+    }
+}
+
+test "reset usb_jtag zero settle duration" {
+    let plan: Vec<ResetAction> = plan_usb_jtag_bootloader_reset(false, 0u64)
+    let f: FakeResetInterpreter = FakeResetInterpreter.new(false, false)
+    f.execute(plan.view_of())
+    assert f.total_sleep_ns == 0u64
+    // Sleep actions are still present (zero-duration), not omitted.
+    let sleep_count: u64 = 0u64
+    for a in plan.view_of() {
+        match a {
+            .SleepNs { .. } => { sleep_count = sleep_count + 1u64 }
+            _ => {},
+        }
+    }
+    assert sleep_count == 3u64
+}
+
+test "reset hard_reset_usb initial DTR=false exact primitive vector" {
+    let plan: Vec<ResetAction> = plan_hard_reset_usb(false, RESET_USB_HOLD_NS, RESET_USB_POST_NS)
+    let expected: [str; 6] = [
+        "Rts1", "Dtr0", "Sleep200", "Rts0", "Dtr0", "Sleep200",
+    ]
+    assert_plan_matches(plan.view_of(), expected)
+}
+
+test "reset hard_reset_usb initial DTR=true exact primitive vector" {
+    let plan: Vec<ResetAction> = plan_hard_reset_usb(true, RESET_USB_HOLD_NS, RESET_USB_POST_NS)
+    // Each logical RTS re-applies the current DTR (true throughout).
+    let expected: [str; 6] = [
+        "Rts1", "Dtr1", "Sleep200", "Rts0", "Dtr1", "Sleep200",
+    ]
+    assert_plan_matches(plan.view_of(), expected)
+}
+
+test "reset hard_reset_usb fake interpreter final state" {
+    let plan: Vec<ResetAction> = plan_hard_reset_usb(false, RESET_USB_HOLD_NS, RESET_USB_POST_NS)
+    let f: FakeResetInterpreter = FakeResetInterpreter.new(false, false)
+    f.execute(plan.view_of())
+    assert f.dtr == false
+    assert f.rts == false
+    assert f.total_sleep_ns == 400_000_000u64 // 200ms + 200ms
+}
+
+test "reset hard_reset_usb initial DTR=true final state retains DTR" {
+    let plan: Vec<ResetAction> = plan_hard_reset_usb(true, RESET_USB_HOLD_NS, RESET_USB_POST_NS)
+    let f: FakeResetInterpreter = FakeResetInterpreter.new(true, true)
+    f.execute(plan.view_of())
+    // DTR is never explicitly written outside RTS reapplication, so the
+    // initial DTR=true persists through the sequence.
+    assert f.dtr == true
+    assert f.rts == false
+}
+
+test "reset hard_reset_usb custom hold/post durations" {
+    // post=0: the post sleep is OMITTED (esp_pylib conditional). Plan has
+    // 5 actions, not 6. Hold sleep is still present.
+    let plan: Vec<ResetAction> = plan_hard_reset_usb(false, 50_000_000u64, 0u64)
+    assert plan.len() == 5u64
+    let f: FakeResetInterpreter = FakeResetInterpreter.new(false, false)
+    f.execute(plan.view_of())
+    assert f.total_sleep_ns == 50_000_000u64 // 50ms hold only, no post
+    match plan[2u64] {
+        .SleepNs { ns } => assert ns == 50_000_000u64,
+        _ => assert false,
+    }
+    // Last action is the second SetDtr reapplication, not a sleep.
+    match plan[4u64] {
+        .SetDtr { on } => assert on == false,
+        _ => assert false,
+    }
+}
+
+test "reset hard_reset_usb nonzero post adds trailing sleep" {
+    let plan: Vec<ResetAction> = plan_hard_reset_usb(false, 50_000_000u64, 30_000_000u64)
+    assert plan.len() == 6u64
+    let f: FakeResetInterpreter = FakeResetInterpreter.new(false, false)
+    f.execute(plan.view_of())
+    assert f.total_sleep_ns == 80_000_000u64 // 50ms + 30ms
+    match plan[5u64] {
+        .SleepNs { ns } => assert ns == 30_000_000u64,
+        _ => assert false,
+    }
+}
+
+test "reset hard_reset_usb hold=0 post=0: hold Sleep0 remains, post omitted" {
+    // esp_pylib: hold sleep is unconditional (Sleep0 present), post sleep
+    // is conditional (omitted at zero). Plan has 5 actions.
+    let plan: Vec<ResetAction> = plan_hard_reset_usb(false, 0u64, 0u64)
+    assert plan.len() == 5u64
+    // Position 2 is the hold Sleep0 (unconditional).
+    match plan[2u64] {
+        .SleepNs { ns } => assert ns == 0u64,
+        _ => assert false,
+    }
+    // Position 4 is the second SetDtr reapplication (no trailing sleep).
+    match plan[4u64] {
+        .SetDtr { on } => assert on == false,
+        _ => assert false,
+    }
+    let f: FakeResetInterpreter = FakeResetInterpreter.new(false, false)
+    f.execute(plan.view_of())
+    assert f.total_sleep_ns == 0u64
+}
+
+test "reset plan does not omit repeated writes" {
+    // Step 5 of usb_jtag has logical RTS(true) TWICE with DTR(false) between.
+    // Both must appear as separate SetRts(true) primitives with their
+    // DTR reapplications — no deduplication.
+    let plan: Vec<ResetAction> = plan_usb_jtag_bootloader_reset(false, RESET_SETTLE_NS)
+    // Positions 8-12 (0-indexed): Rts1 Dtr1 Dtr0 Rts1 Dtr0
+    match plan[8u64] {
+        .SetRts { on } => assert on == true,
+        _ => assert false,
+    }
+    match plan[9u64] {
+        .SetDtr { on } => assert on == true, // reapplication of current DTR=true
+        _ => assert false,
+    }
+    match plan[10u64] {
+        .SetDtr { on } => assert on == false, // explicit DTR(false)
+        _ => assert false,
+    }
+    match plan[11u64] {
+        .SetRts { on } => assert on == true, // second logical RTS(true)
+        _ => assert false,
+    }
+    match plan[12u64] {
+        .SetDtr { on } => assert on == false, // reapplication of current DTR=false
+        _ => assert false,
+    }
+}
+
+test "transport fake modem forwarding tracks state and records calls" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        assert t.modem_dtr() == false
+        assert t.modem_rts() == false
+
+        t.set_dtr_io(true)?
+        assert t.modem_dtr() == true
+        assert t.modem_rts() == false
+
+        t.set_rts_io(true)?
+        assert t.modem_dtr() == true
+        assert t.modem_rts() == true
+
+        t.set_dtr_io(false)?
+        assert t.modem_dtr() == false
+        assert t.modem_rts() == true
+
+        let calls: Vec<ModemCall> = t.modem_calls()
+        assert calls.len() == 3u64
+        match calls[0u64] {
+            .SetDtr { on } => assert on == true,
+            _ => assert false,
+        }
+        match calls[1u64] {
+            .SetRts { on } => assert on == true,
+            _ => assert false,
+        }
+        match calls[2u64] {
+            .SetDtr { on } => assert on == false,
+            _ => assert false,
+        }
+    }
+}
+
+test "transport fake get_modem_lines returns tracked bits" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        t.set_fake_modem_state(true, false)
+        let bits: u32 = t.get_modem_lines_io()?
+        assert (bits & LINUX_TIOCM_DTR) != 0u32
+        assert (bits & LINUX_TIOCM_RTS) == 0u32
+
+        t.set_fake_modem_state(false, true)
+        let bits2: u32 = t.get_modem_lines_io()?
+        assert (bits2 & LINUX_TIOCM_DTR) == 0u32
+        assert (bits2 & LINUX_TIOCM_RTS) != 0u32
+
+        // GetLines calls are recorded.
+        let calls: Vec<ModemCall> = t.modem_calls()
+        assert calls.len() == 2u64
+        match calls[0u64] {
+            .GetLines => {},
+            _ => assert false,
+        }
+        match calls[1u64] {
+            .GetLines => {},
+            _ => assert false,
+        }
+    }
+}
+
+test "transport fake set_fake_modem_state does not record calls" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        t.set_fake_modem_state(true, true)
+        assert t.modem_dtr() == true
+        assert t.modem_rts() == true
+        let calls: Vec<ModemCall> = t.modem_calls()
+        assert calls.len() == 0u64
+    }
+}
+
+test "rom_client modem forwarding does not require identity validation" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        let c: RomClient = RomClient.new(move t)
+        // Identity is NOT validated, but modem operations must still work.
+        assert !c.is_identity_validated()
+
+        c.set_dtr(true)?
+        c.set_rts(true)?
+        let bits: u32 = c.get_modem_lines()?
+        assert (bits & LINUX_TIOCM_DTR) != 0u32
+        assert (bits & LINUX_TIOCM_RTS) != 0u32
+        // Still not validated — modem ops don't latch identity.
+        assert !c.is_identity_validated()
+    }
+}
+
+test "execute_reset_plan on fake transport records exact modem calls" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        let plan: Vec<ResetAction> = plan_hard_reset_usb(false, 0u64, 0u64)
+        // Zero durations: execute_reset_plan sleeps 0ns (instantaneous).
+        execute_reset_plan(mut t, plan.view_of())?
+
+        let calls: Vec<ModemCall> = t.modem_calls()
+        // Plan: Rts1 Dtr0 Sleep0 Rts0 Dtr0 Sleep0
+        // Modem calls (sleeps don't produce modem calls): SetRts(true), SetDtr(false), SetRts(false), SetDtr(false)
+        assert calls.len() == 4u64
+        match calls[0u64] {
+            .SetRts { on } => assert on == true,
+            _ => assert false,
+        }
+        match calls[1u64] {
+            .SetDtr { on } => assert on == false,
+            _ => assert false,
+        }
+        match calls[2u64] {
+            .SetRts { on } => assert on == false,
+            _ => assert false,
+        }
+        match calls[3u64] {
+            .SetDtr { on } => assert on == false,
+            _ => assert false,
+        }
+
+        assert t.modem_dtr() == false
+        assert t.modem_rts() == false
+    }
+}
+
+test "execute_reset_plan usb_jtag on fake full vector" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        let plan: Vec<ResetAction> = plan_usb_jtag_bootloader_reset(false, 0u64)
+        execute_reset_plan(mut t, plan.view_of())?
+
+        let calls: Vec<ModemCall> = t.modem_calls()
+        // 17 actions - 3 sleeps = 14 modem calls.
+        assert calls.len() == 14u64
+
+        // Verify the exact sequence of modem calls matches the plan's
+        // SetDtr/SetRts actions in order (sleeps skipped).
+        let expected: [str; 14] = [
+            "Rts0", "Dtr0", "Dtr0",
+            "Dtr1", "Rts0", "Dtr1",
+            "Rts1", "Dtr1", "Dtr0", "Rts1", "Dtr0",
+            "Dtr0", "Rts0", "Dtr0",
+        ]
+        for i in 0..calls.len() {
+            let actual: str = match calls[i] {
+                .SetDtr { on: true } => "Dtr1",
+                .SetDtr { on: false } => "Dtr0",
+                .SetRts { on: true } => "Rts1",
+                .SetRts { on: false } => "Rts0",
+                .GetLines => "GetLines",
+            }
+            assert actual == expected[i]
+        }
+
+        assert t.modem_dtr() == false
+        assert t.modem_rts() == false
+    }
+}
+
+test "execute_reset_plan on PTY asserts precise ENOTTY (no modem success claimed)" {
+    provide { std.os.Libc, std.sys.Host } {
+        // A kernel PTY does not support TIOCMGET/TIOCMBIS/TIOCMBIC.
+        // Executing a reset plan on a PTY-backed transport must fail with
+        // the precise ENOTTY errno, not silently succeed or claim modem
+        // control. This proves the error path is honest.
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+        let t: Transport = Transport.tty(move ty)
+
+        let plan: Vec<ResetAction> = plan_hard_reset_usb(false, 0u64, 0u64)
+        let rejected: bool = try {
+            execute_reset_plan(mut t, plan.view_of())?
+            false
+        } catch {
+            FlasherError.TtyErrno { code } => code == LINUX_ENOTTY,
+            _ => ?,
+        }
+        assert rejected
+
+        // Clean up the transport.
+        t.close_io()?
+        pair.close()
+    }
+}
+
+// --- Audit fix tests (items 2-5) ---
+
+test "rom_client modem write clears identity latch (safety)" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Validate identity first via the existing test helper pattern.
+        // We simulate a validated client by directly setting the latch
+        // (same package access), then prove a modem write clears it.
+        let t: Transport = Transport.fake()
+        let c: RomClient = RomClient.new(move t)
+        assert !c.is_identity_validated()
+
+        // Simulate successful validation (same-package priv access).
+        c.identity_validated = true
+        assert c.is_identity_validated()
+
+        // A raw DTR write must clear the latch BEFORE the write attempt.
+        c.set_dtr(true)?
+        assert !c.is_identity_validated()
+
+        // Re-validate, then RTS write also clears.
+        c.identity_validated = true
+        assert c.is_identity_validated()
+        c.set_rts(false)?
+        assert !c.is_identity_validated()
+
+        // Read-only get_modem_lines does NOT clear the latch.
+        c.identity_validated = true
+        let _ = c.get_modem_lines()?
+        assert c.is_identity_validated()
+    }
+}
+
+test "rom_client modem write clears latch even on error path" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Use a PTY-backed transport where modem ioctls fail with ENOTTY.
+        // The latch must still be cleared BEFORE the failed write attempt.
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+        let t: Transport = Transport.tty(move ty)
+        let c: RomClient = RomClient.new(move t)
+
+        c.identity_validated = true
+        assert c.is_identity_validated()
+
+        // set_dtr on a PTY fails with ENOTTY, but the latch is already cleared.
+        let rejected: bool = try {
+            c.set_dtr(true)?
+            false
+        } catch {
+            FlasherError.TtyErrno { code } => code == LINUX_ENOTTY,
+            _ => ?,
+        }
+        assert rejected
+        assert !c.is_identity_validated()
+
+        c.close()?
+        pair.close()
+    }
+}
+
+test "rom_client execute_reset_plan clears latch and dispatches" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        let c: RomClient = RomClient.new(move t)
+
+        c.identity_validated = true
+        assert c.is_identity_validated()
+
+        let plan: Vec<ResetAction> = plan_hard_reset_usb(false, 0u64, 0u64)
+        c.execute_reset_plan(plan.view_of())?
+
+        // Latch cleared by execute_reset_plan.
+        assert !c.is_identity_validated()
+
+        // Modem calls were dispatched through the private transport.
+        // We can verify via the transport's public accessors since the
+        // fake records them. But c.transport is priv — use a fresh
+        // transport to verify the pattern instead.
+        // (The dispatch itself is proven by the free-function tests.)
+    }
+}
+
+test "rom_client usb_jtag_bootloader_reset high-level API" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        // Set initial DTR=true so the plan uses the Dtr1 reapplication vector.
+        t.set_fake_modem_state(true, false)
+        let c: RomClient = RomClient.new(move t)
+
+        c.identity_validated = true
+        // Zero settle for instantaneous fake execution.
+        c.usb_jtag_bootloader_reset(0u64)?
+
+        // Latch cleared.
+        assert !c.is_identity_validated()
+    }
+}
+
+test "rom_client hard_reset_usb high-level API reads initial DTR" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        // Initial DTR=false.
+        t.set_fake_modem_state(false, false)
+        let c: RomClient = RomClient.new(move t)
+
+        // Zero durations for instantaneous fake execution.
+        c.hard_reset_usb(0u64, 0u64)?
+        assert !c.is_identity_validated()
+    }
+}
+
+test "rom_client high-level reset then flash_begin fails IdentityNotValidated" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        let c: RomClient = RomClient.new(move t)
+
+        // Simulate prior validation.
+        c.identity_validated = true
+        assert c.is_identity_validated()
+
+        // Perform a high-level reset (clears latch).
+        c.hard_reset_usb(0u64, 0u64)?
+        assert !c.is_identity_validated()
+
+        // flash_begin must now fail with IdentityNotValidated.
+        let rejected: bool = try {
+            let _ = c.flash_begin(0x1000u64, 0u64)?
+            false
+        } catch {
+            FlasherError.IdentityNotValidated => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "reset cross-check: fake interpreter and transport executor agree" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: Vec<ResetAction> = plan_usb_jtag_bootloader_reset(false, 0u64)
+
+        // Path 1: pure fake interpreter.
+        let f: FakeResetInterpreter = FakeResetInterpreter.new(false, false)
+        f.execute(plan.view_of())
+
+        // Path 2: effectful executor on fake transport.
+        let t: Transport = Transport.fake()
+        execute_reset_plan(mut t, plan.view_of())?
+
+        // Final states must match.
+        assert f.dtr == t.modem_dtr()
+        assert f.rts == t.modem_rts()
+
+        // Ordered non-sleep modem transitions must match.
+        let interp_transitions: Vec<str> = Vec.new<str>()
+        for a in f.actions.view_of() {
+            match a {
+                .SetDtr { on: true } => { interp_transitions.push("Dtr1") }
+                .SetDtr { on: false } => { interp_transitions.push("Dtr0") }
+                .SetRts { on: true } => { interp_transitions.push("Rts1") }
+                .SetRts { on: false } => { interp_transitions.push("Rts0") }
+                .SleepNs { .. } => {}, // skip sleeps
+            }
+        }
+
+        let calls: Vec<ModemCall> = t.modem_calls()
+        assert calls.len() == interp_transitions.len()
+        for i in 0..calls.len() {
+            let call_str: str = match calls[i] {
+                .SetDtr { on: true } => "Dtr1",
+                .SetDtr { on: false } => "Dtr0",
+                .SetRts { on: true } => "Rts1",
+                .SetRts { on: false } => "Rts0",
+                .GetLines => "GetLines",
+            }
+            assert call_str == interp_transitions[i]
+        }
+    }
+}
+
+test "reset cross-check hard_reset: interpreters agree with post=0" {
+    provide { std.os.Libc, std.sys.Host } {
+        // post=0: 5-action plan (no trailing sleep).
+        let plan: Vec<ResetAction> = plan_hard_reset_usb(true, 0u64, 0u64)
+        assert plan.len() == 5u64
+
+        let f: FakeResetInterpreter = FakeResetInterpreter.new(true, false)
+        f.execute(plan.view_of())
+
+        let t: Transport = Transport.fake()
+        t.set_fake_modem_state(true, false)
+        execute_reset_plan(mut t, plan.view_of())?
+
+        assert f.dtr == t.modem_dtr()
+        assert f.rts == t.modem_rts()
+
+        // 4 non-sleep actions (Rts1 Dtr1 Rts0 Dtr1), 1 sleep (hold Sleep0).
+        let calls: Vec<ModemCall> = t.modem_calls()
+        assert calls.len() == 4u64
+    }
+}

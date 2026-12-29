@@ -1,0 +1,644 @@
+namespace blood_esp32_flasher_plan
+
+// Pure ESP32-C6 write-plan construction.
+//
+// This package has no host capabilities and no flasher/TTY dependency. It
+// reuses the core ESP-image and direct-boot validators, then applies the
+// esptool 5.7.0 ROM image-preparation rules:
+//   1. pad the input to 4 bytes with 0xFF;
+//   2. for a non-sector-aligned requested offset, prepend 0xFF bytes and
+//      align the base address down to 0x1000;
+//   3. define the logical image as all prepared bytes (prefix + input + pad);
+//   4. split that logical image into 0x400-byte wire blocks, padding only the
+//      final wire block with 0xFF.
+//
+// FLASH_BEGIN erase_size and SPI_FLASH_MD5 size are the PREPARED size, not
+// the raw file size and not the wire size. The MD5 address is the aligned-down
+// base address. Wire-only tail padding is excluded from the logical MD5.
+//
+// std.crypto.sha256/md5 are EARLY PRE-ALPHA/UNAUDITED upstream. SHA-256 is the
+// image/plan identity anchor; MD5 is used only for ROM verification parity,
+// not collision-resistant identity. Tests pin independent vectors; that is
+// not a security audit.
+
+pub const PLAN_FORMAT_VERSION: str = "blood-c6-write-plan-v1"
+pub const FLASH_SECTOR_SIZE: u64 = 0x1000u64
+pub const FLASH_WRITE_SIZE: u64 = 0x400u64
+pub const C6_ROM_FLASH_WINDOW_SIZE: u64 = 0x1000000u64
+pub const MAX_INPUT_SIZE: u64 = C6_ROM_FLASH_WINDOW_SIZE
+pub const SHA256_HEX_LEN: u64 = 64u64
+pub const MD5_HEX_LEN: u64 = 32u64
+
+/// Image container formats accepted by the planner.
+@derive(Copy, Eq, Show)
+pub enum ImageFormat {
+    Esp,
+    DirectBoot,
+}
+
+/// User-selected format argument.
+@derive(Copy, Eq, Show)
+pub enum FormatArg {
+    Auto,
+    Esp,
+    DirectBoot,
+}
+
+/// Magic-based format detection result.
+@derive(Copy, Eq, Show)
+pub enum DetectedFormat {
+    Esp,
+    DirectBoot,
+    Unknown,
+}
+
+/// Live chip revision supplied by a future approved online gate.
+/// Offline callers may supply it for a what-if compatibility check; supplying
+/// it here is not evidence that hardware was read.
+@derive(Copy, Eq, Show)
+pub struct ChipRevision {
+    pub major: u32,
+    pub minor: u32,
+}
+
+/// Revision fields carried by an ESP image. Raw direct-boot images have no
+/// equivalent metadata. The whole-file SHA-256 already binds these bytes;
+/// this structured copy lets a later live gate recheck compatibility without
+/// trusting an offline what-if result.
+@derive(Copy, Eq, Show)
+pub struct EspRevision {
+    pub min_rev: u8,
+    pub min_rev_full: u16,
+    pub max_rev_full: u16,
+}
+
+/// Optional offline planning constraints.
+@derive(Copy)
+pub struct PlanConstraints {
+    /// Optional what-if upper bound. This is NOT physical flash detection.
+    pub flash_bound: Option<u64>,
+    /// Optional what-if live revision for ESP image compatibility checking.
+    pub chip_revision: Option<ChipRevision>,
+    /// Explicit acknowledgment that raw direct-boot images carry no chip ID,
+    /// checksum, digest, or revision fields.
+    pub direct_boot_ack: bool,
+}
+
+/// Fully prepared offline write plan. No field represents hardware approval.
+pub struct WritePlan {
+    pub format: ImageFormat,
+    pub image_size: u64,
+    pub image_sha256: str,
+    pub requested_offset: u64,
+    pub sector_prefix: u64,
+    pub base_address: u64,
+    /// Logical bytes: sector prefix + original input + 4-byte padding.
+    pub prepared: Vec<u8>,
+    pub prepared_size: u64,
+    pub num_blocks: u64,
+    /// Number of bytes sent in FLASH_DATA payloads, including final padding.
+    pub wire_size: u64,
+    /// wire_size - prepared_size; excluded from the logical MD5 range.
+    pub wire_padding: u64,
+    /// FLASH_BEGIN erase_size: exactly prepared_size for the C6 ROM.
+    pub erase_size: u64,
+    /// Exclusive sector-rounded erase-reporting bound. This can exceed
+    /// base_address + erase_size; bounds checks use this stricter range.
+    pub erase_end: u64,
+    /// SPI_FLASH_MD5 request address.
+    pub md5_address: u64,
+    /// SPI_FLASH_MD5 request size: exactly prepared_size.
+    pub md5_size: u64,
+    /// MD5 over prepared bytes only, excluding wire-only tail padding.
+    pub prepared_md5: str,
+    /// Offline what-if bound actually applied, capped at the 16 MiB ROM window.
+    pub flash_bound: u64,
+    /// True only when an ESP image revision was checked against supplied facts.
+    pub revision_checked: bool,
+    /// Structured ESP revision fields, or None for raw direct-boot images.
+    pub esp_revision: Option<EspRevision>,
+    /// SHA-256 over canonical_plan(plan), excluding this field itself.
+    pub plan_sha256: str,
+}
+
+/// Precise planning failures.
+@derive(Show)
+pub enum PlanError {
+    EmptyImage,
+    ImageTooLarge { size: u64, max: u64 },
+    UnknownFormat,
+    FormatMismatch { requested: ImageFormat, detected: DetectedFormat },
+    EspInvalid { detail: str },
+    DirectBootInvalid { detail: str },
+    DirectBootOffsetNotZero { offset: u64 },
+    DirectBootAckRequired,
+    InvalidExpectedSha256,
+    ExpectedSha256Mismatch { expected: str, actual: str },
+    RevisionIncompatible { major: u32, minor: u32, min_rev: u8, min_rev_full: u16, max_rev_full: u16 },
+    InvalidFlashBound { size: u64 },
+    ArithmeticOverflow { detail: str },
+    RangeExceedsFlash { erase_start: u64, erase_end: u64, flash_bound: u64 },
+    RangeDoesNotFitU32 { base_address: u64, prepared_size: u64 },
+    IntegrityMismatch { detail: str },
+}
+
+/// Whole-file SHA-256 as lowercase hex.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// MD5 as lowercase hex. The caller chooses the exact logical range; this
+/// helper never implicitly substitutes whole-file or wire-padded bytes.
+pub fn md5_hex(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.md5(data))
+}
+
+/// Detects the supported container magic without parsing the image.
+pub fn detect_format(data: [u8]) -> DetectedFormat {
+    if data.len() >= 1u64 && data[0u64] == blood_esp32_core.ESP_IMAGE_MAGIC {
+        return .Esp
+    }
+    if data.len() >= 8u64 {
+        let w0: u32 = std.bytes.load_u32_le(data, 0u64)
+        let w1: u32 = std.bytes.load_u32_le(data, 4u64)
+        if w0 == blood_esp32_core.DIRECT_BOOT_MAGIC && w1 == blood_esp32_core.DIRECT_BOOT_MAGIC {
+            return .DirectBoot
+        }
+    }
+    .Unknown
+}
+
+/// Resolves an explicit/automatic format selection against detected magic.
+pub fn resolve_format(format: FormatArg, detected: DetectedFormat) -> ImageFormat fails { PlanError } {
+    match format {
+        .Auto => match detected {
+            .Esp => ImageFormat.Esp,
+            .DirectBoot => ImageFormat.DirectBoot,
+            .Unknown => fail .UnknownFormat,
+        },
+        .Esp => {
+            if detected != .Esp {
+                fail .FormatMismatch { requested: ImageFormat.Esp, detected: detected }
+            }
+            ImageFormat.Esp
+        },
+        .DirectBoot => {
+            if detected != .DirectBoot {
+                fail .FormatMismatch { requested: ImageFormat.DirectBoot, detected: detected }
+            }
+            ImageFormat.DirectBoot
+        },
+    }
+}
+
+/// Decodes pkg/major/minor from the C6 revision eFuse word layout used by
+/// esptool targets/esp32c6.py. This pure helper does not read hardware.
+pub fn ChipRevision.from_efuse_word(word: u32) -> ChipRevision {
+    ChipRevision {
+        major: (word >> 22u32) & 0x3u32,
+        minor: (word >> 18u32) & 0xFu32,
+    }
+}
+
+/// Returns major * 100 + minor using wide arithmetic.
+pub fn ChipRevision.full(rev: ChipRevision) -> u64 {
+    rev.major.to_u64() * 100u64 + rev.minor.to_u64()
+}
+
+/// Matches esptool 5.7.0 `_get_image_incompatibility` revision selection for
+/// ESP32-C6 (the legacy min_rev comparison uses the MAJOR revision, not minor).
+pub fn esp_revision_fields_compatible(fields: EspRevision, rev: ChipRevision) -> bool {
+    let use_full: bool = false
+    if fields.max_rev_full == 0u16 {
+        use_full = false
+    } else if fields.max_rev_full == 0xFFFFu16 {
+        use_full = true
+        if fields.min_rev_full == 0u16 && fields.min_rev != 0u8 {
+            use_full = false
+        }
+    } else {
+        use_full = true
+    }
+
+    if use_full {
+        let full: u64 = ChipRevision.full(rev)
+        return full >= fields.min_rev_full.to_u64() && full <= fields.max_rev_full.to_u64()
+    }
+    rev.major >= fields.min_rev.to_u32()
+}
+
+/// Compatibility check using the shared core parser's metadata.
+pub fn esp_revision_compatible(info: blood_esp32_core.EspImageInfo, rev: ChipRevision) -> bool {
+    esp_revision_fields_compatible(EspRevision {
+        min_rev: info.min_rev,
+        min_rev_full: info.min_rev_full,
+        max_rev_full: info.max_rev_full,
+    }, rev)
+}
+
+/// Rechecks a plan against NEW live revision facts. Direct-boot images return
+/// false because they carry no image revision metadata; their live identity
+/// policy is handled separately. An offline `revision_checked` flag is never
+/// consulted here.
+pub fn plan_revision_compatible(plan: WritePlan, rev: ChipRevision) -> bool {
+    match plan.esp_revision {
+        .Some(fields) => esp_revision_fields_compatible(fields, rev),
+        .None => false,
+    }
+}
+
+/// Validates an ESP image with the shared core parser.
+priv fn validate_esp(data: [u8]) -> blood_esp32_core.EspImageInfo fails { PlanError } {
+    try {
+        blood_esp32_core.esp_image_parse(data)?
+    } catch {
+        e => fail .EspInvalid { detail: std.text.show(e) },
+    }
+}
+
+/// Validates a raw direct-boot image with the shared core emulator-model
+/// loader. This is format validation only, never hardware readiness evidence.
+priv fn validate_direct_boot(data: [u8]) -> () fails { PlanError } {
+    let profile: blood_esp32_core.ChipProfile = blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C6)
+    let mmu: blood_esp32_core.Mmu = blood_esp32_core.Mmu.new(profile)
+    let result: Result<blood_esp32_core.DirectBootResult, str> = try {
+        let _ = blood_esp32_core.direct_boot_load(mut mmu, data)?
+        .Ok(blood_esp32_core.DirectBootResult { entry: 0u32, bytes_loaded: 0u64 })
+    } catch {
+        blood_esp32_core.DirectBootError.UnsupportedChip => .Err("chip profile is not ESP32-C6"),
+        blood_esp32_core.DirectBootError.TooSmall { found } => .Err("direct-boot image is too small: ${found}"),
+        blood_esp32_core.DirectBootError.BadMagic0 { found } => .Err("bad first direct-boot magic: ${found}"),
+        blood_esp32_core.DirectBootError.BadMagic1 { found } => .Err("bad second direct-boot magic: ${found}"),
+        blood_esp32_core.DirectBootError.Oversize { found, max } => .Err("direct-boot image oversize: ${found} > ${max}"),
+        blood_esp32_core.AccessFault { .. } => .Err("emulator flash-window access fault"),
+    }
+    match result {
+        .Ok(_) => {},
+        .Err(detail) => fail .DirectBootInvalid { detail: detail },
+    }
+}
+
+/// Checked addition helper for plan arithmetic.
+priv fn checked_add(a: u64, b: u64, detail: str) -> u64 fails { PlanError } {
+    if a > 0xFFFF_FFFF_FFFF_FFFFu64 - b {
+        fail .ArithmeticOverflow { detail: detail.clone() }
+    }
+    a + b
+}
+
+/// Applies an optional offline bound and the absolute ROM-window sanity bound.
+priv fn effective_flash_bound(constraints: PlanConstraints) -> u64 fails { PlanError } {
+    match constraints.flash_bound {
+        .Some(size) => {
+            if size == 0u64 { fail .InvalidFlashBound { size: size } }
+            if size < C6_ROM_FLASH_WINDOW_SIZE { size } else { C6_ROM_FLASH_WINDOW_SIZE }
+        },
+        .None => C6_ROM_FLASH_WINDOW_SIZE,
+    }
+}
+
+/// Revalidates a plan against a separately supplied detected flash size.
+/// The caller must establish that size through an approved physical-detection
+/// gate; this function only performs arithmetic and cannot prove its provenance.
+pub fn validate_plan_bounds(plan: WritePlan, detected_flash_size: u64) -> () fails { PlanError } {
+    if detected_flash_size == 0u64 {
+        fail .InvalidFlashBound { size: detected_flash_size }
+    }
+    let bound: u64 = if detected_flash_size < C6_ROM_FLASH_WINDOW_SIZE {
+        detected_flash_size
+    } else {
+        C6_ROM_FLASH_WINDOW_SIZE
+    }
+    if plan.erase_end > bound {
+        fail .RangeExceedsFlash {
+            erase_start: plan.base_address,
+            erase_end: plan.erase_end,
+            flash_bound: bound,
+        }
+    }
+}
+
+/// Builds the exact logical/wire plan for one image and requested offset.
+///
+/// Success is an offline planning result only. In particular, `flash_bound`
+/// and `chip_revision` are caller-supplied what-if values, and no physical
+/// flash detection, live identity check, approval, or hardware access occurs.
+pub fn build_write_plan(
+    data: [u8],
+    requested_offset: u64,
+    format_arg: FormatArg,
+    expected_sha256: Option<str>,
+    constraints: PlanConstraints,
+) -> WritePlan fails { PlanError } {
+    if data.len() == 0u64 { fail .EmptyImage }
+    if data.len() > MAX_INPUT_SIZE {
+        fail .ImageTooLarge { size: data.len(), max: MAX_INPUT_SIZE }
+    }
+
+    let image_sha256: str = sha256_hex(data)
+    match expected_sha256 {
+        .Some(expected) => {
+            if expected.len() != SHA256_HEX_LEN || !std.enc.is_lower_hex(expected) {
+                fail .InvalidExpectedSha256
+            }
+            if expected != image_sha256 {
+                fail .ExpectedSha256Mismatch { expected: expected.clone(), actual: image_sha256.clone() }
+            }
+        },
+        .None => {},
+    }
+
+    let detected: DetectedFormat = detect_format(data)
+    let format: ImageFormat = resolve_format(format_arg, detected)?
+    let revision_checked: bool = false
+    let esp_revision: Option<EspRevision> = .None
+
+    match format {
+        ImageFormat.Esp => {
+            let info: blood_esp32_core.EspImageInfo = validate_esp(data)?
+            esp_revision = .Some(EspRevision {
+                min_rev: info.min_rev,
+                min_rev_full: info.min_rev_full,
+                max_rev_full: info.max_rev_full,
+            })
+            match constraints.chip_revision {
+                .Some(rev) => {
+                    if !esp_revision_compatible(info, rev) {
+                        fail .RevisionIncompatible {
+                            major: rev.major,
+                            minor: rev.minor,
+                            min_rev: info.min_rev,
+                            min_rev_full: info.min_rev_full,
+                            max_rev_full: info.max_rev_full,
+                        }
+                    }
+                    revision_checked = true
+                },
+                .None => {},
+            }
+        },
+        ImageFormat.DirectBoot => {
+            validate_direct_boot(data)?
+            if requested_offset != 0u64 {
+                fail .DirectBootOffsetNotZero { offset: requested_offset }
+            }
+            if !constraints.direct_boot_ack {
+                fail .DirectBootAckRequired
+            }
+        },
+    }
+
+    // esptool pad_to(image, 4), then ROM-only sector-alignment prefix.
+    let input_remainder: u64 = data.len() % 4u64
+    let input_pad: u64 = if input_remainder == 0u64 { 0u64 } else { 4u64 - input_remainder }
+    let padded_input_size: u64 = checked_add(data.len(), input_pad, "4-byte input padding")?
+    let sector_prefix: u64 = requested_offset % FLASH_SECTOR_SIZE
+    let base_address: u64 = requested_offset - sector_prefix
+    let prepared_size: u64 = checked_add(padded_input_size, sector_prefix, "sector prefix size")?
+    if prepared_size == 0u64 { fail .EmptyImage }
+
+    let num_blocks: u64 = (prepared_size - 1u64) / FLASH_WRITE_SIZE + 1u64
+    if num_blocks > 0xFFFF_FFFF_FFFF_FFFFu64 / FLASH_WRITE_SIZE {
+        fail .ArithmeticOverflow { detail: "wire size multiplication" }
+    }
+    let wire_size: u64 = num_blocks * FLASH_WRITE_SIZE
+    let wire_padding: u64 = wire_size - prepared_size
+    let logical_end: u64 = checked_add(base_address, prepared_size, "logical image end")?
+    let end_remainder: u64 = logical_end % FLASH_SECTOR_SIZE
+    let erase_end: u64 = if end_remainder == 0u64 {
+        logical_end
+    } else {
+        checked_add(logical_end, FLASH_SECTOR_SIZE - end_remainder, "sector-rounded erase end")?
+    }
+
+    if base_address > 0xFFFF_FFFFu64 || prepared_size > 0xFFFF_FFFFu64 {
+        fail .RangeDoesNotFitU32 { base_address: base_address, prepared_size: prepared_size }
+    }
+
+    let flash_bound: u64 = effective_flash_bound(constraints)?
+    if erase_end > flash_bound {
+        fail .RangeExceedsFlash {
+            erase_start: base_address,
+            erase_end: erase_end,
+            flash_bound: flash_bound,
+        }
+    }
+
+    let prepared: Vec<u8> = Vec.with_capacity<u8>(prepared_size)
+    for _ in 0..sector_prefix {
+        prepared.push(0xFFu8)
+    }
+    prepared.push_bytes(data)
+    for _ in 0..input_pad {
+        prepared.push(0xFFu8)
+    }
+    let prepared_md5: str = md5_hex(prepared.view_of())
+
+    let plan: WritePlan = WritePlan {
+        format: format,
+        image_size: data.len(),
+        image_sha256: image_sha256,
+        requested_offset: requested_offset,
+        sector_prefix: sector_prefix,
+        base_address: base_address,
+        prepared: prepared,
+        prepared_size: prepared_size,
+        num_blocks: num_blocks,
+        wire_size: wire_size,
+        wire_padding: wire_padding,
+        erase_size: prepared_size,
+        erase_end: erase_end,
+        md5_address: base_address,
+        md5_size: prepared_size,
+        prepared_md5: prepared_md5,
+        flash_bound: flash_bound,
+        revision_checked: revision_checked,
+        esp_revision: esp_revision,
+        plan_sha256: "",
+    }
+    let canonical: str = canonical_plan(plan)
+    let canonical_bytes: Vec<u8> = std.bytes.of_str(canonical)
+    plan.plan_sha256 = sha256_hex(canonical_bytes.view_of())
+    plan
+}
+
+/// Appends one decimal canonical field.
+priv fn push_u64_field(mut out: str, name: str, value: u64) {
+    out.push(name)
+    out.push("=")
+    out.push_u64(value)
+    out.push("\n")
+}
+
+/// Appends one string canonical field. All strings emitted by the planner are
+/// fixed labels or lowercase hex, so embedded newlines cannot ambiguously
+/// change the canonical form.
+priv fn push_str_field(mut out: str, name: str, value: str) {
+    out.push(name)
+    out.push("=")
+    out.push(value)
+    out.push("\n")
+}
+
+/// Canonical, versioned plan representation used for the plan SHA-256.
+/// Image identity is content-based; a future execution approval must name the
+/// image path separately as well as this content hash.
+pub fn canonical_plan(plan: WritePlan) -> str {
+    let out: str = ""
+    push_str_field(mut out, "version", PLAN_FORMAT_VERSION)
+    push_str_field(mut out, "format", match plan.format {
+        ImageFormat.Esp => "esp",
+        ImageFormat.DirectBoot => "direct-boot",
+    })
+    push_u64_field(mut out, "image_size", plan.image_size)
+    push_str_field(mut out, "image_sha256", plan.image_sha256)
+    push_u64_field(mut out, "requested_offset", plan.requested_offset)
+    push_u64_field(mut out, "sector_prefix", plan.sector_prefix)
+    push_u64_field(mut out, "base_address", plan.base_address)
+    push_u64_field(mut out, "prepared_size", plan.prepared_size)
+    push_u64_field(mut out, "num_blocks", plan.num_blocks)
+    push_u64_field(mut out, "wire_size", plan.wire_size)
+    push_u64_field(mut out, "wire_padding", plan.wire_padding)
+    push_u64_field(mut out, "erase_size", plan.erase_size)
+    push_u64_field(mut out, "erase_end", plan.erase_end)
+    push_u64_field(mut out, "md5_address", plan.md5_address)
+    push_u64_field(mut out, "md5_size", plan.md5_size)
+    push_str_field(mut out, "prepared_md5", plan.prepared_md5)
+    push_u64_field(mut out, "flash_bound", plan.flash_bound)
+    push_u64_field(mut out, "revision_checked", if plan.revision_checked { 1u64 } else { 0u64 })
+    out
+}
+
+/// Fails unless a mutable/public WritePlan is still internally consistent.
+/// This recomputes all safety-critical arithmetic and digests from the prepared
+/// bytes; it does not trust cached size, range, hash, or revision fields.
+/// It is an accidental-corruption check, not a defense against a malicious
+/// caller who recomputes every value and obtains a fresh approval.
+pub fn validate_plan_integrity(plan: WritePlan) -> () fails { PlanError } {
+    if plan.image_size == 0u64 || plan.image_size > MAX_INPUT_SIZE {
+        fail .IntegrityMismatch { detail: "image_size outside 1..16MiB" }
+    }
+    let expected_prefix: u64 = plan.requested_offset % FLASH_SECTOR_SIZE
+    if plan.sector_prefix != expected_prefix {
+        fail .IntegrityMismatch { detail: "sector_prefix does not match requested_offset" }
+    }
+    if plan.base_address != plan.requested_offset - expected_prefix {
+        fail .IntegrityMismatch { detail: "base_address is not aligned-down requested_offset" }
+    }
+    let input_remainder: u64 = plan.image_size % 4u64
+    let input_pad: u64 = if input_remainder == 0u64 { 0u64 } else { 4u64 - input_remainder }
+    let padded_input: u64 = checked_add(plan.image_size, input_pad, "integrity input pad")?
+    let expected_prepared: u64 = checked_add(padded_input, expected_prefix, "integrity prepared size")?
+    if plan.prepared_size != expected_prepared || plan.prepared.len() != expected_prepared {
+        fail .IntegrityMismatch { detail: "prepared size/length mismatch" }
+    }
+
+    let expected_blocks: u64 = (expected_prepared - 1u64) / FLASH_WRITE_SIZE + 1u64
+    if plan.num_blocks != expected_blocks {
+        fail .IntegrityMismatch { detail: "num_blocks mismatch" }
+    }
+    let expected_wire: u64 = expected_blocks * FLASH_WRITE_SIZE
+    if plan.wire_size != expected_wire || plan.wire_padding != expected_wire - expected_prepared {
+        fail .IntegrityMismatch { detail: "wire size/padding mismatch" }
+    }
+    if plan.erase_size != expected_prepared || plan.md5_address != plan.base_address || plan.md5_size != expected_prepared {
+        fail .IntegrityMismatch { detail: "FLASH_BEGIN/MD5 logical range mismatch" }
+    }
+    if plan.base_address > 0xFFFF_FFFFu64 || expected_prepared > 0xFFFF_FFFFu64 {
+        fail .RangeDoesNotFitU32 { base_address: plan.base_address, prepared_size: expected_prepared }
+    }
+
+    let logical_end: u64 = checked_add(plan.base_address, expected_prepared, "integrity logical end")?
+    let end_remainder: u64 = logical_end % FLASH_SECTOR_SIZE
+    let expected_erase_end: u64 = if end_remainder == 0u64 {
+        logical_end
+    } else {
+        checked_add(logical_end, FLASH_SECTOR_SIZE - end_remainder, "integrity erase end")?
+    }
+    if plan.erase_end != expected_erase_end {
+        fail .IntegrityMismatch { detail: "sector-rounded erase_end mismatch" }
+    }
+    if plan.flash_bound == 0u64 || plan.flash_bound > C6_ROM_FLASH_WINDOW_SIZE || plan.erase_end > plan.flash_bound {
+        fail .RangeExceedsFlash {
+            erase_start: plan.base_address,
+            erase_end: plan.erase_end,
+            flash_bound: plan.flash_bound,
+        }
+    }
+
+    // The original input is recoverable as prefix + input + input-pad. Check
+    // every added byte and recompute both content identities from those bytes.
+    for i in 0..expected_prefix {
+        if plan.prepared[i] != 0xFFu8 {
+            fail .IntegrityMismatch { detail: "sector prefix contains a non-0xFF byte" }
+        }
+    }
+    let original: [u8] = plan.prepared.view_of()[expected_prefix..expected_prefix + plan.image_size]
+    for i in expected_prefix + plan.image_size..expected_prepared {
+        if plan.prepared[i] != 0xFFu8 {
+            fail .IntegrityMismatch { detail: "4-byte padding contains a non-0xFF byte" }
+        }
+    }
+    if sha256_hex(original) != plan.image_sha256 {
+        fail .IntegrityMismatch { detail: "image_sha256 does not match original input bytes" }
+    }
+    if md5_hex(plan.prepared.view_of()) != plan.prepared_md5 {
+        fail .IntegrityMismatch { detail: "prepared_md5 does not match logical prepared bytes" }
+    }
+
+    match plan.format {
+        ImageFormat.Esp => {
+            let info: blood_esp32_core.EspImageInfo = validate_esp(original)?
+            let .Some(fields) = plan.esp_revision else {
+                fail .IntegrityMismatch { detail: "ESP plan lacks revision metadata" }
+            }
+            if fields.min_rev != info.min_rev || fields.min_rev_full != info.min_rev_full || fields.max_rev_full != info.max_rev_full {
+                fail .IntegrityMismatch { detail: "ESP revision metadata mismatch" }
+            }
+        },
+        ImageFormat.DirectBoot => {
+            validate_direct_boot(original)?
+            if plan.requested_offset != 0u64 || plan.esp_revision is .Some(_) {
+                fail .IntegrityMismatch { detail: "direct-boot offset/revision metadata mismatch" }
+            }
+        },
+    }
+
+    // Every logical chunk must be present and bounded; no sequence may be
+    // skipped or added by the execution loop.
+    for seq in 0..expected_blocks {
+        let .Some(chunk) = plan_chunk(plan, seq) else {
+            fail .IntegrityMismatch { detail: "missing logical chunk" }
+        }
+        let expected_len: u64 = if seq + 1u64 == expected_blocks {
+            expected_prepared - seq * FLASH_WRITE_SIZE
+        } else {
+            FLASH_WRITE_SIZE
+        }
+        if chunk.len() != expected_len {
+            fail .IntegrityMismatch { detail: "logical chunk length mismatch" }
+        }
+    }
+    if plan_chunk(plan, expected_blocks) is .Some(_) {
+        fail .IntegrityMismatch { detail: "extra logical chunk present" }
+    }
+
+    let canonical: str = canonical_plan(plan)
+    let canonical_bytes: Vec<u8> = std.bytes.of_str(canonical)
+    if sha256_hex(canonical_bytes.view_of()) != plan.plan_sha256 {
+        fail .IntegrityMismatch { detail: "plan_sha256 does not match canonical fields" }
+    }
+}
+
+/// Returns one logical chunk for a zero-based FLASH_DATA sequence number.
+/// The returned chunk is unpadded; RomClient.flash_data owns wire padding.
+pub fn plan_chunk(plan: WritePlan, seq: u64) -> Option<[u8]> {
+    if seq >= plan.num_blocks { return .None }
+    if seq > 0xFFFF_FFFF_FFFF_FFFFu64 / FLASH_WRITE_SIZE { return .None }
+    let start: u64 = seq * FLASH_WRITE_SIZE
+    if start >= plan.prepared_size || start >= plan.prepared.len() { return .None }
+    let remaining: u64 = plan.prepared_size - start
+    let len: u64 = if remaining < FLASH_WRITE_SIZE { remaining } else { FLASH_WRITE_SIZE }
+    if len > plan.prepared.len() - start { return .None }
+    .Some(plan.prepared.view_of()[start..start + len])
+}

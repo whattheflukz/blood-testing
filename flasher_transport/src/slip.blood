@@ -1,0 +1,792 @@
+namespace blood_esp32_flasher
+
+// SLIP (Serial Line Internet Protocol) codec for the ESP32 ROM bootloader.
+//
+// Frame format: 0xC0 <escaped payload> 0xC0
+// Escapes:      0xDB 0xDD -> 0xDB (ESC_ESC)
+//               0xDB 0xDC -> 0xC0 (ESC_END)
+//
+// Protocol reference: esptool 5.7.0 loader.py `write()` / `slip_reader()`.
+// The ROM bootloader wraps every request and response packet in a SLIP frame.
+// Boot-log noise before the first frame is skipped by the bounded resync
+// reader (`SlipReader.read_frame`).
+
+/// SLIP frame delimiter byte.
+pub const SLIP_END: u8 = 0xC0u8
+/// SLIP escape byte.
+pub const SLIP_ESC: u8 = 0xDBu8
+/// SLIP escaped 0xC0 (ESC_END).
+pub const SLIP_ESC_END: u8 = 0xDCu8
+/// SLIP escaped 0xDB (ESC_ESC).
+pub const SLIP_ESC_ESC: u8 = 0xDDu8
+
+/// Default bound for resync skips (boot-log noise before a frame).
+pub const SLIP_DEFAULT_MAX_SKIP: u64 = 4096u64
+/// Default bound for a single decoded frame payload.
+pub const SLIP_DEFAULT_MAX_FRAME: u64 = 65536u64
+
+/// Encodes `payload` as a complete SLIP frame: `0xC0`, escaped payload, `0xC0`.
+///
+/// Every 0xDB in the payload becomes `0xDB 0xDD`; every 0xC0 becomes
+/// `0xDB 0xDC`. All other bytes pass through unchanged.
+pub fn slip_encode(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(payload.len() + 2u64)
+    out.push(SLIP_END)
+    for b in payload {
+        if b == SLIP_ESC {
+            out.push(SLIP_ESC)
+            out.push(SLIP_ESC_ESC)
+        } else if b == SLIP_END {
+            out.push(SLIP_ESC)
+            out.push(SLIP_ESC_END)
+        } else {
+            out.push(b)
+        }
+    }
+    out.push(SLIP_END)
+    out
+}
+
+/// Decodes a SLIP frame body (the bytes between the 0xC0 delimiters),
+/// resolving escape sequences. Strict: any malformed or truncated escape
+/// fails with a precise `FlasherError`.
+pub fn slip_decode_body(body: [u8]) -> Vec<u8> fails { FlasherError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(body.len())
+    let i: u64 = 0u64
+    while i < body.len() {
+        let b: u8 = body[i]
+        if b == SLIP_ESC {
+            if i + 1u64 >= body.len() { fail .SlipTruncatedEscape }
+            let second: u8 = body[i + 1u64]
+            if second == SLIP_ESC_END {
+                out.push(SLIP_END)
+            } else if second == SLIP_ESC_ESC {
+                out.push(SLIP_ESC)
+            } else {
+                fail .SlipInvalidEscape { second: second }
+            }
+            i = i + 2u64
+        } else if b == SLIP_END {
+            // A raw 0xC0 inside the body is a protocol violation: the frame
+            // should have ended here. Treat as malformed.
+            fail .SlipInvalidEscape { second: b }
+        } else {
+            out.push(b)
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+/// Strictly decodes a complete SLIP frame including both 0xC0 delimiters.
+///
+/// Fails with `SlipMissingStart`/`SlipMissingEnd` when delimiters are absent,
+/// `SlipEmptyFrame` when the payload is empty, and the escape errors from
+/// `slip_decode_body` for malformed payloads.
+pub fn slip_decode_frame(frame: [u8]) -> Vec<u8> fails { FlasherError } {
+    if frame.len() < 2u64 { fail .SlipMissingStart }
+    if frame[0u64] != SLIP_END { fail .SlipMissingStart }
+    if frame[frame.len() - 1u64] != SLIP_END { fail .SlipMissingEnd }
+    let body: [u8] = frame[1u64..frame.len() - 1u64]
+    if body.len() == 0u64 { fail .SlipEmptyFrame }
+    slip_decode_body(body)?
+}
+
+/// A bounded resynchronizing SLIP frame reader over a `Transport`.
+///
+/// Reads chunks from the transport, skips non-frame bytes (boot-log noise)
+/// up to `max_skip` bytes, and returns one decoded frame payload per call.
+/// State (partial frame bytes) is retained between calls so a frame split
+/// across multiple transport reads is reassembled correctly.
+pub struct SlipReader {
+    /// Buffered bytes read from the transport but not yet processed.
+    priv buf: Vec<u8>,
+    /// Read position within `buf`.
+    priv pos: u64,
+    /// Maximum non-frame bytes to skip while resyncing.
+    priv max_skip: u64,
+    /// Maximum decoded frame payload size.
+    priv max_frame: u64,
+    /// Bytes skipped as noise during the current resync.
+    priv skipped: u64,
+    /// True when we are inside a frame (saw the opening 0xC0).
+    priv in_frame: bool,
+    /// True when the previous byte was 0xDB (escape pending).
+    priv in_escape: bool,
+    /// Current frame payload being assembled (still escaped).
+    priv frame: Vec<u8>,
+}
+
+/// Creates a `SlipReader` with the given bounds.
+pub fn SlipReader.new(max_skip: u64, max_frame: u64) -> SlipReader {
+    SlipReader {
+        buf: Vec.new<u8>(),
+        pos: 0u64,
+        max_skip: max_skip,
+        max_frame: max_frame,
+        skipped: 0u64,
+        in_frame: false,
+        in_escape: false,
+        frame: Vec.new<u8>(),
+    }
+}
+
+/// Creates a `SlipReader` with the default bounds.
+pub fn SlipReader.with_defaults() -> SlipReader {
+    SlipReader.new(SLIP_DEFAULT_MAX_SKIP, SLIP_DEFAULT_MAX_FRAME)
+}
+
+/// Compacts the internal buffer, dropping consumed bytes.
+priv fn SlipReader.compact(mut r: SlipReader) {
+    if r.pos > 0u64 && r.pos >= r.buf.len() {
+        r.buf.clear()
+        r.pos = 0u64
+    } else if r.pos > 4096u64 {
+        let remaining: Vec<u8> = Vec.new<u8>()
+        for i in r.pos..r.buf.len() {
+            remaining.push(r.buf[i])
+        }
+        r.buf = remaining
+        r.pos = 0u64
+    }
+}
+
+/// Reads the next complete SLIP frame payload from the transport.
+///
+/// Skips up to `max_skip` non-frame bytes (boot-log noise) before the opening
+/// 0xC0. Returns the decoded payload bytes.
+///
+/// One absolute frame deadline is computed at entry from the transport's
+/// configured read timeout (saturating arithmetic). Every chunk read within
+/// this call shares that same deadline, so a slow-drip frame cannot exceed
+/// the total bound by getting a fresh timeout per chunk. The fake transport
+/// ignores the absolute deadline (deterministic scripted behavior).
+///
+/// Noise policy (lenient resync reader):
+/// - Non-0xC0 bytes before a frame opening are skipped as boot-log noise,
+///   bounded by `max_skip`.
+/// - A `C0 C0` pair (join-mid-stream or shared delimiter between frames) is
+///   treated as a fresh frame opening: the second 0xC0 restarts the frame
+///   instead of raising `SlipEmptyFrame`. The strict one-shot decoder
+///   (`slip_decode_frame`) still rejects empty frames.
+/// - A `0xDB` escape followed by an invalid byte is a hard error (genuinely
+///   malformed, not noise).
+///
+/// Fails with:
+/// - `SlipResyncLimit` when too much noise precedes the frame
+/// - `SlipTimeout` when the frame deadline expires mid-frame or while resyncing
+/// - `SlipFrameTooLarge` when the payload exceeds `max_frame`
+/// - `SlipInvalidEscape` for malformed escapes
+/// - `TransportDisconnected` when the link drops
+pub fn SlipReader.read_frame(mut r: SlipReader, mut t: Transport) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    r.skipped = 0u64
+    r.in_frame = false
+    r.in_escape = false
+    r.frame.clear()
+
+    // One absolute deadline for the entire frame read, computed from the
+    // transport's configured read timeout. Saturating add prevents overflow.
+    let frame_deadline: u64 = std.u64.saturating_add(
+        std.perf.now_ns(),
+        t.read_timeout_ns(),
+    )
+
+    loop {
+        // Process buffered bytes first.
+        while r.pos < r.buf.len() {
+            let b: u8 = r.buf[r.pos]
+            r.pos = r.pos + 1u64
+
+            if !r.in_frame {
+                // Resync: skip everything until the opening 0xC0.
+                if b == SLIP_END {
+                    r.in_frame = true
+                    r.in_escape = false
+                    r.frame.clear()
+                } else {
+                    r.skipped = r.skipped + 1u64
+                    if r.skipped > r.max_skip {
+                        fail .SlipResyncLimit { skipped: r.skipped, max: r.max_skip }
+                    }
+                }
+                continue
+            }
+
+            // Inside a frame.
+            if r.in_escape {
+                r.in_escape = false
+                if b == SLIP_ESC_END {
+                    r.frame.push(SLIP_END)
+                } else if b == SLIP_ESC_ESC {
+                    r.frame.push(SLIP_ESC)
+                } else {
+                    fail .SlipInvalidEscape { second: b }
+                }
+            } else if b == SLIP_ESC {
+                r.in_escape = true
+            } else if b == SLIP_END {
+                if r.frame.len() == 0u64 {
+                    // C0C0 join-mid-stream / shared delimiter: the previous
+                    // 0xC0 was stale or shared between frames. Treat this
+                    // 0xC0 as a fresh frame opening and continue resync.
+                    // The strict one-shot decoder (slip_decode_frame) still
+                    // rejects empty frames; this lenient reader does not.
+                    r.in_frame = true
+                    r.in_escape = false
+                    r.frame.clear()
+                    continue
+                }
+                // End of frame.
+                if r.frame.len() > r.max_frame {
+                    fail .SlipFrameTooLarge { size: r.frame.len(), max: r.max_frame }
+                }
+                let result: Vec<u8> = std.mem.take(mut r.frame)
+                r.in_frame = false
+                r.compact()
+                return result
+            } else {
+                r.frame.push(b)
+                if r.frame.len() > r.max_frame {
+                    fail .SlipFrameTooLarge { size: r.frame.len(), max: r.max_frame }
+                }
+            }
+        }
+
+        // Buffer exhausted; read more from the transport within the SAME
+        // overall frame deadline.
+        r.compact()
+        let chunk: Vec<u8> = t.read_io_until(4096u64, frame_deadline)?
+        if chunk.len() == 0u64 {
+            if r.in_frame {
+                // Timeout mid-frame: the frame is truncated.
+                fail .SlipTimeout
+            }
+            // Timeout while resyncing: also a timeout (no frame in sight).
+            fail .SlipTimeout
+        }
+        for b in chunk {
+            r.buf.push(b)
+        }
+    }
+}
+
+// --- Tests ---
+
+test "slip_encode empty payload" {
+    provide { std.os.Libc, std.sys.Host } {
+    let encoded: Vec<u8> = slip_encode([])
+    assert encoded.len() == 2u64
+    assert encoded[0u64] == 0xC0u8
+    assert encoded[1u64] == 0xC0u8
+    }
+}
+
+test "slip_encode simple payload golden vector" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Payload: 01 02 03 -> frame: C0 01 02 03 C0
+    let encoded: Vec<u8> = slip_encode([0x01u8, 0x02u8, 0x03u8])
+    assert encoded.len() == 5u64
+    assert encoded[0u64] == 0xC0u8
+    assert encoded[1u64] == 0x01u8
+    assert encoded[2u64] == 0x02u8
+    assert encoded[3u64] == 0x03u8
+    assert encoded[4u64] == 0xC0u8
+    }
+}
+
+test "slip_encode escapes 0xDB golden vector" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Payload: DB -> frame: C0 DB DD C0
+    let encoded: Vec<u8> = slip_encode([0xDBu8])
+    assert encoded.len() == 4u64
+    assert encoded[0u64] == 0xC0u8
+    assert encoded[1u64] == 0xDBu8
+    assert encoded[2u64] == 0xDDu8
+    assert encoded[3u64] == 0xC0u8
+    }
+}
+
+test "slip_encode escapes 0xC0 golden vector" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Payload: C0 -> frame: C0 DB DC C0
+    let encoded: Vec<u8> = slip_encode([0xC0u8])
+    assert encoded.len() == 4u64
+    assert encoded[0u64] == 0xC0u8
+    assert encoded[1u64] == 0xDBu8
+    assert encoded[2u64] == 0xDCu8
+    assert encoded[3u64] == 0xC0u8
+    }
+}
+
+test "slip_encode mixed escapes golden vector" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Payload: 01 DB 02 C0 03 -> frame: C0 01 DB DD 02 DB DC 03 C0
+    let encoded: Vec<u8> = slip_encode([0x01u8, 0xDBu8, 0x02u8, 0xC0u8, 0x03u8])
+    assert encoded.len() == 9u64
+    assert encoded[0u64] == 0xC0u8
+    assert encoded[1u64] == 0x01u8
+    assert encoded[2u64] == 0xDBu8
+    assert encoded[3u64] == 0xDDu8
+    assert encoded[4u64] == 0x02u8
+    assert encoded[5u64] == 0xDBu8
+    assert encoded[6u64] == 0xDCu8
+    assert encoded[7u64] == 0x03u8
+    assert encoded[8u64] == 0xC0u8
+    }
+}
+
+test "slip_encode esptool sync request golden vector" {
+    provide { std.os.Libc, std.sys.Host } {
+    // The SYNC command data is 07 07 12 20 followed by 32 x 0x55.
+    // The full request packet is: 00 08 24 00 00 00 00 00 <36 data bytes>
+    // None of these bytes are 0xC0 or 0xDB, so the SLIP frame is:
+    // C0 <44 raw bytes> C0
+    let sync_data: Vec<u8> = Vec.new<u8>()
+    sync_data.push(0x07u8)
+    sync_data.push(0x07u8)
+    sync_data.push(0x12u8)
+    sync_data.push(0x20u8)
+    for _ in 0..32u64 {
+        sync_data.push(0x55u8)
+    }
+    // Build the full request packet: <BBHI> + data
+    let pkt: Vec<u8> = Vec.new<u8>()
+    pkt.push(0x00u8) // direction
+    pkt.push(0x08u8) // op = SYNC
+    pkt.push_u16_le(36u16) // data length
+    pkt.push_u32_le(0u32) // checksum
+    pkt.push_bytes(sync_data.view_of())
+    let encoded: Vec<u8> = slip_encode(pkt.view_of())
+    // 8 header + 36 data = 44 payload bytes + 2 delimiters = 46
+    assert encoded.len() == 46u64
+    assert encoded[0u64] == 0xC0u8
+    assert encoded[45u64] == 0xC0u8
+    // Verify no escaping was needed (no 0xDB in output besides delimiters)
+    for i in 1u64..45u64 {
+        assert encoded[i] != 0xDBu8
+    }
+    }
+}
+
+test "slip_decode_frame round-trip simple" {
+    provide { std.os.Libc, std.sys.Host } {
+    let original: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let encoded: Vec<u8> = slip_encode(original)
+    let decoded: Vec<u8> = slip_decode_frame(encoded.view_of())?
+    assert decoded.len() == 4u64
+    for i in 0..4u64 {
+        assert decoded[i] == original[i]
+    }
+    }
+}
+
+test "slip_decode_frame round-trip with escapes" {
+    provide { std.os.Libc, std.sys.Host } {
+    let original: [u8; 5] = [0x01u8, 0xDBu8, 0x02u8, 0xC0u8, 0x03u8]
+    let encoded: Vec<u8> = slip_encode(original)
+    let decoded: Vec<u8> = slip_decode_frame(encoded.view_of())?
+    assert decoded.len() == 5u64
+    for i in 0..5u64 {
+        assert decoded[i] == original[i]
+    }
+    }
+}
+
+test "slip_decode_frame round-trip all byte values" {
+    provide { std.os.Libc, std.sys.Host } {
+    let original: Vec<u8> = Vec.new<u8>()
+    for i in 0..256u64 {
+        original.push(i.to_u8())
+    }
+    let encoded: Vec<u8> = slip_encode(original.view_of())
+    let decoded: Vec<u8> = slip_decode_frame(encoded.view_of())?
+    assert decoded.len() == 256u64
+    for i in 0..256u64 {
+        assert decoded[i] == i.to_u8()
+    }
+    }
+}
+
+test "slip_decode_frame reject missing start" {
+    provide { std.os.Libc, std.sys.Host } {
+    let frame: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0xC0u8]
+    let rejected: bool = try {
+        let _ = slip_decode_frame(frame)?
+        false
+    } catch {
+        FlasherError.SlipMissingStart => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_decode_frame reject missing end" {
+    provide { std.os.Libc, std.sys.Host } {
+    let frame: [u8; 4] = [0xC0u8, 0x01u8, 0x02u8, 0x03u8]
+    let rejected: bool = try {
+        let _ = slip_decode_frame(frame)?
+        false
+    } catch {
+        FlasherError.SlipMissingEnd => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_decode_frame reject too short" {
+    provide { std.os.Libc, std.sys.Host } {
+    let frame: [u8; 1] = [0xC0u8]
+    let rejected: bool = try {
+        let _ = slip_decode_frame(frame)?
+        false
+    } catch {
+        FlasherError.SlipMissingStart => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_decode_frame reject empty frame" {
+    provide { std.os.Libc, std.sys.Host } {
+    let frame: [u8; 2] = [0xC0u8, 0xC0u8]
+    let rejected: bool = try {
+        let _ = slip_decode_frame(frame)?
+        false
+    } catch {
+        FlasherError.SlipEmptyFrame => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_decode_body reject truncated escape" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Body ends with a bare 0xDB (escape with no following byte)
+    let body: [u8; 3] = [0x01u8, 0x02u8, 0xDBu8]
+    let rejected: bool = try {
+        let _ = slip_decode_body(body)?
+        false
+    } catch {
+        FlasherError.SlipTruncatedEscape => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_decode_body reject invalid escape" {
+    provide { std.os.Libc, std.sys.Host } {
+    // 0xDB followed by 0x00 (not 0xDC or 0xDD)
+    let body: [u8; 3] = [0x01u8, 0xDBu8, 0x00u8]
+    let rejected: bool = try {
+        let _ = slip_decode_body(body)?
+        false
+    } catch {
+        FlasherError.SlipInvalidEscape { second: 0x00u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_decode_body reject invalid escape 0xDB 0xDB" {
+    provide { std.os.Libc, std.sys.Host } {
+    // 0xDB followed by 0xDB is invalid (must be 0xDC or 0xDD)
+    let body: [u8; 2] = [0xDBu8, 0xDBu8]
+    let rejected: bool = try {
+        let _ = slip_decode_body(body)?
+        false
+    } catch {
+        FlasherError.SlipInvalidEscape { second: 0xDBu8 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_decode_body reject raw 0xC0 in body" {
+    provide { std.os.Libc, std.sys.Host } {
+    // A raw 0xC0 inside the body (not as a delimiter) is malformed
+    let body: [u8; 3] = [0x01u8, 0xC0u8, 0x02u8]
+    let rejected: bool = try {
+        let _ = slip_decode_body(body)?
+        false
+    } catch {
+        FlasherError.SlipInvalidEscape { second: 0xC0u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_decode_body golden vector escapes" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Body: 01 DB DD 02 DB DC 03 -> decoded: 01 DB 02 C0 03
+    let body: [u8; 7] = [0x01u8, 0xDBu8, 0xDDu8, 0x02u8, 0xDBu8, 0xDCu8, 0x03u8]
+    let decoded: Vec<u8> = slip_decode_body(body)?
+    assert decoded.len() == 5u64
+    assert decoded[0u64] == 0x01u8
+    assert decoded[1u64] == 0xDBu8
+    assert decoded[2u64] == 0x02u8
+    assert decoded[3u64] == 0xC0u8
+    assert decoded[4u64] == 0x03u8
+    }
+}
+
+test "slip_reader reads single frame from one chunk" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    t.queue_read(.Data { bytes: slip_encode([0x01u8, 0x02u8, 0x03u8]) })
+    let r: SlipReader = SlipReader.with_defaults()
+    let frame: Vec<u8> = r.read_frame(mut t)?
+    assert frame.len() == 3u64
+    assert frame[0u64] == 0x01u8
+    assert frame[1u64] == 0x02u8
+    assert frame[2u64] == 0x03u8
+    }
+}
+
+test "slip_reader skips boot-log noise before frame" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    // Boot log noise followed by a valid frame
+    let noise: Vec<u8> = Vec.new<u8>()
+    noise.push_bytes(std.bytes.of_str("ets Jun  8 2016 00:22:57\r\n").view_of())
+    noise.push_bytes(std.bytes.of_str("rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)\r\n").view_of())
+    let frame_bytes: Vec<u8> = slip_encode([0xAAu8, 0xBBu8])
+    noise.push_bytes(frame_bytes.view_of())
+    t.queue_read(.Data { bytes: noise })
+    let r: SlipReader = SlipReader.with_defaults()
+    let frame: Vec<u8> = r.read_frame(mut t)?
+    assert frame.len() == 2u64
+    assert frame[0u64] == 0xAAu8
+    assert frame[1u64] == 0xBBu8
+    }
+}
+
+test "slip_reader frame split across multiple reads" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    let full: Vec<u8> = slip_encode([0x01u8, 0x02u8, 0x03u8, 0x04u8])
+    // Split the frame into two chunks
+    let first: Vec<u8> = Vec.new<u8>()
+    for i in 0..3u64 {
+        first.push(full[i])
+    }
+    let second: Vec<u8> = Vec.new<u8>()
+    for i in 3u64..full.len() {
+        second.push(full[i])
+    }
+    t.queue_read(.Data { bytes: first })
+    t.queue_read(.Data { bytes: second })
+    let r: SlipReader = SlipReader.with_defaults()
+    let frame: Vec<u8> = r.read_frame(mut t)?
+    assert frame.len() == 4u64
+    assert frame[0u64] == 0x01u8
+    assert frame[3u64] == 0x04u8
+    }
+}
+
+test "slip_reader multiple frames in sequence" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    let combined: Vec<u8> = Vec.new<u8>()
+    combined.push_bytes(slip_encode([0x01u8, 0x02u8]).view_of())
+    combined.push_bytes(slip_encode([0x03u8, 0x04u8]).view_of())
+    t.queue_read(.Data { bytes: combined })
+    let r: SlipReader = SlipReader.with_defaults()
+    let f1: Vec<u8> = r.read_frame(mut t)?
+    assert f1.len() == 2u64
+    assert f1[0u64] == 0x01u8
+    let f2: Vec<u8> = r.read_frame(mut t)?
+    assert f2.len() == 2u64
+    assert f2[0u64] == 0x03u8
+    }
+}
+
+test "slip_reader resync limit exceeded" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    // More noise than max_skip allows
+    let noise: Vec<u8> = Vec.filled<u8>(100u64, 0x41u8)
+    t.queue_read(.Data { bytes: noise })
+    let r: SlipReader = SlipReader.new(10u64, 65536u64)
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipResyncLimit { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader timeout mid-frame" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    // Opening 0xC0 + partial data, then timeout (no closing 0xC0)
+    t.queue_read(.Data { bytes: [0xC0u8, 0x01u8, 0x02u8] })
+    t.queue_read(.Timeout)
+    let r: SlipReader = SlipReader.with_defaults()
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipTimeout => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader timeout while resyncing" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    t.queue_read(.Timeout)
+    let r: SlipReader = SlipReader.with_defaults()
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipTimeout => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader invalid escape in stream" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    // Frame with invalid escape: C0 01 DB 00 C0
+    t.queue_read(.Data { bytes: [0xC0u8, 0x01u8, 0xDBu8, 0x00u8, 0xC0u8] })
+    let r: SlipReader = SlipReader.with_defaults()
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipInvalidEscape { second: 0x00u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader frame too large" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    let big: Vec<u8> = Vec.new<u8>()
+    big.push(0xC0u8)
+    for _ in 0..100u64 {
+        big.push(0x41u8)
+    }
+    big.push(0xC0u8)
+    t.queue_read(.Data { bytes: big })
+    let r: SlipReader = SlipReader.new(4096u64, 10u64)
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipFrameTooLarge { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader C0C0 join-mid-stream treated as fresh opening" {
+    provide { std.os.Libc, std.sys.Host } {
+    // C0 C0 followed by a real frame: the second C0 is a fresh opening,
+    // not an empty-frame error. The lenient reader skips the empty pair.
+    let t: Transport = Transport.fake()
+    let stream: Vec<u8> = Vec.new<u8>()
+    stream.push(0xC0u8)
+    stream.push(0xC0u8) // shared/stale delimiter: fresh opening
+    stream.push_bytes(slip_encode([0xAAu8, 0xBBu8]).view_of())
+    t.queue_read(.Data { bytes: stream })
+    let r: SlipReader = SlipReader.with_defaults()
+    let frame: Vec<u8> = r.read_frame(mut t)?
+    assert frame.len() == 2u64
+    assert frame[0u64] == 0xAAu8
+    assert frame[1u64] == 0xBBu8
+    }
+}
+
+test "slip_reader C0C0 between two frames" {
+    provide { std.os.Libc, std.sys.Host } {
+    // frame1 C0 C0 frame2: the shared C0C0 delimiter between frames must
+    // not produce an empty-frame error.
+    let t: Transport = Transport.fake()
+    let stream: Vec<u8> = Vec.new<u8>()
+    stream.push_bytes(slip_encode([0x01u8, 0x02u8]).view_of())
+    stream.push(0xC0u8) // extra shared delimiter
+    stream.push_bytes(slip_encode([0x03u8, 0x04u8]).view_of())
+    t.queue_read(.Data { bytes: stream })
+    let r: SlipReader = SlipReader.with_defaults()
+    let f1: Vec<u8> = r.read_frame(mut t)?
+    assert f1.len() == 2u64
+    assert f1[0u64] == 0x01u8
+    let f2: Vec<u8> = r.read_frame(mut t)?
+    assert f2.len() == 2u64
+    assert f2[0u64] == 0x03u8
+    }
+}
+
+test "slip_reader bare C0C0 then timeout yields SlipTimeout" {
+    provide { std.os.Libc, std.sys.Host } {
+    // C0 C0 with no subsequent frame data: the lenient reader treats the
+    // pair as a fresh opening, then times out waiting for frame content.
+    let t: Transport = Transport.fake()
+    t.queue_read(.Data { bytes: [0xC0u8, 0xC0u8] })
+    t.queue_read(.Timeout)
+    let r: SlipReader = SlipReader.with_defaults()
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipTimeout => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader disconnect during read" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    t.queue_read(.Disconnect)
+    let r: SlipReader = SlipReader.with_defaults()
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.TransportDisconnected => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader escaped frame split across reads" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    // Frame: C0 01 DB DD 02 C0 (payload: 01 DB 02)
+    // Split in the middle of the escape sequence
+    t.queue_read(.Data { bytes: [0xC0u8, 0x01u8, 0xDBu8] })
+    t.queue_read(.Data { bytes: [0xDDu8, 0x02u8, 0xC0u8] })
+    let r: SlipReader = SlipReader.with_defaults()
+    let frame: Vec<u8> = r.read_frame(mut t)?
+    assert frame.len() == 3u64
+    assert frame[0u64] == 0x01u8
+    assert frame[1u64] == 0xDBu8
+    assert frame[2u64] == 0x02u8
+    }
+}

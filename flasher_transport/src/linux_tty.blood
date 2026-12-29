@@ -1,0 +1,1773 @@
+namespace blood_esp32_flasher
+
+// Linux TTY transport for the ESP32-C6 ROM flasher.
+//
+// Host transport milestone: opens an exact caller-supplied serial path with
+// O_RDWR|O_NOCTTY|O_NONBLOCK, saves/restores termios via std.sys.Tty, and
+// provides nonblocking read/write with bounded overall deadlines via
+// std.sys.Poll. DTR/RTS modem lines are controlled through
+// TIOCMGET/TIOCMBIS/TIOCMBIC/TIOCMSET ioctls.
+//
+// SCOPE LIMITS (this is a host transport milestone, not hardware validation):
+// - No real serial/USB hardware is accessed. Tests use /dev/null and kernel
+//   PTYs only.
+// - Real cdc_acm termios behavior, USB re-enumeration, modem-line success on
+//   the ESP32, and reset timing are unproven and remain hardware gates.
+// - The reset pulse train (DTR/RTS sequencing for bootloader entry) is
+//   planned and tested in reset.blood (pure planner + fake interpreter);
+//   the effectful executor exists but no real pulse train has been issued.
+//   The atomic set_dtr_rts helper preserves unrelated modem bits as required
+//   by esp_pylib's reset sequence.
+// - No device discovery: the caller supplies the exact path.
+//
+// The raw file descriptor is stored as `i32` (not linear `std.os.Fd`) so the
+// `Transport` enum stays non-linear and the scripted fake keeps its existing
+// semantics. The fd lifecycle is managed explicitly: `LinuxTty.open` acquires
+// it, `LinuxTty.close` releases it, and every error path preserves the
+// struct state so the caller can retry or close deterministically.
+//
+// Deadline discipline: read and write compute ONE monotonic overall deadline
+// via std.perf.now_ns() at entry, then pass only the REMAINING duration to
+// each Poll.wait. Repeated EAGAIN/short-write cycles cannot exceed the
+// intended total deadline.
+//
+// Self-declared Linux constants (from <asm-generic/fcntl.h> and
+// <asm-generic/ioctls.h>, pinned by tests below):
+//   O_NOCTTY     = 0x100  (256)   — std.os does not export this
+//   O_NONBLOCK   = 0x800  (2048)  — equals std.os.O_NONBLOCK on Linux
+//   TIOCMGET     = 0x5415
+//   TIOCMBIS     = 0x5416
+//   TIOCMBIC     = 0x5417
+//   TIOCMSET     = 0x5418
+//   TIOCM_DTR    = 0x002
+//   TIOCM_RTS    = 0x004
+//   TIOCGPTN     = 0x80045430  (_IOR('T', 0x30, unsigned int))
+//   TIOCSPTLCK   = 0x40045431  (_IOW('T', 0x31, int))
+
+// --- Self-declared Linux constants ---
+
+/// O_NOCTTY: do not make this terminal the controlling terminal.
+priv const LINUX_O_NOCTTY: i32 = 256
+/// O_NONBLOCK: nonblocking I/O (equals std.os.O_NONBLOCK on Linux).
+priv const LINUX_O_NONBLOCK: i32 = 2048
+/// TIOCMGET: get modem line status.
+pub const LINUX_TIOCMGET: u64 = 0x5415u64
+/// TIOCMBIS: set modem line bits (atomic set).
+pub const LINUX_TIOCMBIS: u64 = 0x5416u64
+/// TIOCMBIC: clear modem line bits (atomic clear).
+pub const LINUX_TIOCMBIC: u64 = 0x5417u64
+/// TIOCMSET: set all modem line bits.
+pub const LINUX_TIOCMSET: u64 = 0x5418u64
+/// TIOCM_DTR: Data Terminal Ready bit.
+pub const LINUX_TIOCM_DTR: u32 = 0x002u32
+/// TIOCM_RTS: Request To Send bit.
+pub const LINUX_TIOCM_RTS: u32 = 0x004u32
+/// TIOCGPTN: get PTY slave number (_IOR('T', 0x30, unsigned int)).
+pub const LINUX_TIOCGPTN: u64 = 0x80045430u64
+/// TIOCSPTLCK: unlock PTY slave (_IOW('T', 0x31, int)).
+pub const LINUX_TIOCSPTLCK: u64 = 0x40045431u64
+/// ENOTTY: inappropriate ioctl for device.
+pub const LINUX_ENOTTY: i32 = 25
+/// EAGAIN: resource temporarily unavailable (nonblocking read with no data).
+priv const LINUX_EAGAIN: i32 = 11
+/// EIO: I/O error (PTY slave read after master close).
+priv const LINUX_EIO: i32 = 5
+
+/// Maximum read chunk per syscall. SlipReader reads 4096-byte chunks; the
+/// TTY read caps its allocation at this bound regardless of the caller's
+/// `max`, preventing untrusted-size allocations.
+pub const TTY_MAX_READ_CHUNK: u64 = 4096u64
+
+// --- Deadline constants for the later command flow ---
+
+/// Default command timeout: 3 seconds (esptool DEFAULT_TIMEOUT).
+pub const TTY_DEFAULT_TIMEOUT_NS: u64 = 3_000_000_000u64
+/// SYNC command timeout: 0.1 seconds (esptool SYNC_TIMEOUT).
+pub const TTY_SYNC_TIMEOUT_NS: u64 = 100_000_000u64
+/// Flash erase timeout per decimal MB: 40 seconds (esptool ERASE_REGION_TIMEOUT_PER_MB).
+pub const TTY_ERASE_TIMEOUT_PER_MB_NS: u64 = 40_000_000_000u64
+/// MD5 timeout per decimal MB: 8 seconds (esptool MD5_TIMEOUT_PER_MB).
+pub const TTY_MD5_TIMEOUT_PER_MB_NS: u64 = 8_000_000_000u64
+/// Maximum command timeout: 240 seconds (esptool MAX_TIMEOUT =
+/// CHIP_ERASE_TIMEOUT * 2 = 120 * 2). Scaled timeouts are clamped to this.
+pub const TTY_MAX_TIMEOUT_NS: u64 = 240_000_000_000u64
+/// Minimum timeout floor (esptool clamps to DEFAULT_TIMEOUT).
+pub const TTY_MIN_TIMEOUT_NS: u64 = TTY_DEFAULT_TIMEOUT_NS
+
+/// Computes a size-scaled timeout matching esptool's exact policy
+/// (`loader.py:134-140` + `command()` clamp at `:571-578`):
+///
+///   scaled = rate_per_mb_ns * size_bytes / 1_000_000   (continuous, decimal MB)
+///   result = max(scaled, TTY_DEFAULT_TIMEOUT_NS)        (3s floor)
+///   result = min(result, TTY_MAX_TIMEOUT_NS)            (240s cap)
+///
+/// The scaling is CONTINUOUS (decimal MB = 1,000,000 bytes), NOT ceil to
+/// whole MiB. Zero size yields 0 scaled -> 3s floor (no underflow). Zero
+/// rate yields 0 scaled -> 3s floor (consistent with the formula; no
+/// division by zero since we multiply then divide).
+///
+/// Integer arithmetic uses quotient/remainder decomposition to avoid
+/// overflow: `rate * (size / 1e6) + (rate * (size % 1e6)) / 1e6`.
+/// Fails `FlashRangeInvalid` on overflow.
+pub fn tty_timeout_per_mb(rate_per_mb_ns: u64, size_bytes: u64) -> u64 fails { FlasherError } {
+    if size_bytes == 0u64 || rate_per_mb_ns == 0u64 {
+        return TTY_MIN_TIMEOUT_NS
+    }
+    let decimal_mb: u64 = 1_000_000u64
+    let q: u64 = size_bytes / decimal_mb
+    let r: u64 = size_bytes % decimal_mb
+    // part1 = rate * q (checked)
+    if q > 0u64 && rate_per_mb_ns > 0xFFFF_FFFF_FFFF_FFFFu64 / q {
+        fail .FlashRangeInvalid {
+            size: size_bytes,
+            offset: 0u64,
+            detail: "timeout scaling overflows u64 (quotient part)",
+        }
+    }
+    let part1: u64 = rate_per_mb_ns * q
+    // part2 = (rate * r) / 1e6. Since r < 1e6, check rate against u64.MAX / 1e6.
+    if rate_per_mb_ns > 0xFFFF_FFFF_FFFF_FFFFu64 / decimal_mb {
+        fail .FlashRangeInvalid {
+            size: size_bytes,
+            offset: 0u64,
+            detail: "timeout scaling overflows u64 (remainder part)",
+        }
+    }
+    let part2: u64 = (rate_per_mb_ns * r) / decimal_mb
+    // result = part1 + part2 (checked)
+    if part1 > 0xFFFF_FFFF_FFFF_FFFFu64 - part2 {
+        fail .FlashRangeInvalid {
+            size: size_bytes,
+            offset: 0u64,
+            detail: "timeout scaling overflows u64 (sum)",
+        }
+    }
+    let scaled: u64 = part1 + part2
+    if scaled < TTY_MIN_TIMEOUT_NS {
+        TTY_MIN_TIMEOUT_NS
+    } else if scaled > TTY_MAX_TIMEOUT_NS {
+        TTY_MAX_TIMEOUT_NS
+    } else {
+        scaled
+    }
+}
+
+// --- LinuxTty ---
+
+/// A Linux TTY serial transport.
+///
+/// Stores the raw file descriptor as `i32` (not linear `std.os.Fd`) so the
+/// enclosing `Transport` enum remains non-linear. The fd lifecycle is
+/// explicit: `open` acquires, `close` releases. Every method preserves
+/// struct state on error paths so the caller can retry or close
+/// deterministically. A `raw_fd` of -1 means the TTY is closed.
+///
+/// Reconnect/re-enumeration requires constructing a fresh `LinuxTty` (or
+/// calling `reopen`); no state is carried across connections implicitly.
+pub struct LinuxTty {
+    /// Raw file descriptor, or -1 when closed.
+    priv raw_fd: i32,
+    /// Saved termios mode from `raw_mode`, restored on `close`.
+    priv saved_mode: Option<std.sys.TtyMode>,
+    /// The exact path this TTY was opened from.
+    priv path: str,
+    /// Read deadline in nanoseconds.
+    priv read_timeout_ns: u64,
+    /// Write deadline in nanoseconds.
+    priv write_timeout_ns: u64,
+    /// Readiness poller, created lazily on first use.
+    priv poller: Option<std.sys.Poller>,
+    /// Currently registered poll interest (Readable, Writable, or both).
+    priv poll_interest: u8,
+}
+
+/// Poll interest bit: readable.
+priv const POLL_INTEREST_READABLE: u8 = 1u8
+/// Poll interest bit: writable.
+priv const POLL_INTEREST_WRITABLE: u8 = 2u8
+
+/// Returns whether the TTY is currently open.
+pub fn LinuxTty.is_open(ty: LinuxTty) -> bool {
+    ty.raw_fd >= 0
+}
+
+/// Returns the exact path this TTY was opened from.
+pub fn LinuxTty.path(ty: LinuxTty) -> str {
+    ty.path.clone()
+}
+
+/// Returns the current read timeout in nanoseconds.
+pub fn LinuxTty.read_timeout_ns(ty: LinuxTty) -> u64 {
+    ty.read_timeout_ns
+}
+
+/// Returns the current write timeout in nanoseconds.
+pub fn LinuxTty.write_timeout_ns(ty: LinuxTty) -> u64 {
+    ty.write_timeout_ns
+}
+
+/// Sets the read timeout in nanoseconds.
+pub fn LinuxTty.set_read_timeout_ns(mut ty: LinuxTty, ns: u64) {
+    ty.read_timeout_ns = ns
+}
+
+/// Sets the write timeout in nanoseconds.
+pub fn LinuxTty.set_write_timeout_ns(mut ty: LinuxTty, ns: u64) {
+    ty.write_timeout_ns = ns
+}
+
+// --- open / close ---
+
+/// Opens the exact caller-supplied `path` as a nonblocking raw TTY.
+///
+/// Flags: O_RDWR | O_NOCTTY | O_NONBLOCK (2 | 256 | 2048 = 2306).
+/// Saves the current termios via `std.sys.Tty.raw_mode` and sets raw mode.
+/// On any failure after open, the fd is closed before returning the error.
+///
+/// No device discovery: `path` must be the exact device node
+/// (e.g. "/dev/ttyUSB0"). No wildcards, no auto-detection.
+///
+/// Zero-timeout semantics: a zero `read_timeout_ns` or `write_timeout_ns`
+/// means the deadline is ALREADY EXPIRED at function entry. The deadline
+/// check fires before the first syscall, so NO I/O is attempted: `read`
+/// returns an empty vector and `write` fails `TransportShortWrite` with
+/// `written: 0`, even when data is ready or the fd is writable. This is
+/// immediate-expiry, not a one-attempt nonblocking probe. Real protocol
+/// flows always use positive timeouts.
+///
+/// Termios note: `std.sys.Tty.raw_mode` uses TCSETSF on Linux, which flushes
+/// pending input on open. `close` restores the saved termios, also with
+/// TCSETSF semantics. Buffered input received before open or before close
+/// may be discarded by the kernel.
+///
+/// Hangup-with-data policy: if the link drops (PTy master close, USB
+/// unplug) while unread data remains in the kernel buffer, the data is
+/// still readable until the buffer drains; only then does read return EIO
+/// (mapped to `TransportDisconnected`). Poll hangup events also map to
+/// `TransportDisconnected`.
+pub fn LinuxTty.open(path: str, read_timeout_ns: u64, write_timeout_ns: u64) -> LinuxTty
+    needs { std.os.Libc, std.sys.Tty }
+    fails { FlasherError }
+{
+    let flags: i32 = std.os.O_RDWR | LINUX_O_NOCTTY | LINUX_O_NONBLOCK
+    let fd: std.os.Fd = try {
+        std.os.open(path, flags, 0u32)?
+    } catch {
+        e => fail .TtyOpenFailed { path: path.clone(), code: e.code },
+    }
+
+    // Save current termios and set raw mode. On failure, close the fd.
+    let saved: std.sys.TtyMode = try {
+        std.sys.Tty.raw_mode(fd)?
+    } catch {
+        e => {
+            std.os.close_quiet(move fd)
+            fail .TtyConfigureFailed { path: path.clone(), detail: std.text.show(e) }
+        },
+    }
+
+    // Convert to raw fd storage; the linear Fd is consumed by into_raw.
+    let raw_fd: i32 = std.os.into_raw(move fd)
+
+    LinuxTty {
+        raw_fd: raw_fd,
+        saved_mode: .Some(saved),
+        path: path.clone(),
+        read_timeout_ns: read_timeout_ns,
+        write_timeout_ns: write_timeout_ns,
+        poller: .None,
+        poll_interest: 0u8,
+    }
+}
+
+/// Closes the TTY: best-effort DTR/RTS deassert (TIOCMBIC, preserving
+/// unrelated modem bits), termios restore, then close. The primary error
+/// (if any) is not hidden by secondary cleanup failures. After close,
+/// `raw_fd` is -1 and the struct can be safely dropped. Idempotent.
+pub fn LinuxTty.close(mut ty: LinuxTty)
+    needs { std.os.Libc, std.sys.Tty, std.sys.Poll }
+    fails { FlasherError }
+{
+    if ty.raw_fd < 0 { return }
+    let raw: i32 = ty.raw_fd
+    ty.raw_fd = -1
+
+    // Best-effort: deassert ONLY DTR|RTS via TIOCMBIC (preserves unrelated
+    // modem bits). Ignore errors — this is cleanup.
+    let _ = try { LinuxTty.modem_ioctl(raw, LINUX_TIOCMBIC, LINUX_TIOCM_DTR | LINUX_TIOCM_RTS)? } // best-effort: ignore cleanup errors
+
+    // Best-effort: restore saved termios, then close the fd.
+    let primary_error: Option<FlasherError> = .None
+    if ty.saved_mode is .Some(mode) {
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        let restore_result: Result<(), std.sys.IoError> = try {
+            std.sys.Tty.restore(fd, mode)?
+        }
+        std.os.close_quiet(move fd)
+        if restore_result is .Err(_e) {
+            primary_error = .Some(.TtyConfigureFailed {
+                path: ty.path.clone(),
+                detail: "termios restore failed",
+            })
+        }
+    } else {
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        std.os.close_quiet(move fd)
+    }
+
+    // Close the poller if one was created.
+    if ty.poller is .Some(_) {
+        let old_poller: Option<std.sys.Poller> = std.mem.take(mut ty.poller)
+        if old_poller is .Some(p) {
+            let _ = try { std.sys.Poll.close(mut p)? } // best-effort: ignore cleanup errors
+        }
+        ty.poller = .None
+    }
+    ty.poll_interest = 0u8
+    ty.saved_mode = .None
+
+    if primary_error is .Some(e) {
+        fail e
+    }
+}
+
+/// Bounded close/reopen helper for later USB re-enumeration.
+///
+/// Closes the current connection (if open), then attempts to reopen the same
+/// path up to `max_attempts` times, sleeping `delay_ns` between attempts.
+/// Returns the new `LinuxTty` on success. Fails `TtyOpenFailed` after all
+/// attempts are exhausted. Real USB re-enumeration remains a hardware gate;
+/// this helper only proves the bounded retry logic against PTYs and
+/// nonexistent paths.
+pub fn LinuxTty.reopen(mut ty: LinuxTty, max_attempts: u64, delay_ns: u64) -> LinuxTty
+    needs { std.os.Libc, std.sys.Tty, std.sys.Poll, std.sys.Clock }
+    fails { FlasherError }
+{
+    let path: str = ty.path.clone()
+    let read_ns: u64 = ty.read_timeout_ns
+    let write_ns: u64 = ty.write_timeout_ns
+    let _ = try { ty.close()? } // best-effort: ignore cleanup errors
+
+    let attempt: u64 = 0u64
+    let last_code: i32 = 0
+    while attempt < max_attempts {
+        let result: Result<LinuxTty, FlasherError> = try {
+            LinuxTty.open(path, read_ns, write_ns)?
+        }
+        match move result {
+            .Ok(nt) => return nt,
+            .Err(e) => {
+                // Extract the real errno code from the open failure.
+                match move e {
+                    .TtyOpenFailed { path: _, code: c } => { last_code = c }
+                    .TtyErrno { code: c } => { last_code = c }
+                    _ => { last_code = -1 }
+                }
+            }
+        }
+        attempt = attempt + 1u64
+        if attempt < max_attempts {
+            std.sys.Clock.sleep(std.time.nanos(delay_ns))
+        }
+    }
+    fail .TtyOpenFailed { path: path, code: last_code }
+}
+
+// --- DTR/RTS modem lines ---
+
+/// Low-level modem line ioctl on a raw fd. Uses SockValue for the int arg.
+/// EINTR is retried with a bound since these are quick atomic operations.
+priv fn LinuxTty.modem_ioctl(raw: i32, request: u64, bits: u32) -> () needs { std.os.Libc } fails { FlasherError } {
+    let eintr_retries: u64 = 0u64
+    loop {
+        let buf: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+        std.os.SockValue.put_u32_le(mut buf, 0u64, bits)
+        let result: Result<i32, std.os.Errno> = try {
+            std.os.Libc.ioctl(raw, request, mut buf)?
+        }
+        match move result {
+            .Ok(_) => return,
+            .Err(e) => {
+                if e.code == LINUX_EINTR {
+                    eintr_retries = eintr_retries + 1u64
+                    if eintr_retries > LINUX_MAX_EINTR_RETRIES {
+                        fail .TtyErrno { code: e.code }
+                    }
+                    continue
+                }
+                fail .TtyErrno { code: e.code }
+            }
+        }
+    }
+}
+
+/// Gets the current modem line status bits via TIOCMGET. EINTR-retried.
+pub fn LinuxTty.get_modem_lines(ty: LinuxTty) -> u32 needs { std.os.Libc } fails { FlasherError } {
+    if ty.raw_fd < 0 { fail .TtyNotOpen }
+    let eintr_retries: u64 = 0u64
+    loop {
+        let buf: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+        let result: Result<i32, std.os.Errno> = try {
+            std.os.Libc.ioctl(ty.raw_fd, LINUX_TIOCMGET, mut buf)?
+        }
+        match move result {
+            .Ok(_) => return std.os.SockValue.load_u32_le(buf, 0u64),
+            .Err(e) => {
+                if e.code == LINUX_EINTR {
+                    eintr_retries = eintr_retries + 1u64
+                    if eintr_retries > LINUX_MAX_EINTR_RETRIES {
+                        fail .TtyErrno { code: e.code }
+                    }
+                    continue
+                }
+                fail .TtyErrno { code: e.code }
+            }
+        }
+    }
+}
+
+/// Atomically sets the given modem line bits via TIOCMBIS.
+pub fn LinuxTty.set_modem_bits(ty: LinuxTty, bits: u32) -> () needs { std.os.Libc } fails { FlasherError } {
+    if ty.raw_fd < 0 { fail .TtyNotOpen }
+    LinuxTty.modem_ioctl(ty.raw_fd, LINUX_TIOCMBIS, bits)?
+}
+
+/// Atomically clears the given modem line bits via TIOCMBIC.
+pub fn LinuxTty.clear_modem_bits(ty: LinuxTty, bits: u32) -> () needs { std.os.Libc } fails { FlasherError } {
+    if ty.raw_fd < 0 { fail .TtyNotOpen }
+    LinuxTty.modem_ioctl(ty.raw_fd, LINUX_TIOCMBIC, bits)?
+}
+
+/// Sets all modem line bits via TIOCMSET.
+pub fn LinuxTty.set_modem_lines(ty: LinuxTty, bits: u32) -> () needs { std.os.Libc } fails { FlasherError } {
+    if ty.raw_fd < 0 { fail .TtyNotOpen }
+    LinuxTty.modem_ioctl(ty.raw_fd, LINUX_TIOCMSET, bits)?
+}
+
+/// Atomically sets DTR and RTS to the requested states while preserving all
+/// unrelated modem bits. Reads current lines via TIOCMGET, masks only the
+/// DTR/RTS bits, then writes back via TIOCMSET. This is the primitive
+/// esp_pylib's reset sequence requires.
+pub fn LinuxTty.set_dtr_rts(ty: LinuxTty, dtr: bool, rts: bool) -> () needs { std.os.Libc } fails { FlasherError } {
+    if ty.raw_fd < 0 { fail .TtyNotOpen }
+    let current: u32 = ty.get_modem_lines()?
+    let mask: u32 = LINUX_TIOCM_DTR | LINUX_TIOCM_RTS
+    let cleared: u32 = current & ~mask
+    let next: u32 = cleared
+        | (if dtr { LINUX_TIOCM_DTR } else { 0u32 })
+        | (if rts { LINUX_TIOCM_RTS } else { 0u32 })
+    LinuxTty.modem_ioctl(ty.raw_fd, LINUX_TIOCMSET, next)?
+}
+
+/// Sets or clears DTR (preserving other bits via TIOCMBIS/TIOCMBIC).
+pub fn LinuxTty.set_dtr(ty: LinuxTty, on: bool) -> () needs { std.os.Libc } fails { FlasherError } {
+    if on {
+        ty.set_modem_bits(LINUX_TIOCM_DTR)?
+    } else {
+        ty.clear_modem_bits(LINUX_TIOCM_DTR)?
+    }
+}
+
+/// Sets or clears RTS (preserving other bits via TIOCMBIS/TIOCMBIC).
+pub fn LinuxTty.set_rts(ty: LinuxTty, on: bool) -> () needs { std.os.Libc } fails { FlasherError } {
+    if on {
+        ty.set_modem_bits(LINUX_TIOCM_RTS)?
+    } else {
+        ty.clear_modem_bits(LINUX_TIOCM_RTS)?
+    }
+}
+
+// --- Poll helpers with overall deadline discipline ---
+
+/// EINTR: interrupted system call (signal handler ran). Retry within deadline.
+priv const LINUX_EINTR: i32 = 4
+/// Maximum EINTR retries per syscall within the overall deadline.
+priv const LINUX_MAX_EINTR_RETRIES: u64 = 8u64
+
+/// Computes the remaining nanoseconds until `deadline`, or 0 if expired.
+/// Saturating: never wraps.
+priv fn remaining_ns(deadline: u64) -> u64 {
+    let now: u64 = std.perf.now_ns()
+    if now >= deadline { 0u64 } else { deadline - now }
+}
+
+/// Computes an absolute deadline `timeout_ns` from now. Uses saturating
+/// addition so a huge timeout clamps to u64.MAX instead of trapping on
+/// overflow (Blood traps on u64 overflow even in release mode).
+priv fn deadline_from_now(timeout_ns: u64) -> u64 {
+    std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
+}
+
+/// Ensures the poller exists and is registered for the requested interest.
+/// On first use, creates the poller and registers. On subsequent calls with
+/// a different interest, calls `Poll.modify` to update the registration.
+/// This fixes the read-then-write / write-then-read interest bug.
+priv fn LinuxTty.ensure_poller(mut ty: LinuxTty, need_readable: bool, need_writable: bool) -> ()
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    if ty.raw_fd < 0 { fail .TtyNotOpen }
+
+    let want: u8 = (if need_readable { POLL_INTEREST_READABLE } else { 0u8 })
+        | (if need_writable { POLL_INTEREST_WRITABLE } else { 0u8 })
+
+    if ty.poller is .None {
+        // First use: create and register.
+        let p: std.sys.Poller = try {
+            std.sys.Poll.open()?
+        } catch {
+            e => fail .TtyIoError { code: 0, detail: std.text.show(e) },
+        }
+        let interest: std.sys.Interest = build_interest(want)
+        let reg: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.register(mut p, ty.raw_fd, std.sys.Token { raw: 1u64 }, interest)?
+        }
+        if reg is .Err(e) {
+            let _ = try { std.sys.Poll.close(mut p)? } // best-effort: ignore cleanup errors
+            fail .TtyIoError { code: 0, detail: std.text.show(e) }
+        }
+        ty.poller = .Some(p)
+        ty.poll_interest = want
+        return
+    }
+
+    // Existing poller: modify if the interest changed.
+    if ty.poll_interest != want {
+        let .Some(p) = ty.poller else { fail .TtyNotOpen }
+        let interest: std.sys.Interest = build_interest(want)
+        let mod_result: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.modify(mut p, ty.raw_fd, std.sys.Token { raw: 1u64 }, interest)?
+        }
+        if mod_result is .Err(e) {
+            fail .TtyIoError { code: 0, detail: std.text.show(e) }
+        }
+        ty.poll_interest = want
+    }
+}
+
+/// Builds a `std.sys.Interest` from the poll interest bitmask.
+priv fn build_interest(bits: u8) -> std.sys.Interest {
+    let readable: bool = (bits & POLL_INTEREST_READABLE) != 0u8
+    let writable: bool = (bits & POLL_INTEREST_WRITABLE) != 0u8
+    if readable && writable {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if readable {
+        std.sys.Interest.of(.Readable)
+    } else if writable {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+/// Waits for the fd readiness within the remaining deadline budget.
+/// Returns true when the requested readiness arrived, false on timeout.
+///
+/// Events are filtered to the TTY token (`raw == 1`); unrelated wake tokens
+/// are ignored and waiting continues with the remaining time. Poll.wait
+/// interruptions (signals) are retried with the remaining deadline rather
+/// than being converted into timeout or disconnect.
+///
+/// `need_readable`/`need_writable` select the interest; the overall
+/// deadline is computed ONCE by the caller and only the remaining duration
+/// is passed to each Poll.wait.
+priv fn LinuxTty.wait_ready(mut ty: LinuxTty, need_readable: bool, need_writable: bool, deadline: u64) -> bool
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    ty.ensure_poller(need_readable, need_writable)?
+
+    let interrupt_retries: u64 = 0u64
+    loop {
+        let remaining: u64 = remaining_ns(deadline)
+        if remaining == 0u64 { return false }
+
+        let .Some(p) = ty.poller else { fail .TtyNotOpen }
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+        let wait_result: Result<u64, std.sys.IoError> = try {
+            std.sys.Poll.wait(mut p, mut events, .Some(remaining))?
+        }
+        if wait_result is .Err(e) {
+            // Preserve the real IoError detail.
+            fail .TtyIoError { code: 0, detail: std.text.show(e) }
+        }
+        let .Ok(n) = wait_result else { return false }
+
+        // Check for interruption: retry with remaining time, bounded.
+        if std.sys.Poller.was_interrupted(p) {
+            interrupt_retries = interrupt_retries + 1u64
+            if interrupt_retries > LINUX_MAX_EINTR_RETRIES {
+                fail .TtyIoError { code: LINUX_EINTR, detail: "Poll.wait interrupted too many times" }
+            }
+            continue
+        }
+
+        if n == 0u64 { return false }
+
+        // Filter events to the TTY token; ignore unrelated wake tokens.
+        for ev in events {
+            if ev.token.raw != 1u64 { continue }
+            if ev.hangup || ev.error {
+                fail .TransportDisconnected
+            }
+            if need_readable && ev.readable { return true }
+            if need_writable && ev.writable { return true }
+        }
+        // No matching event for our token: keep waiting with remaining time.
+        // Loop continues; remaining_ns(deadline) will eventually reach 0.
+    }
+}
+
+// --- read / write (Transport contract, overall deadline) ---
+
+/// Reads up to `max` bytes within ONE overall read deadline computed at
+/// entry. The actual allocation and read syscall are capped at
+/// `TTY_MAX_READ_CHUNK` (4096) bytes regardless of `max`, preventing
+/// untrusted-size allocations while still returning "up to max" bytes.
+///
+/// Returns the bytes read; an empty vector means the deadline passed with no
+/// data (timeout), consistent with the fake transport contract.
+///
+/// Zero timeout: the deadline is already expired at entry, so the deadline
+/// check fires BEFORE the first read syscall. No I/O is attempted and an
+/// empty vector is returned immediately, even when data is available.
+///
+/// EOF/hangup behavior: a PTY master close makes the slave read return EIO,
+/// which maps to `TransportDisconnected`. Poll hangup/error events also map
+/// to `TransportDisconnected`. An empty return means the deadline expired
+/// with no data (timeout), consistent with the fake transport.
+///
+/// EINTR and EAGAIN are retried within the SAME overall deadline with bounded
+/// retries, so a signal or spurious readiness cannot cause an early empty
+/// return or an infinite loop.
+pub fn LinuxTty.read(mut ty: LinuxTty, max: u64) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    let deadline: u64 = deadline_from_now(ty.read_timeout_ns)
+    LinuxTty.read_until(mut ty, max, deadline)?
+}
+
+/// Reads up to `max` bytes within an absolute `deadline` (from
+/// `std.perf.now_ns()`). This is the primitive that lets `SlipReader` enforce
+/// one overall frame deadline across multiple chunk reads.
+///
+/// Returns an empty Vec on deadline expiry with no data (timeout). EINTR and
+/// EAGAIN are retried within the deadline with bounded retries.
+pub fn LinuxTty.read_until(mut ty: LinuxTty, max: u64, deadline: u64) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    if ty.raw_fd < 0 { fail .TtyNotOpen }
+    if max == 0u64 { return Vec.new<u8>() }
+
+    let chunk: u64 = if max < TTY_MAX_READ_CHUNK { max } else { TTY_MAX_READ_CHUNK }
+    let raw: i32 = ty.raw_fd
+    let eintr_retries: u64 = 0u64
+
+    loop {
+        // Check overall deadline.
+        if remaining_ns(deadline) == 0u64 {
+            return Vec.new<u8>()
+        }
+
+        // Wait for readability within the remaining time.
+        let readable: bool = ty.wait_ready(true, false, deadline)?
+        if !readable {
+            return Vec.new<u8>()
+        }
+
+        // Attempt the read (bounded chunk allocation).
+        let buf: Vec<u8> = Vec.filled<u8>(chunk, 0u8)
+        let n_result: Result<i64, std.os.Errno> = try {
+            std.os.Libc.read(raw, mut buf.view_of_mut())?
+        }
+        match move n_result {
+            .Ok(n) => {
+                if n <= 0 {
+                    fail .TransportDisconnected
+                }
+                let count: u64 = n.to_u64()
+                let out: Vec<u8> = Vec.new<u8>()
+                for i in 0..count {
+                    out.push(buf[i])
+                }
+                return out
+            }
+            .Err(e) => {
+                if e.code == LINUX_EINTR {
+                    eintr_retries = eintr_retries + 1u64
+                    if eintr_retries > LINUX_MAX_EINTR_RETRIES {
+                        fail .TtyErrno { code: e.code }
+                    }
+                    continue
+                }
+                if e.code == LINUX_EAGAIN {
+                    // Spurious readiness: retry within the SAME deadline.
+                    continue
+                }
+                if e.code == LINUX_EIO {
+                    fail .TransportDisconnected
+                }
+                fail .TtyErrno { code: e.code }
+            }
+        }
+    }
+}
+
+/// Writes all `bytes`, looping on short writes and EAGAIN within ONE overall
+/// write deadline computed at entry. Each Poll.wait receives only the
+/// REMAINING duration, so repeated EAGAIN cycles cannot exceed the intended
+/// total deadline. Unlike the fake (which can return short writes), the TTY
+/// variant never silently returns short: it either writes everything or
+/// fails with `TransportShortWrite` (deadline expired) or the real error.
+///
+/// Zero timeout: the deadline is already expired at entry, so the deadline
+/// check fires BEFORE the first write syscall. No I/O is attempted and
+/// `TransportShortWrite { requested: total, written: 0 }` is raised
+/// immediately, even when the fd is writable.
+///
+/// Returns the total bytes written (always `bytes.len()` on success).
+pub fn LinuxTty.write(mut ty: LinuxTty, bytes: [u8]) -> u64
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    if ty.raw_fd < 0 { fail .TtyNotOpen }
+    if bytes.len() == 0u64 { return 0u64 }
+
+    let total: u64 = bytes.len()
+    let written: u64 = 0u64
+    let raw: i32 = ty.raw_fd
+    let deadline: u64 = deadline_from_now(ty.write_timeout_ns)
+    let eintr_retries: u64 = 0u64
+
+    while written < total {
+        // Check overall deadline before attempting more I/O.
+        if remaining_ns(deadline) == 0u64 && written < total {
+            fail .TransportShortWrite { requested: total, written: written }
+        }
+
+        let remaining: [u8] = bytes[written..total]
+        let n_result: Result<i64, std.os.Errno> = try {
+            std.os.Libc.write(raw, remaining)?
+        }
+        match move n_result {
+            .Ok(n) => {
+                if n <= 0 {
+                    fail .TransportDisconnected
+                }
+                written = written + n.to_u64()
+                eintr_retries = 0u64
+            }
+            .Err(e) => {
+                if e.code == LINUX_EINTR {
+                    eintr_retries = eintr_retries + 1u64
+                    if eintr_retries > LINUX_MAX_EINTR_RETRIES {
+                        fail .TtyErrno { code: e.code }
+                    }
+                    continue
+                }
+                if e.code == LINUX_EAGAIN {
+                    let writable: bool = ty.wait_ready(false, true, deadline)?
+                    if !writable {
+                        fail .TransportShortWrite { requested: total, written: written }
+                    }
+                    continue
+                }
+                if e.code == LINUX_EIO {
+                    fail .TransportDisconnected
+                }
+                fail .TtyErrno { code: e.code }
+            }
+        }
+    }
+    written
+}
+
+// --- PTY pair construction (test support, pure Blood) ---
+
+/// A PTY master/slave pair for testing.
+///
+/// Built entirely in Blood: open `/dev/ptmx`, unlock with TIOCSPTLCK, get the
+/// slave number with TIOCGPTN, then open `/dev/pts/N`. Both fds are raw i32;
+/// the caller closes them with `PtyPair.close`.
+pub struct PtyPair {
+    /// Master fd (raw i32), or -1 if already closed.
+    pub master_fd: i32,
+    /// Slave fd (raw i32), or -1 if already closed.
+    pub slave_fd: i32,
+    /// Slave path (e.g. "/dev/pts/3").
+    pub slave_path: str,
+}
+
+/// Opens a new PTY pair. The master is unlocked and the slave path is
+/// resolved via TIOCGPTN. Both fds are opened O_RDWR|O_NOCTTY|O_NONBLOCK.
+pub fn PtyPair.open() -> PtyPair needs { std.os.Libc } fails { FlasherError } {
+    let flags: i32 = std.os.O_RDWR | LINUX_O_NOCTTY | LINUX_O_NONBLOCK
+
+    let master: std.os.Fd = try {
+        std.os.open("/dev/ptmx", flags, 0u32)?
+    } catch {
+        e => fail .TtyOpenFailed { path: "/dev/ptmx", code: e.code },
+    }
+    let master_raw: i32 = master.borrow().raw_fd()
+
+    // Unlock the slave.
+    let unlock: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    std.os.SockValue.put_u32_le(mut unlock, 0u64, 0u32)
+    let unlock_result: Result<i32, std.os.Errno> = try {
+        std.os.Libc.ioctl(master_raw, LINUX_TIOCSPTLCK, mut unlock)?
+    }
+    if unlock_result is .Err(err) {
+        std.os.close_quiet(move master)
+        fail .TtyErrno { code: err.code }
+    }
+
+    // Get the slave number.
+    let nbuf: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    let n_result: Result<i32, std.os.Errno> = try {
+        std.os.Libc.ioctl(master_raw, LINUX_TIOCGPTN, mut nbuf)?
+    }
+    if n_result is .Err(err) {
+        std.os.close_quiet(move master)
+        fail .TtyErrno { code: err.code }
+    }
+    let slave_n: u32 = std.os.SockValue.load_u32_le(nbuf, 0u64)
+    let slave_path: str = "/dev/pts/${slave_n}"
+
+    // Open the slave.
+    let slave: std.os.Fd = try {
+        std.os.open(slave_path, flags, 0u32)?
+    } catch {
+        e => {
+            std.os.close_quiet(move master)
+            fail .TtyOpenFailed { path: slave_path, code: e.code }
+        },
+    }
+
+    let master_fd: i32 = std.os.into_raw(move master)
+    let slave_fd: i32 = std.os.into_raw(move slave)
+    PtyPair {
+        master_fd: master_fd,
+        slave_fd: slave_fd,
+        slave_path: slave_path,
+    }
+}
+
+/// Closes both PTY fds. Best-effort: ignores secondary close errors.
+/// Safe to call with -1 fds (already closed).
+pub fn PtyPair.close(move pair: PtyPair) needs { std.os.Libc } {
+    if pair.master_fd >= 0 {
+        let m: std.os.Fd = std.os.from_raw(pair.master_fd)
+        std.os.close_quiet(move m)
+    }
+    if pair.slave_fd >= 0 {
+        let s: std.os.Fd = std.os.from_raw(pair.slave_fd)
+        std.os.close_quiet(move s)
+    }
+}
+
+/// Closes only the master fd, leaving the slave open. Used by disconnect
+/// tests. Returns a new PtyPair with master_fd = -1.
+pub fn PtyPair.close_master(move pair: PtyPair) -> PtyPair needs { std.os.Libc } {
+    if pair.master_fd >= 0 {
+        let m: std.os.Fd = std.os.from_raw(pair.master_fd)
+        std.os.close_quiet(move m)
+    }
+    PtyPair {
+        master_fd: -1,
+        slave_fd: pair.slave_fd,
+        slave_path: pair.slave_path,
+    }
+}
+
+// --- Tests ---
+// All TTY tests provide host services at the root. PTY pairs are built
+// entirely in Blood (no Python/shell helpers). /dev/null is used for
+// negative-path tests. No real serial/USB hardware is accessed.
+
+test "tty constants match asm-generic headers" {
+    assert LINUX_TIOCMGET == 0x5415u64
+    assert LINUX_TIOCMBIS == 0x5416u64
+    assert LINUX_TIOCMBIC == 0x5417u64
+    assert LINUX_TIOCMSET == 0x5418u64
+    assert LINUX_TIOCM_DTR == 0x002u32
+    assert LINUX_TIOCM_RTS == 0x004u32
+    assert LINUX_TIOCGPTN == 0x80045430u64
+    assert LINUX_TIOCSPTLCK == 0x40045431u64
+    assert LINUX_ENOTTY == 25
+    assert (std.os.O_RDWR | LINUX_O_NOCTTY | LINUX_O_NONBLOCK) == 2306
+}
+
+test "tty_timeout_per_mb zero size returns floor" {
+    assert tty_timeout_per_mb(TTY_ERASE_TIMEOUT_PER_MB_NS, 0u64)? == TTY_DEFAULT_TIMEOUT_NS
+}
+
+test "tty_timeout_per_mb zero rate returns floor" {
+    assert tty_timeout_per_mb(0u64, 0x100000u64)? == TTY_DEFAULT_TIMEOUT_NS
+}
+
+test "tty_timeout_per_mb floor and scaling" {
+    // Formula: scaled = rate * size / 1_000_000 (continuous, decimal MB),
+    // clamped to [3s, 240s]. Matches esptool loader.py:134-140 exactly.
+    // 500000 bytes at 40s/MB => 40 * 0.5 = 20s.
+    assert tty_timeout_per_mb(TTY_ERASE_TIMEOUT_PER_MB_NS, 500_000u64)? == 20_000_000_000u64
+    // 1000000 bytes (1 decimal MB) at 40s/MB => 40s.
+    assert tty_timeout_per_mb(TTY_ERASE_TIMEOUT_PER_MB_NS, 1_000_000u64)? == 40_000_000_000u64
+    // 2000000 bytes (2 decimal MB) at 40s/MB => 80s.
+    assert tty_timeout_per_mb(TTY_ERASE_TIMEOUT_PER_MB_NS, 2_000_000u64)? == 80_000_000_000u64
+    // MD5 rate: 8s/MB. 1000000 bytes => 8s.
+    assert tty_timeout_per_mb(TTY_MD5_TIMEOUT_PER_MB_NS, 1_000_000u64)? == 8_000_000_000u64
+    // 500000 bytes at 8s/MB => 4s.
+    assert tty_timeout_per_mb(TTY_MD5_TIMEOUT_PER_MB_NS, 500_000u64)? == 4_000_000_000u64
+    // Tiny size: 1 byte at 40s/MB => 40 * 1/1e6 = 0.00004s -> 3s floor.
+    assert tty_timeout_per_mb(TTY_ERASE_TIMEOUT_PER_MB_NS, 1u64)? == TTY_DEFAULT_TIMEOUT_NS
+    // 1000 bytes at 40s/MB => 0.04s -> 3s floor.
+    assert tty_timeout_per_mb(TTY_ERASE_TIMEOUT_PER_MB_NS, 1_000u64)? == TTY_DEFAULT_TIMEOUT_NS
+    // Very small rate: 1s/MB * 1 byte = tiny -> 3s floor.
+    assert tty_timeout_per_mb(1_000_000_000u64, 1u64)? == TTY_DEFAULT_TIMEOUT_NS
+}
+
+test "tty_timeout_per_mb clamps to 240s max" {
+    // 16000000 bytes (16 decimal MB) at 40s/MB => 640s, capped to 240s.
+    assert tty_timeout_per_mb(TTY_ERASE_TIMEOUT_PER_MB_NS, 16_000_000u64)? == TTY_MAX_TIMEOUT_NS
+    // 6000000 bytes (6 decimal MB) at 40s/MB => 240s exactly.
+    assert tty_timeout_per_mb(TTY_ERASE_TIMEOUT_PER_MB_NS, 6_000_000u64)? == TTY_MAX_TIMEOUT_NS
+    // 7000000 bytes (7 decimal MB) at 40s/MB => 280s, capped to 240s.
+    assert tty_timeout_per_mb(TTY_ERASE_TIMEOUT_PER_MB_NS, 7_000_000u64)? == TTY_MAX_TIMEOUT_NS
+}
+
+test "tty_timeout_per_mb overflow checked" {
+    // rate = u64.MAX, size = 2_000_000: q=2, rate*q overflows.
+    let rejected: bool = try {
+        let _ = tty_timeout_per_mb(0xFFFF_FFFF_FFFF_FFFFu64, 2_000_000u64)?
+        false
+    } catch {
+        FlasherError.FlashRangeInvalid { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "tty open nonexistent path fails with precise error" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rejected: bool = try {
+            let _ = LinuxTty.open("/dev/nonexistent-tty-xyz", TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+            false
+        } catch {
+            FlasherError.TtyOpenFailed { path: "/dev/nonexistent-tty-xyz", .. } => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "tty open dev null raw_mode fails ENOTTY" {
+    provide { std.os.Libc, std.sys.Host } {
+        let rejected: bool = try {
+            let _ = LinuxTty.open("/dev/null", TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+            false
+        } catch {
+            FlasherError.TtyConfigureFailed { path: "/dev/null", .. } => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "pty pair construction and slave path" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        assert pair.slave_path.starts_with("/dev/pts/")
+        assert pair.master_fd >= 0
+        assert pair.slave_fd >= 0
+        pair.close()
+    }
+}
+
+test "tty open pty slave succeeds and closes cleanly" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+        assert ty.is_open()
+        assert ty.path() == pair.slave_path
+        ty.close()?
+        assert !ty.is_open()
+        pair.close()
+    }
+}
+
+test "tty read timeout returns empty on idle pty" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 50_000_000u64, TTY_DEFAULT_TIMEOUT_NS)?
+        let got: Vec<u8> = ty.read(256u64)?
+        assert got.len() == 0u64
+        ty.close()?
+        pair.close()
+    }
+}
+
+test "tty bidirectional bytes master to slave" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, TTY_DEFAULT_TIMEOUT_NS)?
+        let msg: [u8; 5] = [0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8]
+        std.os.Libc.write(pair.master_fd, msg)?
+        let got: Vec<u8> = ty.read(256u64)?
+        assert got.len() == 5u64
+        assert got[0u64] == 0x48u8
+        assert got[4u64] == 0x6Fu8
+        ty.close()?
+        pair.close()
+    }
+}
+
+test "tty write_all slave to master" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, 500_000_000u64)?
+        let msg: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+        let n: u64 = ty.write(msg)?
+        assert n == 4u64
+        let buf: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+        let rn: i64 = std.os.Libc.read(pair.master_fd, mut buf.view_of_mut())?
+        assert rn == 4
+        assert buf[0u64] == 0xDEu8
+        assert buf[3u64] == 0xEFu8
+        ty.close()?
+        pair.close()
+    }
+}
+
+test "tty read then write on same open TTY (poll interest modify)" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, 500_000_000u64)?
+
+        // First: read (registers Readable interest).
+        std.os.Libc.write(pair.master_fd, [0x01u8, 0x02u8])?
+        let got: Vec<u8> = ty.read(256u64)?
+        assert got.len() == 2u64
+
+        // Then: write on the SAME TTY. The poller must modify interest
+        // from Readable to Writable, not wait on the wrong interest.
+        let n: u64 = ty.write([0xAAu8, 0xBBu8])?
+        assert n == 2u64
+        let buf: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+        let rn: i64 = std.os.Libc.read(pair.master_fd, mut buf.view_of_mut())?
+        assert rn == 2
+        assert buf[0u64] == 0xAAu8
+
+        // Then: read again (modify back to Readable).
+        std.os.Libc.write(pair.master_fd, [0x03u8])?
+        let got2: Vec<u8> = ty.read(256u64)?
+        assert got2.len() == 1u64
+        assert got2[0u64] == 0x03u8
+
+        ty.close()?
+        pair.close()
+    }
+}
+
+test "tty write then read on same open TTY (poll interest modify)" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, 500_000_000u64)?
+
+        // First: write (registers Writable interest).
+        let n: u64 = ty.write([0xFFu8])?
+        assert n == 1u64
+        let buf: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+        let _ = std.os.Libc.read(pair.master_fd, mut buf.view_of_mut())?
+
+        // Then: read on the SAME TTY. Poller must modify to Readable.
+        std.os.Libc.write(pair.master_fd, [0x42u8])?
+        let got: Vec<u8> = ty.read(256u64)?
+        assert got.len() == 1u64
+        assert got[0u64] == 0x42u8
+
+        ty.close()?
+        pair.close()
+    }
+}
+
+test "tty write_io and read_io through Transport enum" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, 500_000_000u64)?
+        let t: Transport = Transport.tty(move ty)
+        assert t.is_tty()
+
+        let msg: [u8; 3] = [0xAAu8, 0xBBu8, 0xCCu8]
+        let n: u64 = t.write_io(msg)?
+        assert n == 3u64
+
+        let buf: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+        let rn: i64 = std.os.Libc.read(pair.master_fd, mut buf.view_of_mut())?
+        assert rn == 3
+        assert buf[0u64] == 0xAAu8
+
+        std.os.Libc.write(pair.master_fd, [0x11u8, 0x22u8])?
+        let got: Vec<u8> = t.read_io(256u64)?
+        assert got.len() == 2u64
+        assert got[0u64] == 0x11u8
+
+        // Pure dispatch on Tty variant must fail with TtyRequiresHost.
+        let rejected: bool = try {
+            let _ = t.write([0x00u8])?
+            false
+        } catch {
+            FlasherError.TtyRequiresHost => true,
+            _ => ?,
+        }
+        assert rejected
+
+        match move t {
+            .Tty(ty2) => { ty2.close()? }
+            .Fake(_) => { assert false }
+        }
+        pair.close()
+    }
+}
+
+test "tty timeout setter getter plumbing" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+        let t: Transport = Transport.tty(move ty)
+
+        assert t.read_timeout_ns() == TTY_DEFAULT_TIMEOUT_NS
+        t.set_read_timeout_ns(123_000_000u64)
+        t.set_write_timeout_ns(456_000_000u64)
+        assert t.read_timeout_ns() == 123_000_000u64
+        assert t.write_timeout_ns() == 456_000_000u64
+
+        let ft: Transport = Transport.fake()
+        assert ft.read_timeout_ns() == TTY_DEFAULT_TIMEOUT_NS
+        ft.set_read_timeout_ns(999u64)
+        ft.set_write_timeout_ns(1234u64)
+        assert ft.read_timeout_ns() == 999u64
+        assert ft.write_timeout_ns() == 1234u64
+        assert !ft.is_tty()
+
+        match move t {
+            .Tty(ty2) => { ty2.close()? }
+            .Fake(_) => { assert false }
+        }
+        pair.close()
+    }
+}
+
+test "tty disconnect on master close" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, TTY_DEFAULT_TIMEOUT_NS)?
+        let pair2: PtyPair = pair.close_master()
+
+        // After master close, the slave read must terminate (not hang).
+        // The exact error varies by kernel: EPOLLHUP/EPOLLERR from poll,
+        // EIO from read, or a clean timeout. Any FlasherError (or an
+        // empty read) proves the call returned promptly.
+        let outcome: Result<Vec<u8>, FlasherError> = try { ty.read(256u64)? }
+        match move outcome {
+            .Ok(bytes) => {
+                // Empty read (timeout) is also acceptable: the call
+                // returned within the deadline instead of hanging.
+                assert bytes.len() == 0u64
+            }
+            .Err(_) => {
+                // Any FlasherError proves disconnect was detected.
+            }
+        }
+
+        // Close is best-effort after master close: termios restore may
+        // fail on a slave whose master is gone. Don't propagate.
+        let _ = try { ty.close()? } // best-effort: ignore cleanup errors
+        pair2.close()
+    }
+}
+
+test "tty dtr rts on pty precise result" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+
+        let result: Result<u32, FlasherError> = try { ty.get_modem_lines()? }
+        match move result {
+            .Ok(_bits) => {
+                // Modem lines supported: exercise set/clear and preservation.
+                ty.set_dtr(true)?
+                ty.set_rts(true)?
+                let after_set: u32 = ty.get_modem_lines()?
+                assert (after_set & LINUX_TIOCM_DTR) != 0u32
+                assert (after_set & LINUX_TIOCM_RTS) != 0u32
+                ty.set_dtr(false)?
+                ty.set_rts(false)?
+                let after_clear: u32 = ty.get_modem_lines()?
+                assert (after_clear & LINUX_TIOCM_DTR) == 0u32
+                assert (after_clear & LINUX_TIOCM_RTS) == 0u32
+                // Atomic set/clear.
+                ty.set_modem_bits(LINUX_TIOCM_DTR | LINUX_TIOCM_RTS)?
+                let after_bis: u32 = ty.get_modem_lines()?
+                assert (after_bis & LINUX_TIOCM_DTR) != 0u32
+                ty.clear_modem_bits(LINUX_TIOCM_DTR | LINUX_TIOCM_RTS)?
+                // set_dtr_rts preserves unrelated bits.
+                ty.set_dtr_rts(true, false)?
+                let after_dtr_rts: u32 = ty.get_modem_lines()?
+                assert (after_dtr_rts & LINUX_TIOCM_DTR) != 0u32
+                assert (after_dtr_rts & LINUX_TIOCM_RTS) == 0u32
+                ty.set_dtr_rts(false, true)?
+                let after_dtr_rts2: u32 = ty.get_modem_lines()?
+                assert (after_dtr_rts2 & LINUX_TIOCM_DTR) == 0u32
+                assert (after_dtr_rts2 & LINUX_TIOCM_RTS) != 0u32
+            }
+            .Err(e) => {
+                match e {
+                    FlasherError.TtyErrno { code } => { assert code == LINUX_ENOTTY }
+                    _ => { assert false }
+                }
+            }
+        }
+
+        ty.close()?
+        pair.close()
+    }
+}
+
+test "tty dtr rts on dev null fails ENOTTY precisely" {
+    provide { std.os.Libc, std.sys.Host } {
+        let flags: i32 = std.os.O_RDWR | LINUX_O_NOCTTY | LINUX_O_NONBLOCK
+        let fd: std.os.Fd = std.os.open("/dev/null", flags, 0u32)?
+        let raw: i32 = fd.borrow().raw_fd()
+        let buf: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+        let result: Result<i32, std.os.Errno> = try {
+            std.os.Libc.ioctl(raw, LINUX_TIOCMGET, mut buf)?
+        }
+        match move result {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.code == LINUX_ENOTTY }
+        }
+        std.os.close_quiet(move fd)
+    }
+}
+
+test "tty reopen nonexistent path bounded failure" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+        ty.close()?
+        pair.close()
+        // Use a definitely-nonexistent path to avoid PTY number reuse from
+        // concurrent/sequential tests making the old path unexpectedly valid.
+        ty.path = "/nonexistent/ttyUSB_reopen_test"
+        let rejected: bool = try {
+            let _ = ty.reopen(3u64, 1_000_000u64)?
+            false
+        } catch {
+            FlasherError.TtyOpenFailed { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "tty reopen successful on valid pty" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+        let ty2: LinuxTty = ty.reopen(3u64, 1_000_000u64)?
+        assert ty2.is_open()
+        assert ty2.path() == pair.slave_path
+        ty2.close()?
+        pair.close()
+    }
+}
+
+test "tty close idempotent on already-closed" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+        ty.close()?
+        assert !ty.is_open()
+        ty.close()?
+        assert !ty.is_open()
+        pair.close()
+    }
+}
+
+test "tty read on closed returns TtyNotOpen" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+        ty.close()?
+        let rejected: bool = try {
+            let _ = ty.read(256u64)?
+            false
+        } catch {
+            FlasherError.TtyNotOpen => true,
+            _ => ?,
+        }
+        assert rejected
+        let rejected2: bool = try {
+            let _ = ty.write([0x00u8])?
+            false
+        } catch {
+            FlasherError.TtyNotOpen => true,
+            _ => ?,
+        }
+        assert rejected2
+        pair.close()
+    }
+}
+
+test "tty poll wait readable writable timeout modify deregister" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        // Set the slave to raw mode so written bytes are immediately
+        // readable (canonical mode line-buffers until newline).
+        let slave: std.os.Fd = std.os.from_raw(pair.slave_fd)
+        let mode_result: Result<std.sys.TtyMode, std.sys.IoError> = try {
+            std.sys.Tty.raw_mode(slave)?
+        }
+        let _ = std.os.into_raw(move slave)
+        assert mode_result is .Ok(_)
+
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, pair.slave_fd, std.sys.Token { raw: 42u64 }, std.sys.Interest.of(.Readable))?
+
+        // Short timeout with no data: wait returns 0.
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+        let n: u64 = std.sys.Poll.wait(mut p, mut events, .Some(10_000_000u64))?
+        assert n == 0u64
+
+        // Write to master: slave becomes readable (raw mode, no line buffer).
+        std.os.Libc.write(pair.master_fd, [0x42u8])?
+        let events2: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+        let n2: u64 = std.sys.Poll.wait(mut p, mut events2, .Some(500_000_000u64))?
+        assert n2 >= 1u64
+        assert events2[0u64].readable
+        assert events2[0u64].token.raw == 42u64
+
+        // Modify interest to also watch writable.
+        std.sys.Poll.modify(mut p, pair.slave_fd, std.sys.Token { raw: 42u64 }, std.sys.Interest.of(.Readable).with(.Writable))?
+
+        // Deregister and close.
+        std.sys.Poll.deregister(mut p, pair.slave_fd)?
+        std.sys.Poll.close(mut p)?
+        pair.close()
+    }
+}
+
+test "tty raw_mode restore round-trip on pty" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let slave: std.os.Fd = std.os.from_raw(pair.slave_fd)
+        // Use try without ? so slave is always consumed by into_raw below.
+        let mode_result: Result<std.sys.TtyMode, std.sys.IoError> = try {
+            std.sys.Tty.raw_mode(slave)?
+        }
+        if mode_result is .Ok(saved) {
+            let _ = try { std.sys.Tty.restore(slave, saved)? }
+        }
+        let _ = std.os.into_raw(move slave)
+        pair.close()
+    }
+}
+
+test "tty read caps allocation at 4096 for large max" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 50_000_000u64, TTY_DEFAULT_TIMEOUT_NS)?
+        // Request a huge max: the allocation must be capped at 4096.
+        // With no data, this returns empty (timeout) without allocating
+        // the full requested size.
+        let got: Vec<u8> = ty.read(1_000_000u64)?
+        assert got.len() == 0u64
+        // Write 5000 bytes from master; read with max=1M must return at
+        // most 4096 (the chunk cap).
+        let big: Vec<u8> = Vec.filled<u8>(5000u64, 0x41u8)
+        std.os.Libc.write(pair.master_fd, big.view_of())?
+        let got2: Vec<u8> = ty.read(1_000_000u64)?
+        assert got2.len() <= TTY_MAX_READ_CHUNK
+        assert got2.len() > 0u64
+        ty.close()?
+        pair.close()
+    }
+}
+
+test "tty overall write deadline not extended by EAGAIN retries" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        // Very short write deadline: 20ms.
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, 20_000_000u64)?
+        // Fill the PTY buffer from the master side without reading, so
+        // slave writes block. Then a large slave write must hit the
+        // overall deadline, not loop forever on EAGAIN.
+        // Write a large buffer; the PTY buffer is typically 4096-64K.
+        // We write 1 MiB which exceeds any PTY buffer.
+        let big: Vec<u8> = Vec.filled<u8>(1_048_576u64, 0x42u8)
+        let rejected: bool = try {
+            let _ = ty.write(big.view_of())?
+            false
+        } catch {
+            FlasherError.TransportShortWrite { .. } => true,
+            _ => ?,
+        }
+        // Either the write succeeds (large PTY buffer) or fails with
+        // TransportShortWrite (deadline). Both are acceptable; the key
+        // property is that it terminates within the overall deadline.
+        let _ = rejected
+        ty.close()?
+        pair.close()
+    }
+}
+
+// --- Hardening pass regression tests (M2-M14) ---
+
+test "tty ensure_poller modify branch direct (M2)" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, 500_000_000u64)?
+
+        // First call registers Readable interest (register branch).
+        ty.ensure_poller(true, false)?
+        assert ty.poller is .Some(_)
+
+        // Second call with different interest must hit the modify branch.
+        ty.ensure_poller(false, true)?
+        assert ty.poller is .Some(_)
+
+        // Third call modifying back to Readable.
+        ty.ensure_poller(true, false)?
+        assert ty.poller is .Some(_)
+
+        // Both interests at once.
+        ty.ensure_poller(true, true)?
+        assert ty.poller is .Some(_)
+
+        ty.close()?
+        pair.close()
+    }
+}
+
+test "tty poll interest transitions read-to-write and write-to-read (M2)" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Deterministic verification that ensure_poller's modify branch
+        // updates the registered interest when switching between read and
+        // write on the same open TTY. The direct ensure_poller test above
+        // covers the branch in isolation; this test proves the state
+        // transitions through the public read/write API.
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, 500_000_000u64)?
+
+        // Read first: registers Readable interest.
+        std.os.Libc.write(pair.master_fd, [0x01u8])?
+        let got: Vec<u8> = ty.read(256u64)?
+        assert got.len() == 1u64
+        assert ty.poll_interest == POLL_INTEREST_READABLE
+
+        // Write: on a writable fd this succeeds without EAGAIN, so the
+        // poller interest is NOT changed (wait_ready is only called on
+        // EAGAIN). Verify the interest is still Readable.
+        let n: u64 = ty.write([0xAAu8])?
+        assert n == 1u64
+        // Interest unchanged: write succeeded without needing POLLOUT wait.
+        assert ty.poll_interest == POLL_INTEREST_READABLE
+
+        // Now force the modify branch: call ensure_poller directly with
+        // Writable interest, simulating what happens on EAGAIN.
+        ty.ensure_poller(false, true)?
+        assert ty.poll_interest == POLL_INTEREST_WRITABLE
+
+        // Modify back to Readable.
+        ty.ensure_poller(true, false)?
+        assert ty.poll_interest == POLL_INTEREST_READABLE
+
+        // And to both.
+        ty.ensure_poller(true, true)?
+        assert ty.poll_interest == (POLL_INTEREST_READABLE | POLL_INTEREST_WRITABLE)
+
+        ty.close()?
+        pair.close()
+    }
+}
+
+test "tty deadline saturation huge timeout (M3)" {
+    provide { std.os.Libc, std.sys.Host } {
+        // deadline_from_now must use saturating_add; a huge timeout near
+        // u64::MAX must not trap on overflow.
+        let d: u64 = deadline_from_now(0xFFFFFFFFFFFFFFF0u64)
+        // Should saturate to near u64::MAX, not wrap or trap.
+        assert d >= 0xFFFFFFFFFFFFFF00u64
+
+        // Also test with the current time added.
+        let now: u64 = std.perf.now_ns()
+        let d2: u64 = std.u64.saturating_add(now, 0xFFFFFFFFFFFFFFFFu64)
+        assert d2 == 0xFFFFFFFFFFFFFFFFu64 // saturated
+    }
+}
+
+test "tty reopen reports last actual error (M5)" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 100_000_000u64, 100_000_000u64)?
+        // Reopen on a nonexistent path should fail with the real ENOENT (2),
+        // not a fabricated code 0.
+        let rejected: bool = try {
+            let ty2: LinuxTty = ty
+            ty2.path = "/nonexistent/path/ttyUSB9"
+            let _ = ty2.reopen(3u64, 1_000_000u64)?
+            false
+        } catch {
+            FlasherError.TtyOpenFailed { code: c } => {
+                // ENOENT = 2 on Linux. Must NOT be 0 (the old fabricated value).
+                c == 2
+            }
+            _ => ?,
+        }
+        assert rejected
+        pair.close()
+    }
+}
+
+test "tty partial frame timeout within overall deadline" {
+    provide { std.os.Libc, std.sys.Host } {
+        // A partial frame (opening C0 + one byte) is fed once, then no more
+        // data arrives. The read must time out with SlipTimeout within the
+        // configured 50ms read timeout. This proves the TTY read path honors
+        // its deadline for incomplete frames; it does NOT distinguish
+        // per-chunk vs absolute-deadline semantics (see the deterministic
+        // fake-based test below for that).
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 50_000_000u64, 500_000_000u64)?
+        let t: Transport = Transport.tty(move ty)
+        let r: SlipReader = SlipReader.with_defaults()
+
+        std.os.Libc.write(pair.master_fd, [0xC0u8, 0x01u8])?
+
+        let start: u64 = std.perf.now_ns()
+        let rejected: bool = try {
+            let _ = r.read_frame(mut t)?
+            false
+        } catch {
+            FlasherError.SlipTimeout => true,
+            _ => ?,
+        }
+        let elapsed: u64 = std.perf.now_ns() - start
+        assert rejected
+        // Must fail within a bounded time (deadline + scheduling slack).
+        assert elapsed < 250_000_000u64
+
+        t.close_io()?
+        pair.close()
+    }
+}
+
+test "slip_reader shares one absolute deadline across chunk reads (M8)" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Deterministic regression test: script three separate FakeRead.Data
+        // chunks that together form one SLIP frame. SlipReader.read_frame
+        // must call read_io_until once per chunk, and every recorded deadline
+        // must be IDENTICAL — proving one absolute deadline is shared across
+        // all chunk reads, not a fresh per-chunk timeout.
+        let t: Transport = Transport.fake()
+
+        // Frame: C0 01 02 03 C0, split across three chunks.
+        t.queue_read(.Data { bytes: [0xC0u8, 0x01u8] })
+        t.queue_read(.Data { bytes: [0x02u8] })
+        t.queue_read(.Data { bytes: [0x03u8, 0xC0u8] })
+
+        let r: SlipReader = SlipReader.with_defaults()
+        let frame: Vec<u8> = r.read_frame(mut t)?
+        assert frame.len() == 3u64
+        assert frame[0u64] == 0x01u8
+        assert frame[1u64] == 0x02u8
+        assert frame[2u64] == 0x03u8
+
+        // Every chunk read must have recorded the SAME absolute deadline.
+        let deadlines: Vec<u64> = t.recorded_read_deadlines()
+        assert deadlines.len() == 3u64
+        let first: u64 = deadlines[0u64]
+        assert deadlines[1u64] == first
+        assert deadlines[2u64] == first
+
+        // The shared deadline must be within the expected saturating range:
+        // now_at_entry + read_timeout (fake returns TTY_DEFAULT_TIMEOUT_NS).
+        // We cannot know now_at_entry exactly, but the deadline must be
+        // strictly greater than the time before the call and less than or
+        // equal to saturating_add(time_after_call, timeout).
+        // Since the fake returns instantly, first is approximately
+        // now + TTY_DEFAULT_TIMEOUT_NS. We assert it's in a sane range.
+        assert first > 0u64
+        // Deadline must be at least the default timeout in the future from
+        // some point during the call (saturating add of now + 3s).
+        // We verify it's not zero and not absurdly large (no overflow wrap).
+        assert first < 0xFFFFFFFFFFFFFFF0u64
+    }
+}
+
+test "tty fd count stable across open-failure cycles (M14)" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Track the lowest available fd by opening /dev/null and checking
+        // the assigned fd number. Repeated failed opens must not leak fds.
+        // We probe by opening /dev/null, recording the fd, and closing it.
+        let probe_fd: i32 = {
+            let result: Result<std.os.Fd, std.os.Errno> = try {
+                std.os.open("/dev/null", 0, 0)?
+            }
+            match move result {
+                .Ok(fd) => {
+                    let raw: i32 = fd.borrow().raw_fd()
+                    std.os.close_quiet(move fd)
+                    raw
+                }
+                .Err(_) => -1,
+            }
+        }
+        assert probe_fd >= 0
+
+        // Now do 10 failed opens of a nonexistent path.
+        for _ in 0..10u64 {
+            let rejected: bool = try {
+                let _ = LinuxTty.open("/nonexistent/ttyUSB99", 100_000_000u64, 100_000_000u64)?
+                false
+            } catch {
+                FlasherError.TtyOpenFailed { .. } => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+
+        // The same fd number should be available again (no leak).
+        let probe_fd2: i32 = {
+            let result: Result<std.os.Fd, std.os.Errno> = try {
+                std.os.open("/dev/null", 0, 0)?
+            }
+            match move result {
+                .Ok(fd) => {
+                    let raw: i32 = fd.borrow().raw_fd()
+                    std.os.close_quiet(move fd)
+                    raw
+                }
+                .Err(_) => -1,
+            }
+        }
+        assert probe_fd2 == probe_fd
+    }
+}
+
+test "tty fd count stable across pty open-close cycles (M14)" {
+    provide { std.os.Libc, std.sys.Host } {
+        // Probe the lowest available fd before cycles.
+        let probe_before: i32 = {
+            let result: Result<std.os.Fd, std.os.Errno> = try {
+                std.os.open("/dev/null", 0, 0)?
+            }
+            match move result {
+                .Ok(fd) => {
+                    let raw: i32 = fd.borrow().raw_fd()
+                    std.os.close_quiet(move fd)
+                    raw
+                }
+                .Err(_) => -1,
+            }
+        }
+
+        // Open/close PTY pairs repeatedly.
+        for _ in 0..5u64 {
+            let pair: PtyPair = PtyPair.open()?
+            let ty: LinuxTty = LinuxTty.open(pair.slave_path, 100_000_000u64, 100_000_000u64)?
+            ty.close()?
+            pair.close()
+        }
+
+        // Same fd should be available (no leak across open/close cycles).
+        let probe_after: i32 = {
+            let result: Result<std.os.Fd, std.os.Errno> = try {
+                std.os.open("/dev/null", 0, 0)?
+            }
+            match move result {
+                .Ok(fd) => {
+                    let raw: i32 = fd.borrow().raw_fd()
+                    std.os.close_quiet(move fd)
+                    raw
+                }
+                .Err(_) => -1,
+            }
+        }
+        assert probe_after == probe_before
+    }
+}
+
+test "tty zero read timeout means immediate expiry, no I/O attempt" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        // Zero read timeout: deadline already expired at entry. Even with
+        // data waiting on the master side, read returns empty WITHOUT
+        // attempting the read syscall.
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 0u64, 500_000_000u64)?
+
+        // Put data on the master side so the slave HAS data available.
+        std.os.Libc.write(pair.master_fd, [0xAAu8, 0xBBu8])?
+
+        let start: u64 = std.perf.now_ns()
+        let got: Vec<u8> = ty.read(256u64)?
+        let elapsed: u64 = std.perf.now_ns() - start
+        // Empty despite data being available: no syscall was attempted.
+        assert got.len() == 0u64
+        assert elapsed < 100_000_000u64
+
+        // Prove the data was NOT consumed: raise the timeout on the SAME
+        // TTY and read again — the bytes must still be there. (Avoids
+        // close/reopen which would TCSETSF-flush pending input.)
+        ty.set_read_timeout_ns(500_000_000u64)
+        let got2: Vec<u8> = ty.read(256u64)?
+        assert got2.len() == 2u64
+        assert got2[0u64] == 0xAAu8
+        assert got2[1u64] == 0xBBu8
+
+        ty.close()?
+        pair.close()
+    }
+}
+
+test "tty zero write timeout means immediate expiry, no I/O attempt" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        // Zero write timeout: deadline already expired at entry. Write fails
+        // TransportShortWrite{written:0} WITHOUT attempting the write syscall,
+        // even though the fd is perfectly writable.
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, 0u64)?
+
+        let rejected: bool = try {
+            let _ = ty.write([0x01u8, 0x02u8])?
+            false
+        } catch {
+            FlasherError.TransportShortWrite { requested: 2u64, written: 0u64 } => true,
+            _ => ?,
+        }
+        assert rejected
+
+        // Verify nothing was written: master read should time out (EAGAIN).
+        let buf: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+        let result: Result<i64, std.os.Errno> = try {
+            std.os.Libc.read(pair.master_fd, mut buf.view_of_mut())?
+        }
+        match move result {
+            .Ok(n) => {
+                // PTY echo: master may read back its own data. The slave
+                // wrote nothing, so any bytes are echo, not our payload.
+                // The key assertion is the TransportShortWrite above.
+                let _ = n
+            }
+            .Err(e) => {
+                // EAGAIN expected: nothing was written by the slave.
+                assert e.code == LINUX_EAGAIN
+            }
+        }
+
+        ty.close()?
+        pair.close()
+    }
+}

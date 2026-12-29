@@ -1,0 +1,488 @@
+namespace blood_esp32_flasher
+
+// PACKAGE-PRIVATE, FAKE-TRANSPORT-ONLY write-flow acceptance driver.
+//
+// This is not a hardware CLI and not an approval API. It refuses the TTY
+// variant before any I/O. Physical flash evidence and approval tokens are
+// scripted inputs so the complete safety state machine can be tested
+// deterministically. A real driver needs a separately reviewed implementation
+// of physical flash-ID/SFDP detection and a fresh explicit hardware approval;
+// neither is implemented or claimed here.
+//
+// The flow follows esptool 5.7.0 ROM preparation/write/verify semantics using
+// blood_esp32_flasher_plan.WritePlan:
+//   preflight integrity/bounds/physical evidence/approval
+//   -> SYNC with all-nonzero ROM values
+//   -> GET_SECURITY_INFO + direct eFuse cross-checks
+//   -> live ESP revision and flash-capability checks
+//   -> SPI_ATTACH + SPI_SET_PARAMS(detected size)
+//   -> FLASH_BEGIN(prepared_size, aligned_base)
+//   -> exactly num_blocks FLASH_DATA chunks
+//   -> SPI_FLASH_MD5(aligned_base, prepared_size)
+//   -> local prepared-byte MD5 compare, then close.
+//
+// There is no compression, encryption, stub, FLASH_END, reset, automatic
+// reconnect, outer write retry, or execute-capable public entry point.
+
+/// C6 eFuse words used by the fake live-evidence phase. These are the same
+/// allowlisted words as the approved capture; no new address is introduced.
+priv const REG_DIS_DOWNLOAD_MANUAL_ENCRYPT: u32 = 0x600B0830u32
+priv const REG_CRYPT_REVOKE_KEY: u32 = 0x600B0834u32
+priv const REG_SECURE_BOOT_KEY: u32 = 0x600B0838u32
+priv const REG_REVISION: u32 = 0x600B0850u32
+priv const REG_FLASH_CAPABILITY: u32 = 0x600B0854u32
+
+priv const EFUSE_DIS_DOWNLOAD_MANUAL_ENCRYPT: u32 = 1u32 << 20u32
+priv const EFUSE_SECURE_BOOT_EN: u32 = 1u32 << 20u32
+priv const EFUSE_SECURE_BOOT_AGGRESSIVE_REVOKE: u32 = 1u32 << 21u32
+priv const EFUSE_CRYPT_CNT_SHIFT: u32 = 18u32
+priv const EFUSE_CRYPT_CNT_MASK: u32 = 0x7u32
+priv const EFUSE_REVOKE0_SHIFT: u32 = 21u32
+priv const EFUSE_PURPOSE_XTS_AES128: u8 = 4u8
+priv const SFDP_SIGNATURE: u32 = 0x50444653u32
+
+/// Scripted physical detection method. There is deliberately no capability-
+/// only variant: flash_cap alone never authorizes the simulated write flow.
+@derive(Copy, Eq, Show)
+priv enum PhysicalFlashMethod {
+    Sfdp,
+    FlashId,
+}
+
+/// Scripted evidence only. identifier is the SFDP signature or RDID flash ID;
+/// size is the independently detected size supplied by the test, not measured
+/// by this package. Real SFDP size parsing remains a hardware-gate milestone.
+@derive(Copy)
+priv struct PhysicalFlashEvidence {
+    method: PhysicalFlashMethod,
+    identifier: u32,
+    size: u64,
+}
+
+/// Explicit fake approval input. The token is a test vector bound to the plan,
+/// physical evidence, connection generation, and direct-boot acknowledgment.
+/// It is NOT a security boundary and MUST NOT be reused as a real approval
+/// mechanism. Real execution requires fresh explicit user authorization.
+priv struct WriteApproval {
+    token: str,
+    connection_generation: u64,
+    direct_boot_ack: bool,
+}
+
+/// Fake-flow state machine states, recorded in order for acceptance tests.
+@derive(Copy, Eq, Show)
+priv enum WriteState {
+    Idle,
+    Synced,
+    IdentityValidated,
+    EvidenceValidated,
+    FlashDetected,
+    Armed,
+    Writing,
+    Verifying,
+    DoneVerified,
+    Stopped,
+}
+
+/// Successful fake-flow result. `closed` is set only after RomClient.close
+/// succeeds; identity validation is cleared by that close.
+priv struct WriteOutcome {
+    state: WriteState,
+    states: Vec<WriteState>,
+    blocks_written: u64,
+    verified_md5: str,
+    consumed_token: str,
+    closed: bool,
+}
+
+/// Maps pure plan rejection into the flasher's shared error type without
+/// discarding the precise parser/integrity detail.
+priv fn validate_plan_for_flow(plan: blood_esp32_flasher_plan.WritePlan, physical_size: u64) -> () fails { FlasherError } {
+    let result: Result<(), blood_esp32_flasher_plan.PlanError> = try {
+        blood_esp32_flasher_plan.validate_plan_integrity(plan)?
+        blood_esp32_flasher_plan.validate_plan_bounds(plan, physical_size)?
+    }
+    match result {
+        .Ok(_) => {},
+        .Err(e) => fail .WriteFlowPlanInvalid { detail: std.text.show(e) },
+    }
+}
+
+/// Validates scripted SFDP/RDID evidence and a conservative known-size subset.
+/// Larger or unknown sizes stop rather than being truncated to the ROM window.
+priv fn validate_physical_evidence(evidence: PhysicalFlashEvidence) -> () fails { FlasherError } {
+    let known_size: bool = match evidence.size {
+        0x100000u64 | 0x200000u64 | 0x400000u64 | 0x800000u64 | 0x1000000u64 => true,
+        _ => false,
+    }
+    if !known_size {
+        fail .WriteFlowPhysicalFlash { detail: "unknown or unsupported detected flash size" }
+    }
+    match evidence.method {
+        PhysicalFlashMethod.Sfdp => {
+            if evidence.identifier != SFDP_SIGNATURE {
+                fail .WriteFlowPhysicalFlash { detail: "SFDP signature mismatch" }
+            }
+        },
+        PhysicalFlashMethod.FlashId => {
+            if evidence.identifier == 0xFFFFFFu32 || evidence.identifier == 0u32 || evidence.identifier == 0xFFFF3Fu32 {
+                fail .WriteFlowPhysicalFlash { detail: "bad flash ID" }
+            }
+        },
+    }
+}
+
+priv fn approval_push_u64(mut out: str, name: str, value: u64) {
+    out.push(name)
+    out.push("=")
+    out.push_u64(value)
+    out.push("\n")
+}
+
+priv fn approval_push_str(mut out: str, name: str, value: str) {
+    out.push(name)
+    out.push("=")
+    out.push(value)
+    out.push("\n")
+}
+
+/// Computes the deterministic FAKE approval vector. This hash provides plan
+/// binding for tests only; it does not authenticate a user or authorize hardware.
+priv fn compute_fake_approval_token(
+    plan: blood_esp32_flasher_plan.WritePlan,
+    physical: PhysicalFlashEvidence,
+    connection_generation: u64,
+    direct_boot_ack: bool,
+) -> str {
+    let out: str = ""
+    approval_push_str(mut out, "version", "blood-c6-fake-write-approval-v1")
+    approval_push_str(mut out, "plan_sha256", plan.plan_sha256)
+    approval_push_str(mut out, "image_sha256", plan.image_sha256)
+    approval_push_u64(mut out, "requested_offset", plan.requested_offset)
+    approval_push_u64(mut out, "base_address", plan.base_address)
+    approval_push_u64(mut out, "prepared_size", plan.prepared_size)
+    approval_push_str(mut out, "prepared_md5", plan.prepared_md5)
+    approval_push_str(mut out, "physical_method", match physical.method {
+        PhysicalFlashMethod.Sfdp => "sfdp",
+        PhysicalFlashMethod.FlashId => "flash-id",
+    })
+    approval_push_u64(mut out, "physical_identifier", physical.identifier.to_u64())
+    approval_push_u64(mut out, "physical_size", physical.size)
+    approval_push_u64(mut out, "connection_generation", connection_generation)
+    approval_push_u64(mut out, "direct_boot_ack", if direct_boot_ack { 1u64 } else { 0u64 })
+    approval_push_str(mut out, "scope", "SPI_ATTACH+SPI_SET_PARAMS+FLASH_BEGIN+FLASH_DATA+SPI_FLASH_MD5;NO_RESET;NO_RECONNECT;FRESH_APPROVAL_FOR_RETRY")
+    let bytes: Vec<u8> = std.bytes.of_str(out)
+    blood_esp32_flasher_plan.sha256_hex(bytes.view_of())
+}
+
+/// Performs every check that can be completed before the first serial write.
+/// On success, consumes the single-use fake token and returns its expected
+/// value. Any later failure therefore requires a fresh token and client.
+priv fn fake_write_preflight(
+    mut c: RomClient,
+    plan: blood_esp32_flasher_plan.WritePlan,
+    physical: PhysicalFlashEvidence,
+    connection_generation: u64,
+    approval: WriteApproval,
+) -> str fails { FlasherError } {
+    if c.transport.is_tty() { fail .WriteFlowRequiresFake }
+    validate_plan_for_flow(plan, physical.size)?
+    validate_physical_evidence(physical)?
+
+    let direct_boot: bool = plan.format == blood_esp32_flasher_plan.ImageFormat.DirectBoot
+    if direct_boot && !approval.direct_boot_ack { fail .WriteFlowDirectBootAckRequired }
+    if !direct_boot && approval.direct_boot_ack {
+        fail .WriteFlowApproval { detail: "direct-boot ack is only valid for direct-boot plans" }
+    }
+    if approval.connection_generation != connection_generation {
+        fail .WriteFlowApproval { detail: "connection generation mismatch" }
+    }
+
+    let expected: str = compute_fake_approval_token(plan, physical, connection_generation, approval.direct_boot_ack)
+    if approval.token != expected {
+        fail .WriteFlowApproval { detail: "token does not match plan/evidence/generation" }
+    }
+    if c.transport.write_approval_token_used(approval.token) {
+        fail .WriteFlowApprovalAlreadyUsed
+    }
+
+    // Last preflight step: once the first SYNC write is attempted, this token
+    // is spent even if a later identity/protocol/write step fails.
+    record_write_approval_token(mut c.transport, approval.token)
+    expected
+}
+
+/// Validates GET_SECURITY_INFO against direct C6 eFuse words and applies the
+/// plaintext-write policy. No raw register word is included in error details.
+///
+/// Direct mapping verified against esptool 5.7.0 targets/esp32c6.py, espefuse
+/// esp32c6.yaml, and the C6 PAC:
+///   0x600B0830 bit20       DIS_DOWNLOAD_MANUAL_ENCRYPT
+///   0x600B0834 bits18..20  SPI_BOOT_CRYPT_CNT
+///   0x600B0834 bits21..23  SECURE_BOOT_KEY_REVOKE0..2
+///   0x600B0834 bits24..31  KEY_PURPOSE_0..1
+///   0x600B0838 bit20       SECURE_BOOT_EN
+///   0x600B0838 bit21       SECURE_BOOT_AGGRESSIVE_REVOKE
+///   0x600B0838 bits0..15   KEY_PURPOSE_2..5
+/// KEY_PURPOSE_6 has no direct mapping here and must be zero in this fake flow.
+/// JTAG/USB/cache flag direct mappings are not guessed; a real gate must finish
+/// that mapping separately. All security-info flags must be zero regardless.
+priv fn validate_security_evidence(
+    info: SecurityInfo,
+    dis_download_word: u32,
+    crypt_revoke_key_word: u32,
+    secure_boot_key_word: u32,
+) -> () fails { FlasherError } {
+    if info.chip_id != ROM_CHIP_ID_C6 {
+        fail .WrongChipId { expected: ROM_CHIP_ID_C6, found: info.chip_id }
+    }
+
+    let direct_crypt: u8 = ((crypt_revoke_key_word >> EFUSE_CRYPT_CNT_SHIFT) & EFUSE_CRYPT_CNT_MASK).to_u8()
+    if direct_crypt != info.flash_crypt_cnt {
+        fail .WriteFlowEvidenceMismatch { check: "flash_crypt_cnt" }
+    }
+
+    let direct_secure_boot: bool = (secure_boot_key_word & EFUSE_SECURE_BOOT_EN) != 0u32
+    if direct_secure_boot != SecurityInfo.secure_boot_enabled(info) {
+        fail .WriteFlowEvidenceMismatch { check: "secure_boot_en" }
+    }
+    let direct_aggressive: bool = (secure_boot_key_word & EFUSE_SECURE_BOOT_AGGRESSIVE_REVOKE) != 0u32
+    let info_aggressive: bool = (info.flags & SEC_FLAG_SECURE_BOOT_AGGRESSIVE_REVOKE) != 0u32
+    if direct_aggressive != info_aggressive {
+        fail .WriteFlowEvidenceMismatch { check: "secure_boot_aggressive_revoke" }
+    }
+
+    for i in 0..3u64 {
+        let direct_revoke: bool = (crypt_revoke_key_word & (1u32 << (EFUSE_REVOKE0_SHIFT + i.to_u32()))) != 0u32
+        let info_revoke: bool = (info.flags & (SEC_FLAG_SECURE_BOOT_KEY_REVOKE0 << i.to_u32())) != 0u32
+        if direct_revoke != info_revoke {
+            fail .WriteFlowEvidenceMismatch { check: "secure_boot_key_revoke_${i}" }
+        }
+    }
+
+    let direct_purposes: [u8; 6] = [
+        ((crypt_revoke_key_word >> 24u32) & 0xFu32).to_u8(),
+        ((crypt_revoke_key_word >> 28u32) & 0xFu32).to_u8(),
+        (secure_boot_key_word & 0xFu32).to_u8(),
+        ((secure_boot_key_word >> 4u32) & 0xFu32).to_u8(),
+        ((secure_boot_key_word >> 8u32) & 0xFu32).to_u8(),
+        ((secure_boot_key_word >> 12u32) & 0xFu32).to_u8(),
+    ]
+    for i in 0..6u64 {
+        if info.key_purposes[i] != direct_purposes[i] {
+            fail .WriteFlowEvidenceMismatch { check: "key_purpose_${i}" }
+        }
+    }
+
+    // Conservative plaintext policy: every documented and undocumented flag
+    // must be zero. This includes aggressive revoke, key revoke, JTAG/USB,
+    // cache-disable, secure boot, and secure download flags.
+    if info.flags != 0u32 {
+        fail .WriteFlowSecurity { detail: "security-info flags are not all zero" }
+    }
+    if (dis_download_word & EFUSE_DIS_DOWNLOAD_MANUAL_ENCRYPT) != 0u32 {
+        fail .WriteFlowSecurity { detail: "DIS_DOWNLOAD_MANUAL_ENCRYPT is set" }
+    }
+    if popcount_u8(direct_crypt) % 2u64 == 1u64 {
+        fail .FlashCryptCountOdd { count: direct_crypt }
+    }
+    for i in 0..7u64 {
+        if info.key_purposes[i] == EFUSE_PURPOSE_XTS_AES128 {
+            fail .WriteFlowKeyPurpose { index: i }
+        }
+    }
+    if info.key_purposes[6u64] != 0u8 {
+        fail .WriteFlowKeyPurpose { index: 6u64 }
+    }
+}
+
+/// Rechecks ESP revision compatibility using live facts, never the offline
+/// `revision_checked` flag, and requires pkg/flash_cap/physical size agreement.
+priv fn validate_live_revision_and_capability(
+    plan: blood_esp32_flasher_plan.WritePlan,
+    revision_word: u32,
+    flash_cap_word: u32,
+    physical_size: u64,
+) -> () fails { FlasherError } {
+    let revision: blood_esp32_flasher_plan.ChipRevision = blood_esp32_flasher_plan.ChipRevision.from_efuse_word(revision_word)
+    if plan.format == blood_esp32_flasher_plan.ImageFormat.Esp
+        && !blood_esp32_flasher_plan.plan_revision_compatible(plan, revision)
+    {
+        fail .WriteFlowRevisionIncompatible
+    }
+
+    let pkg: u32 = (revision_word >> 24u32) & 0x7u32
+    let flash_cap: u32 = flash_cap_word & 0x7u32
+    if pkg == 1u32 {
+        let capability_size: u64 = match flash_cap {
+            1u32 => 0x400000u64,
+            2u32 => 0x800000u64,
+            _ => fail .WriteFlowFlashCapability { detail: "unknown FH4/FH8 flash capability" },
+        }
+        if physical_size != capability_size {
+            fail .WriteFlowFlashCapability { detail: "physical size disagrees with FH4/FH8 capability" }
+        }
+    } else if pkg != 0u32 {
+        fail .WriteFlowFlashCapability { detail: "unknown C6 package version" }
+    }
+    // pkg=0 (QFN40/external flash) intentionally has no flash_cap bound;
+    // scripted SFDP/RDID evidence remains mandatory in that case.
+}
+
+/// Reject a response whose header Size differs from its actual post-header
+/// byte count. This checks Size truthfulness only, not trailer length; the
+/// separate all-nonzero SYNC rule provides the fake flow's ROM/stub distinction.
+/// The shared esptool-compatible decoder itself remains lenient.
+priv fn require_header_consistency(c: RomClient) -> () fails { FlasherError } {
+    if !c.last_header_consistent() {
+        fail .WriteFlowSecurity { detail: "C6 ROM response header length is inconsistent" }
+    }
+}
+
+/// Enforces and records one state transition.
+priv fn transition(
+    state: WriteState,
+    expected: WriteState,
+    next: WriteState,
+    mut states: Vec<WriteState>,
+) -> WriteState fails { FlasherError } {
+    if state != expected {
+        fail .WriteFlowState { detail: "unexpected write-flow state transition" }
+    }
+    states.push(next)
+    next
+}
+
+/// Executes the post-preflight fake flow. The caller's wrapper closes the
+/// client on every success/error path and never attempts reconnection.
+priv fn run_fake_write_flow_inner(
+    mut c: RomClient,
+    plan: blood_esp32_flasher_plan.WritePlan,
+    physical: PhysicalFlashEvidence,
+    consumed_token: str,
+) -> WriteOutcome
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    let state: WriteState = WriteState.Idle
+    let states: Vec<WriteState> = Vec.new<WriteState>()
+    states.push(WriteState.Idle)
+
+    c.set_read_timeout_ns(TTY_SYNC_TIMEOUT_NS)
+    let sync: SyncReport = c.sync_report()?
+    c.set_read_timeout_ns(TTY_DEFAULT_TIMEOUT_NS)
+    if sync.responses != ROM_SYNC_RESPONSES || sync.zero_values != 0u64 || !sync.header_consistent {
+        fail .WriteFlowSecurity { detail: "ROM-only sync requires eight nonzero, header-consistent response values" }
+    }
+    state = transition(state, .Idle, .Synced, mut states)?
+
+    let info: SecurityInfo = c.get_security_info()?
+    require_header_consistency(c)?
+    state = transition(state, .Synced, .IdentityValidated, mut states)?
+
+    let dis_download_word: u32 = c.read_reg(REG_DIS_DOWNLOAD_MANUAL_ENCRYPT)?
+    require_header_consistency(c)?
+    let crypt_revoke_key_word: u32 = c.read_reg(REG_CRYPT_REVOKE_KEY)?
+    require_header_consistency(c)?
+    let secure_boot_key_word: u32 = c.read_reg(REG_SECURE_BOOT_KEY)?
+    require_header_consistency(c)?
+    let revision_word: u32 = c.read_reg(REG_REVISION)?
+    require_header_consistency(c)?
+    let flash_cap_word: u32 = c.read_reg(REG_FLASH_CAPABILITY)?
+    require_header_consistency(c)?
+    validate_security_evidence(info, dis_download_word, crypt_revoke_key_word, secure_boot_key_word)?
+    state = transition(state, .IdentityValidated, .EvidenceValidated, mut states)?
+
+    validate_live_revision_and_capability(plan, revision_word, flash_cap_word, physical.size)?
+    c.spi_attach()?
+    require_header_consistency(c)?
+    c.spi_set_params(physical.size)?
+    require_header_consistency(c)?
+    state = transition(state, .EvidenceValidated, .FlashDetected, mut states)?
+
+    let erase_timeout: u64 = tty_timeout_per_mb(TTY_ERASE_TIMEOUT_PER_MB_NS, plan.prepared_size)?
+    c.set_read_timeout_ns(erase_timeout)
+    state = transition(state, .FlashDetected, .Armed, mut states)?
+    let blocks: u64 = c.flash_begin(plan.prepared_size, plan.base_address)?
+    require_header_consistency(c)?
+    c.set_read_timeout_ns(TTY_DEFAULT_TIMEOUT_NS)
+    if blocks != plan.num_blocks {
+        fail .WriteFlowBlockCount { expected: plan.num_blocks, found: blocks }
+    }
+    state = transition(state, .Armed, .Writing, mut states)?
+
+    let blocks_written: u64 = 0u64
+    for seq in 0..plan.num_blocks {
+        let .Some(chunk) = blood_esp32_flasher_plan.plan_chunk(plan, seq) else {
+            fail .WriteFlowState { detail: "planned chunk missing during write" }
+        }
+        c.flash_data(chunk, seq.to_u32())?
+        require_header_consistency(c)?
+        blocks_written = blocks_written + 1u64
+    }
+    if blocks_written != plan.num_blocks {
+        fail .WriteFlowBlockCount { expected: plan.num_blocks, found: blocks_written }
+    }
+    state = transition(state, .Writing, .Verifying, mut states)?
+
+    let md5_timeout: u64 = tty_timeout_per_mb(TTY_MD5_TIMEOUT_PER_MB_NS, plan.md5_size)?
+    c.set_read_timeout_ns(md5_timeout)
+    let rom_bytes: Vec<u8> = c.spi_flash_md5(plan.md5_address.to_u32(), plan.md5_size.to_u32())?
+    require_header_consistency(c)?
+    c.set_read_timeout_ns(TTY_DEFAULT_TIMEOUT_NS)
+    let rom_hex: str = std.text.from_utf8_lossy(rom_bytes.view_of())
+    if rom_hex != plan.prepared_md5 {
+        let erased: Vec<u8> = Vec.filled<u8>(plan.md5_size, 0xFFu8)
+        let empty_md5: str = blood_esp32_flasher_plan.md5_hex(erased.view_of())
+        if rom_hex == empty_md5 {
+            fail .WriteFlowMd5RegionEmpty { size: plan.md5_size }
+        }
+        fail .Md5Mismatch { expected: plan.prepared_md5.clone(), found: rom_hex.clone() }
+    }
+    state = transition(state, .Verifying, .DoneVerified, mut states)?
+
+    WriteOutcome {
+        state: state,
+        states: states,
+        blocks_written: blocks_written,
+        verified_md5: rom_hex,
+        consumed_token: consumed_token.clone(),
+        closed: false,
+    }
+}
+
+/// Package-private fake-only acceptance entry point. Every FAKE exit closes
+/// the client and clears identity state. A TTY is rejected before entering
+/// the cleanup wrapper and is left completely untouched (including no close,
+/// because close can toggle modem lines). Errors preserve the original failure;
+/// close is best-effort on an existing fake error and mandatory on fake success.
+priv fn run_fake_write_flow(
+    mut c: RomClient,
+    plan: blood_esp32_flasher_plan.WritePlan,
+    physical: PhysicalFlashEvidence,
+    connection_generation: u64,
+    approval: WriteApproval,
+) -> WriteOutcome
+    needs { std.os.Libc, std.sys.Tty, std.sys.Poll }
+    fails { FlasherError }
+{
+    // Do not even close a rejected TTY: close restores termios and best-effort
+    // clears DTR/RTS, so cleanup itself would be a hardware-affecting action.
+    if c.transport.is_tty() { fail .WriteFlowRequiresFake }
+    let result: Result<WriteOutcome, FlasherError> = try {
+        let consumed: str = fake_write_preflight(mut c, plan, physical, connection_generation, approval)?
+        run_fake_write_flow_inner(mut c, plan, physical, consumed)?
+    }
+    match result {
+        .Ok(outcome) => {
+            c.close()?
+            outcome.closed = true
+            outcome
+        },
+        .Err(e) => {
+            let close_result: Result<(), FlasherError> = try { c.close()? }
+            let _ = close_result
+            fail e
+        },
+    }
+}

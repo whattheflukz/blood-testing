@@ -1,0 +1,2239 @@
+namespace blood_esp32_flasher
+
+// ESP32-C6 ROM bootloader command client.
+//
+// Implements the ROM download protocol commands against a `Transport`.
+// The client works against both the scripted fake transport (deterministic
+// tests) and the Linux TTY transport (real serial via nonblocking fd + Poll,
+// exercised end-to-end over kernel PTYs). One explicitly approved read-only
+// C6 ROM capture also completed (see docs/CAPTURE.md); no actual flashing
+// has been performed.
+//
+// Commands implemented (esptool 5.7.0 ROM loader reference):
+//   SYNC (0x08), READ_REG (0x0A), GET_SECURITY_INFO (0x14),
+//   SPI_ATTACH (0x0D), SPI_SET_PARAMS (0x0B), FLASH_BEGIN (0x02),
+//   FLASH_DATA (0x03), SPI_FLASH_MD5 (0x13).
+//
+// Not implemented: compression (FLASH_DEFL_*), stub upload (MEM_*), encryption
+// (FLASH_ENCRYPT_DATA), chip erase (ERASE_FLASH), FLASH_END, physical
+// flash-ID/SFDP detection, and a real hardware write-flow CLI. Offline
+// inspection (flasher_cli), reset/read capture (flasher_capture), and an
+// offline plan generator (flasher_write) exist. write_flow.blood is a
+// package-private FAKE-TRANSPORT-ONLY acceptance driver, not a hardware path.
+//
+// C6 ROM flash sequence requirement (Espressif serial protocol doc,
+// "Initialization"): C6 ROM flash operations require BOTH SPI_ATTACH and
+// SPI_SET_PARAMS before FLASH_BEGIN. The future high-level write flow must
+// call spi_attach() then spi_set_params(detected_physical_flash_size) before
+// flash_begin(). This is not optional for the eventual C6 write path.
+// SPI_SET_PARAMS encodes six LE u32 words (esptool loader.py:1910-1935):
+//   fl_id=0, total_size=detected bytes, block_size=65536, sector_size=4096,
+//   page_size=256, status_mask=0xFFFF.
+//
+// Security policy: `get_security_info` validates chip identity (chip_id=13,
+// no secure-boot/secure-download flags, even flash_crypt_cnt population
+// count) and latches the result privately. SPI_ATTACH, SPI_SET_PARAMS,
+// FLASH_BEGIN, and FLASH_DATA fail with `IdentityNotValidated` until
+// validation succeeds.
+//
+// Mandatory checks BEFORE any real write:
+// - Direct eFuse secure-boot and flash-encryption cross-checks (READ_REG
+//   on eFuse registers), independent of GET_SECURITY_INFO flags. The approved
+//   capture matched the secure-boot-enable flag and crypt count; revoke and
+//   aggressive-revoke checks remain.
+// - ESP image header chip_id matches the detected chip; raw direct-boot has
+//   no embedded identity and requires offset 0 plus explicit acknowledgment.
+// - Prepared logical size, aligned-down base, and sector-rounded erase bounds.
+// - Detected physical flash size bounds (stricter than the 16 MiB ROM
+//   window sanity bound used here).
+// Capture evidence: one approved C6 ROM instance is captured and independently
+// analyzed in docs/CAPTURE.md. This validates that instance's framing and
+// identity/read commands only; stub behavior and other revisions remain
+// unvalidated. No erase/write/flash/SPI-attach/flash-MD5 command has run on
+// hardware.
+//
+// SyncReport now exposes zero/nonzero values and header-Size consistency. The
+// fake-only acceptance flow implements local prepared-image MD5 comparison.
+// Real hardware work still requires physical flash detection, a reviewed live
+// driver, complete direct JTAG/USB/cache mapping, and fresh explicit approval.
+
+/// Number of SYNC responses the ROM sends (1 initial + 7 more).
+pub const ROM_SYNC_RESPONSES: u64 = 8u64
+/// Maximum SYNC retry attempts at the client boundary.
+pub const ROM_SYNC_MAX_ATTEMPTS: u64 = 4u64
+/// Maximum total frames read per SYNC attempt (8 valid + 8 discard margin).
+/// Prevents endless wrong-op valid SLIP frames from looping forever.
+pub const ROM_SYNC_MAX_FRAMES_PER_ATTEMPT: u64 = 16u64
+/// Maximum frame reads for a generic command response (esptool uses 100).
+pub const ROM_CMD_MAX_FRAMES: u64 = 100u64
+/// Maximum attempts for a single FLASH_DATA block write.
+pub const ROM_FLASH_DATA_MAX_ATTEMPTS: u64 = 3u64
+/// Size of the ROM SPI_FLASH_MD5 response data (32 ASCII-hex bytes).
+pub const ROM_MD5_RESPONSE_LEN: u64 = 32u64
+
+// SPI_SET_PARAMS constants (esptool loader.py:1910-1935, C6 ROM values).
+/// SPI_SET_PARAMS fl_id word (always 0 for the default flash).
+pub const ROM_SPI_FL_ID: u32 = 0u32
+/// SPI_SET_PARAMS block_size word (64 KiB).
+pub const ROM_SPI_BLOCK_SIZE: u32 = 65536u32
+/// SPI_SET_PARAMS sector_size word (4 KiB).
+pub const ROM_SPI_SECTOR_SIZE: u32 = 4096u32
+/// SPI_SET_PARAMS page_size word (256 bytes).
+pub const ROM_SPI_PAGE_SIZE: u32 = 256u32
+/// SPI_SET_PARAMS status_mask word.
+pub const ROM_SPI_STATUS_MASK: u32 = 0xFFFFu32
+
+/// Counts set bits in a u8 (population count / Hamming weight).
+/// Used for the flash_crypt_cnt encryption-enabled check, matching esptool's
+/// `bin(flash_crypt_cnt).count("1")` (targets/esp32.py:185-191).
+priv fn popcount_u8(v: u8) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..8u64 {
+        if (v >> i.to_u8()) & 1u8 == 1u8 {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Validates a chip identity: chip_id must be 13 (ESP32-C6), neither
+/// secure-boot nor secure-download flags may be set, and flash_crypt_cnt
+/// must have an EVEN population count (odd set-bit count means flash
+/// encryption has been enabled; writing plaintext may brick the device).
+/// Matches esptool's `bin(flash_crypt_cnt).count("1") & 1 != 0` check.
+pub fn security_info_validate_identity(info: SecurityInfo) fails { FlasherError } {
+    if info.chip_id != ROM_CHIP_ID_C6 {
+        fail .WrongChipId { expected: ROM_CHIP_ID_C6, found: info.chip_id }
+    }
+    if SecurityInfo.secure_boot_enabled(info) {
+        fail .SecureBootEnabled
+    }
+    if SecurityInfo.secure_download_enabled(info) {
+        fail .SecureDownloadEnabled
+    }
+    if popcount_u8(info.flash_crypt_cnt) % 2u64 == 1u64 {
+        fail .FlashCryptCountOdd { count: info.flash_crypt_cnt }
+    }
+}
+
+/// Decodes 32 ASCII-hex bytes into a 16-byte MD5 digest.
+/// Accepts both lowercase and uppercase hex; normalizes to raw bytes.
+///
+/// The ROM returns the MD5 as 32 ASCII-hex characters (not raw bytes).
+/// Fails with `Md5NotAsciiHex` on any non-hex byte.
+pub fn md5_hex_decode(hex: [u8]) -> [u8; 16] fails { FlasherError } {
+    if hex.len() < ROM_MD5_RESPONSE_LEN {
+        fail .Md5NotAsciiHex { at: hex.len(), byte: 0u8 }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        let hi: u8 = hex[i * 2u64]
+        let lo: u8 = hex[i * 2u64 + 1u64]
+        out[i] = (hex_val(hi, i * 2u64)? << 4u8) | hex_val(lo, i * 2u64 + 1u64)?
+    }
+    out
+}
+
+/// Returns the 4-bit value of an ASCII-hex byte (case-insensitive), or fails.
+priv fn hex_val(b: u8, at: u64) -> u8 fails { FlasherError } {
+    if b >= 0x30u8 && b <= 0x39u8 { return b - 0x30u8 }
+    if b >= 0x61u8 && b <= 0x66u8 { return b - 0x61u8 + 10u8 }
+    if b >= 0x41u8 && b <= 0x46u8 { return b - 0x41u8 + 10u8 }
+    fail .Md5NotAsciiHex { at: at, byte: b }
+}
+
+/// Encodes 16 bytes as 32 lowercase ASCII-hex bytes.
+pub fn md5_hex_encode(digest: [u8; 16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for b in digest {
+        out.push(hex_digit(b >> 4u8))
+        out.push(hex_digit(b & 0x0Fu8))
+    }
+    out
+}
+
+/// Returns the lowercase ASCII-hex digit for a 4-bit value.
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 0x30u8 + n } else { 0x61u8 + n - 10u8 }
+}
+
+/// Normalizes an ASCII-hex byte to lowercase.
+priv fn hex_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x46u8 { b + 0x20u8 } else { b }
+}
+
+/// Direction of a captured SLIP-payload frame.
+@derive(Copy, Show)
+pub enum CaptureDirection {
+    /// ROM request packet payload (before SLIP encoding).
+    Request,
+    /// Received SLIP-decoded frame payload (before decode/discard).
+    Response,
+}
+
+/// A captured SLIP-decoded ROM packet payload.
+///
+/// Captures the ROM packet payload bytes only — NOT the SLIP delimiter
+/// bytes (0xC0), NOT escape sequences, and NOT non-SLIP line noise
+/// (boot-log output before the first frame). Request payloads are the
+/// encoded ROM request packet (header + data); response payloads are the
+/// raw SLIP-decoded frame bytes before ROM response parsing.
+@derive(Show)
+pub struct CapturedFrame {
+    /// Whether this was a request (client→ROM) or response (ROM→client).
+    pub direction: CaptureDirection,
+    /// The SLIP-decoded payload bytes.
+    pub payload: Vec<u8>,
+}
+
+///
+/// Identity safety: `identity_validated` is latched privately when
+/// `get_security_info` succeeds. SPI_ATTACH, SPI_SET_PARAMS, FLASH_BEGIN,
+/// and FLASH_DATA fail with `IdentityNotValidated` until then.
+///
+/// The `transport` field is package-private so code outside this package
+/// cannot issue out-of-band writes that bypass the identity latch.
+/// Reconnect/re-enumeration requires constructing a fresh `RomClient` via
+/// `RomClient.new`; validation state is never carried across connections.
+pub struct RomClient {
+    /// The underlying transport (scripted fake or Linux TTY). Package-private:
+    /// external code cannot bypass the identity latch via out-of-band writes.
+    priv transport: Transport,
+    /// The SLIP frame reader. Package-private: external code cannot
+    /// manipulate frame state or bypass protocol checks.
+    priv reader: SlipReader,
+    /// Latched when `get_security_info` validates chip identity successfully.
+    /// Package-private: external code cannot set the latch true to bypass
+    /// validation. Cleared on `close`.
+    priv identity_validated: bool,
+    /// Whether the latest matching response header Size equals the actual
+    /// post-header byte count. This does not enforce trailer length.
+    /// Diagnostic only; the shared esptool-compatible decoder remains lenient.
+    priv last_header_consistent: bool,
+    /// SLIP-payload capture logging. Disabled by default; when enabled,
+    /// every ROM request packet and every received SLIP frame payload is
+    /// recorded with direction before decode/discard. Package-private.
+    priv capture_enabled: bool,
+    /// Captured frames in call order. Package-private: external code uses
+    /// `captured_frames()` for a cloned copy.
+    priv capture_frames: Vec<CapturedFrame>,
+}
+
+/// Creates a `RomClient` over the given transport. Identity is NOT yet
+/// validated; flash commands will fail until `get_security_info` succeeds.
+/// Capture logging is DISABLED by default.
+pub fn RomClient.new(move transport: Transport) -> RomClient {
+    RomClient {
+        transport: transport,
+        reader: SlipReader.with_defaults(),
+        identity_validated: false,
+        last_header_consistent: true,
+        capture_enabled: false,
+        capture_frames: Vec.new<CapturedFrame>(),
+    }
+}
+
+/// Returns whether identity validation has succeeded.
+pub fn RomClient.is_identity_validated(c: RomClient) -> bool {
+    c.identity_validated
+}
+
+/// Returns whether the latest matching response's header Size equals its
+/// actual post-header byte count. This is a Size-truthfulness diagnostic, not
+/// a trailer-length check, and does not change the shared decoder's
+/// esptool-compatible caller-expected status positioning.
+pub fn RomClient.last_header_consistent(c: RomClient) -> bool {
+    c.last_header_consistent
+}
+
+/// Enables SLIP-payload capture logging. Disabled by default.
+/// When enabled, every ROM request packet and every received SLIP frame
+/// payload is recorded with direction before decode/discard.
+pub fn RomClient.enable_capture(mut c: RomClient) {
+    c.capture_enabled = true
+}
+
+/// Disables capture logging. Previously captured frames are retained.
+pub fn RomClient.disable_capture(mut c: RomClient) {
+    c.capture_enabled = false
+}
+
+/// Returns whether capture logging is currently enabled.
+pub fn RomClient.is_capture_enabled(c: RomClient) -> bool {
+    c.capture_enabled
+}
+
+/// Clears all captured frames. Does not change the enabled/disabled state.
+pub fn RomClient.clear_capture(mut c: RomClient) {
+    c.capture_frames.clear()
+}
+
+/// Returns a cloned copy of all captured frames, in call order.
+pub fn RomClient.captured_frames(c: RomClient) -> Vec<CapturedFrame> {
+    let out: Vec<CapturedFrame> = Vec.new<CapturedFrame>()
+    for f in c.capture_frames.view_of() {
+        out.push(f.clone())
+    }
+    out
+}
+
+/// Closes the underlying transport. For the TTY variant this restores
+/// termios, best-effort deasserts DTR/RTS, and closes the fd. The fake
+/// variant is a no-op.
+///
+/// `identity_validated` is cleared even if close fails, so a failed close
+/// cannot leave a validated latch on a potentially broken connection.
+/// Reconnection requires constructing a fresh `RomClient`; validation
+/// cannot carry across connections.
+pub fn RomClient.close(mut c: RomClient) -> ()
+    needs { std.os.Libc, std.sys.Tty, std.sys.Poll }
+    fails { FlasherError }
+{
+    c.identity_validated = false
+    c.transport.close_io()?
+}
+
+/// Returns the transport's read timeout in nanoseconds.
+pub fn RomClient.read_timeout_ns(c: RomClient) -> u64 {
+    c.transport.read_timeout_ns()
+}
+
+/// Returns the transport's write timeout in nanoseconds.
+pub fn RomClient.write_timeout_ns(c: RomClient) -> u64 {
+    c.transport.write_timeout_ns()
+}
+
+/// Sets the transport's read timeout in nanoseconds.
+/// A zero timeout means the deadline is already expired at entry: the next
+/// `read` returns an empty vector immediately without attempting any I/O,
+/// even when data is available. Real protocol flows use positive timeouts.
+pub fn RomClient.set_read_timeout_ns(mut c: RomClient, ns: u64) {
+    c.transport.set_read_timeout_ns(ns)
+}
+
+/// Sets the transport's write timeout in nanoseconds.
+/// A zero timeout means the deadline is already expired at entry: the next
+/// `write` fails `TransportShortWrite { written: 0 }` immediately without
+/// attempting any I/O, even when the fd is writable.
+pub fn RomClient.set_write_timeout_ns(mut c: RomClient, ns: u64) {
+    c.transport.set_write_timeout_ns(ns)
+}
+
+// --- Modem line forwarding (raw primitives for reset sequences) ---
+//
+// These do NOT require prior identity validation — reset happens before
+// sync. Reconnect requires close + fresh RomClient and fresh validation.
+//
+// These are RAW primitives: set_dtr/set_rts each issue exactly ONE ioctl.
+// They do NOT re-apply the other line. The logical-RTS expansion (SetRts +
+// SetDtr reapplication for the Windows usbser workaround) is done by the
+// reset planner in reset.blood, not here. Do not wrap these with an
+// additional DTR reapplication or the workaround is double-applied.
+
+/// Returns the raw modem line status bits (TIOCMGET on TTY).
+/// Does NOT require identity validation. Read-only: does NOT clear the
+/// identity latch.
+pub fn RomClient.get_modem_lines(mut c: RomClient) -> u32
+    needs { std.os.Libc }
+    fails { FlasherError }
+{
+    c.transport.get_modem_lines_io()?
+}
+
+/// Raw DTR write: sets or clears ONLY the DTR bit.
+/// Does NOT require identity validation. Does NOT touch RTS.
+///
+/// SAFETY: clears `identity_validated` BEFORE the write attempt. An
+/// attempted modem write may have uncertain hardware effect (e.g. trigger
+/// a reset), so any prior validation is stale after this point — even if
+/// the write itself fails. Read-only `get_modem_lines` does not clear.
+pub fn RomClient.set_dtr(mut c: RomClient, on: bool) -> ()
+    needs { std.os.Libc }
+    fails { FlasherError }
+{
+    c.identity_validated = false
+    c.transport.set_dtr_io(on)?
+}
+
+/// Raw RTS write: sets or clears ONLY the RTS bit.
+/// Does NOT require identity validation. Does NOT re-apply DTR — the
+/// logical-RTS DTR reapplication is the reset planner's responsibility.
+///
+/// SAFETY: clears `identity_validated` BEFORE the write attempt, matching
+/// `set_dtr`. An attempted RTS write may reset the chip.
+pub fn RomClient.set_rts(mut c: RomClient, on: bool) -> ()
+    needs { std.os.Libc }
+    fails { FlasherError }
+{
+    c.identity_validated = false
+    c.transport.set_rts_io(on)?
+}
+
+/// Fails with `IdentityNotValidated` when `get_security_info` has not yet
+/// succeeded on this client.
+priv fn RomClient.require_identity(c: RomClient) fails { FlasherError } {
+    if !c.identity_validated { fail .IdentityNotValidated }
+}
+
+/// Sends a SLIP-framed ROM request and reads the matching response.
+///
+/// Encodes the request packet, SLIP-frames it, writes it to the transport,
+/// then reads SLIP frames until one decodes as a valid response for `op`.
+/// Bounded: at most `ROM_CMD_MAX_FRAMES` frame reads (esptool uses 100).
+/// Wrong-op/short/wrong-direction frames are discarded and counted against
+/// the bound. Fails with `CommandExhausted { op, attempts }` when the bound
+/// is reached without a matching response.
+///
+/// `expected_data_len` is the number of response data bytes expected before
+/// the status bytes (0 when only the status matters). Status positioning
+/// follows esptool caller-expected semantics (see `rom_decode_response`).
+priv fn RomClient.command(mut c: RomClient, op: u8, data: [u8], checksum: u32, expected_data_len: u64) -> RomResponse
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    let pkt: Vec<u8> = rom_encode_request(op, data, checksum)?
+    if c.capture_enabled {
+        c.capture_frames.push(CapturedFrame { direction: .Request, payload: pkt.clone() })
+    }
+    let frame: Vec<u8> = slip_encode(pkt.view_of())
+    let written: u64 = c.transport.write_io(frame.view_of())?
+    if written < frame.len() {
+        fail .TransportShortWrite { requested: frame.len(), written: written }
+    }
+
+    let frames_read: u64 = 0u64
+    while frames_read < ROM_CMD_MAX_FRAMES {
+        let raw: Vec<u8> = c.reader.read_frame(mut c.transport)?
+        frames_read = frames_read + 1u64
+        if c.capture_enabled {
+            c.capture_frames.push(CapturedFrame { direction: .Response, payload: raw.clone() })
+        }
+        let decoded: Option<RomResponse> = try {
+            .Some(rom_decode_response(raw.view_of(), op, expected_data_len)?)
+        } catch {
+            FlasherError.PacketTooShort { .. } => .None,
+            FlasherError.PacketWrongOp { .. } => .None,
+            FlasherError.PacketWrongDirection { .. } => .None,
+            _ => ?,
+        }
+        if decoded is .Some(resp) {
+            c.last_header_consistent = resp.header_len == raw.len() - ROM_HEADER_SIZE
+            return resp
+        }
+    }
+    fail .CommandExhausted { op: op, attempts: frames_read }
+}
+
+/// Detailed SYNC response values. Esptool considers a stub detected when all
+/// responses have value zero; ROM-only flows can apply the stricter rule that
+/// every value must be nonzero (as in the approved C6 capture).
+@derive(Copy, Eq, Show)
+pub struct SyncReport {
+    pub responses: u64,
+    pub nonzero_values: u64,
+    pub zero_values: u64,
+    /// True when every response header Size equals the actual post-header
+    /// byte count. This checks Size truthfulness only; it does NOT enforce a
+    /// particular trailer length or distinguish ROM from stub by itself.
+    pub header_consistent: bool,
+}
+
+/// Returns true when every received sync value is zero (esptool's stub rule).
+pub fn SyncReport.stub_detected(report: SyncReport) -> bool {
+    report.responses > 0u64 && report.nonzero_values == 0u64
+}
+
+/// Sends SYNC and reads all 8 ROM sync responses.
+///
+/// The SYNC data is `07 07 12 20` followed by 32 x `0x55` (36 bytes).
+/// The ROM sends 8 identical responses; all must arrive.
+///
+/// Bounded at two levels:
+/// - Per attempt: at most `ROM_SYNC_MAX_FRAMES_PER_ATTEMPT` (16) total
+///   frames read (8 valid + 8 discard margin for wrong-op/stale frames).
+/// - Overall: at most `ROM_SYNC_MAX_ATTEMPTS` (4) full attempts.
+///
+/// A timeout on any read triggers a full retry. Returns the response count and
+/// zero/nonzero value counts for the successful attempt. Fails `SyncFailed`
+/// when all attempts are exhausted; the error reports the best-effort count,
+/// defined as the MAXIMUM responses received in any single attempt (not the
+/// sum across attempts, since each attempt re-sends the request and the ROM
+/// restarts its 8-response sequence).
+pub fn RomClient.sync_report(mut c: RomClient) -> SyncReport
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    let sync_data: Vec<u8> = Vec.new<u8>()
+    sync_data.push(0x07u8)
+    sync_data.push(0x07u8)
+    sync_data.push(0x12u8)
+    sync_data.push(0x20u8)
+    for _ in 0..32u64 {
+        sync_data.push(0x55u8)
+    }
+
+    let attempt: u64 = 0u64
+    let best_received: u64 = 0u64
+    while attempt < ROM_SYNC_MAX_ATTEMPTS {
+        let pkt: Vec<u8> = rom_encode_request(ROM_OP_SYNC, sync_data.view_of(), 0u32)?
+        if c.capture_enabled {
+            c.capture_frames.push(CapturedFrame { direction: .Request, payload: pkt.clone() })
+        }
+        let frame: Vec<u8> = slip_encode(pkt.view_of())
+        let written: u64 = c.transport.write_io(frame.view_of())?
+        if written < frame.len() {
+            fail .TransportShortWrite { requested: frame.len(), written: written }
+        }
+
+        let received: u64 = 0u64
+        let nonzero_values: u64 = 0u64
+        let zero_values: u64 = 0u64
+        let header_consistent: bool = true
+        let frames_read: u64 = 0u64
+        let timed_out: bool = false
+        while received < ROM_SYNC_RESPONSES
+            && frames_read < ROM_SYNC_MAX_FRAMES_PER_ATTEMPT
+            && !timed_out
+        {
+            let raw: Option<Vec<u8>> = try {
+                .Some(c.reader.read_frame(mut c.transport)?)
+            } catch {
+                FlasherError.SlipTimeout => .None,
+                _ => ?,
+            }
+            if raw is .None {
+                timed_out = true
+                continue
+            }
+            let .Some(raw_bytes) = raw else { continue }
+            frames_read = frames_read + 1u64
+            if c.capture_enabled {
+                c.capture_frames.push(CapturedFrame { direction: .Response, payload: raw_bytes.clone() })
+            }
+            let decoded: Option<RomResponse> = try {
+                .Some(rom_decode_response(raw_bytes.view_of(), ROM_OP_SYNC, 0u64)?)
+            } catch {
+                FlasherError.PacketTooShort { .. } => .None,
+                FlasherError.PacketWrongOp { .. } => .None,
+                FlasherError.PacketWrongDirection { .. } => .None,
+                _ => ?,
+            }
+            if decoded is .Some(resp) {
+                received = received + 1u64
+                if resp.value == 0u32 {
+                    zero_values = zero_values + 1u64
+                } else {
+                    nonzero_values = nonzero_values + 1u64
+                }
+                if resp.header_len != raw_bytes.len() - ROM_HEADER_SIZE {
+                    header_consistent = false
+                }
+            }
+        }
+        if received > best_received {
+            best_received = received
+        }
+        if received == ROM_SYNC_RESPONSES {
+            return SyncReport {
+                responses: received,
+                nonzero_values: nonzero_values,
+                zero_values: zero_values,
+                header_consistent: header_consistent,
+            }
+        }
+        attempt = attempt + 1u64
+    }
+    fail .SyncFailed { responses: best_received }
+}
+
+/// Sends SYNC and returns only the response count, preserving the original
+/// client API. Use `sync_report` when ROM/stub value evidence matters.
+pub fn RomClient.sync(mut c: RomClient) -> u64
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    let report: SyncReport = c.sync_report()?
+    report.responses
+}
+
+/// Reads a 32-bit register at `addr` via READ_REG (op 0x0A).
+///
+/// Returns the register value from the response header's value field.
+/// READ_REG is not gated behind identity validation (it is used for the
+/// eFuse cross-checks that identity validation itself may need).
+pub fn RomClient.read_reg(mut c: RomClient, addr: u32) -> u32
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(addr)
+    let resp: RomResponse = c.command(ROM_OP_READ_REG, data.view_of(), 0u32, 0u64)?
+    resp.value
+}
+
+/// Reads and validates the chip security info via GET_SECURITY_INFO (op 0x14).
+///
+/// Parses the 20-byte C6 response layout, then validates identity: chip_id
+/// must be 13 (ESP32-C6), neither secure-boot nor secure-download flags may
+/// be set, and flash_crypt_cnt must have an even population count. On
+/// success, latches `identity_validated` privately, enabling SPI_ATTACH,
+/// SPI_SET_PARAMS, FLASH_BEGIN, and FLASH_DATA.
+pub fn RomClient.get_security_info(mut c: RomClient) -> SecurityInfo
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    let resp: RomResponse = c.command(ROM_OP_GET_SECURITY_INFO, [], 0u32, ROM_SECURITY_INFO_C6_LEN)?
+    let info: SecurityInfo = security_info_parse(resp.data.view_of())?
+    security_info_validate_identity(info)?
+    c.identity_validated = true
+    info
+}
+
+/// Sends SPI_ATTACH (op 0x0D) to enable the default SPI flash pins.
+///
+/// Requires prior successful `get_security_info` (identity validation).
+///
+/// The ROM request data is: hspi_arg u32 LE (= 0 for default pins),
+/// is_legacy u8 (= 0), and 3 reserved u8 bytes.
+///
+/// C6 ROM requirement: SPI_ATTACH must be followed by SPI_SET_PARAMS before
+/// FLASH_BEGIN (see module documentation).
+pub fn RomClient.spi_attach(mut c: RomClient)
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    c.require_identity()?
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(0u32) // hspi_arg = 0 (default)
+    data.push(0u8) // is_legacy = 0
+    data.push(0u8) // reserved
+    data.push(0u8) // reserved
+    data.push(0u8) // reserved
+    let _ = c.command(ROM_OP_SPI_ATTACH, data.view_of(), 0u32, 0u64)?
+}
+
+/// Sends SPI_SET_PARAMS (op 0x0B) with the detected physical flash size.
+///
+/// Requires prior successful `get_security_info` (identity validation).
+/// C6 ROM requirement: must be called after SPI_ATTACH and before
+/// FLASH_BEGIN. The future high-level write flow must pass the DETECTED
+/// physical flash size (from flash_id / SFDP), not a hardcoded value.
+///
+/// Encodes six LE u32 words (esptool loader.py:1910-1935):
+///   fl_id=0, total_size, block_size=65536, sector_size=4096,
+///   page_size=256, status_mask=0xFFFF.
+///
+/// Fails `FlashRangeInvalid` when `total_size` is zero or exceeds the C6
+/// 16 MiB ROM window sanity bound.
+pub fn RomClient.spi_set_params(mut c: RomClient, total_size: u64)
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    c.require_identity()?
+    if total_size == 0u64 || total_size > ROM_C6_FLASH_WINDOW_SIZE {
+        fail .FlashRangeInvalid {
+            size: total_size,
+            offset: 0u64,
+            detail: "spi_set_params total_size outside 1..16MiB",
+        }
+    }
+    if total_size > 0xFFFF_FFFFu64 {
+        fail .FlashRangeInvalid {
+            size: total_size,
+            offset: 0u64,
+            detail: "spi_set_params total_size does not fit u32",
+        }
+    }
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(ROM_SPI_FL_ID)
+    data.push_u32_le(total_size.to_u32())
+    data.push_u32_le(ROM_SPI_BLOCK_SIZE)
+    data.push_u32_le(ROM_SPI_SECTOR_SIZE)
+    data.push_u32_le(ROM_SPI_PAGE_SIZE)
+    data.push_u32_le(ROM_SPI_STATUS_MASK)
+    let _ = c.command(ROM_OP_SPI_SET_PARAMS, data.view_of(), 0u32, 0u64)?
+}
+
+/// Sends FLASH_BEGIN (op 0x02) to start a flash download (performs erase).
+///
+/// Requires prior successful `get_security_info` (identity validation).
+///
+/// `size` MUST be the PREPARED logical image size: original input plus 4-byte
+/// 0xFF padding plus any sector-alignment prefix. `offset` MUST be the aligned-
+/// down base address after subtracting `requested_offset % 0x1000`. Passing the
+/// raw file length or unaligned requested offset would under-erase, miscount
+/// blocks, and verify the wrong MD5 range. Returns the number of 0x400 blocks.
+///
+/// Request data (20 bytes): erase_size u32, num_blocks u32,
+/// block_size u32 (= 0x400), offset u32, encrypted u32 (= 0).
+/// For the C6 ROM, erase_size equals the prepared size exactly
+/// (ESP32ROM.get_erase_size), with no sector rounding in this request.
+/// The high-level plan separately checks the sector-rounded erase range
+/// against detected physical flash; this primitive retains only its 16 MiB
+/// sanity bound and is NOT an approval boundary.
+///
+/// Range checks (no silent wrap):
+/// - `size` must be > 0 and fit u32.
+/// - `offset` must fit u32.
+/// - `offset + size` must not overflow u64 and must be <= the C6 16 MiB
+///   ROM flash window (sanity bound; detected physical flash size must be
+///   stricter in the later CLI/write flow).
+/// - `num_blocks` (ceil division) must fit u32.
+pub fn RomClient.flash_begin(mut c: RomClient, size: u64, offset: u64) -> u64
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    c.require_identity()?
+    if size == 0u64 {
+        fail .FlashRangeInvalid { size: size, offset: offset, detail: "size is zero" }
+    }
+    if size > 0xFFFF_FFFFu64 {
+        fail .FlashRangeInvalid { size: size, offset: offset, detail: "size does not fit u32" }
+    }
+    if offset > 0xFFFF_FFFFu64 {
+        fail .FlashRangeInvalid { size: size, offset: offset, detail: "offset does not fit u32" }
+    }
+    let end: u64 = offset + size
+    if end < offset {
+        fail .FlashRangeInvalid { size: size, offset: offset, detail: "offset+size overflows u64" }
+    }
+    if end > ROM_C6_FLASH_WINDOW_SIZE {
+        fail .FlashRangeInvalid {
+            size: size,
+            offset: offset,
+            detail: "offset+size exceeds C6 16MiB ROM window",
+        }
+    }
+    // Checked ceil division: (size + BLOCK - 1) / BLOCK, avoiding overflow.
+    let num_blocks: u64 = (size - 1u64) / ROM_FLASH_WRITE_SIZE + 1u64
+    if num_blocks > 0xFFFF_FFFFu64 {
+        fail .FlashRangeInvalid { size: size, offset: offset, detail: "num_blocks does not fit u32" }
+    }
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(size.to_u32()) // erase_size = size (C6 ROM)
+    data.push_u32_le(num_blocks.to_u32())
+    data.push_u32_le(ROM_FLASH_WRITE_SIZE.to_u32())
+    data.push_u32_le(offset.to_u32())
+    data.push_u32_le(0u32) // encrypted = false
+    let _ = c.command(ROM_OP_FLASH_BEGIN, data.view_of(), 0u32, 0u64)?
+    num_blocks
+}
+
+/// Sends one FLASH_DATA block (op 0x03), padding to the full ROM block size.
+///
+/// Requires prior successful `get_security_info` (identity validation).
+///
+/// The caller supplies an unpadded `chunk` of 1..=0x400 bytes. This function
+/// pads it to exactly `ROM_FLASH_WRITE_SIZE` (0x400) bytes with 0xFF, sends
+/// len=0x400 on the wire, and checksums the PADDED block. This mirrors
+/// esptool's full-block wire invariant: the ROM always receives complete
+/// 0x400-byte blocks.
+///
+/// Request data: len u32 (= 0x400), seq u32, 0 u32, 0 u32, then the padded
+/// 0x400-byte block. The request checksum is `rom_checksum(padded_block)`.
+///
+/// MD5 verification note: high-level MD5 verification must exclude this
+/// block padding and follow esptool's exact base_address/base_size range.
+/// The padded 0xFF bytes are NOT part of the logical image.
+///
+/// Retries up to `ROM_FLASH_DATA_MAX_ATTEMPTS` times on transient errors:
+/// status failures, timeouts, command exhaustion, and missing status bytes
+/// (truncated response). Local usage errors (`FlashChunkEmpty`,
+/// `FlashBlockTooLarge`, `IdentityNotValidated`) and disconnects
+/// (`TransportDisconnected`, `TransportShortWrite`) are fatal and propagate
+/// immediately. When retries are exhausted, the real last error is
+/// propagated rather than a fabricated one.
+///
+/// Fails `FlashChunkEmpty` for empty chunks, `FlashBlockTooLarge` for
+/// chunks > 0x400 bytes.
+pub fn RomClient.flash_data(mut c: RomClient, chunk: [u8], seq: u32)
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    c.require_identity()?
+    if chunk.len() == 0u64 { fail .FlashChunkEmpty }
+    if chunk.len() > ROM_FLASH_WRITE_SIZE {
+        fail .FlashBlockTooLarge { size: chunk.len(), max: ROM_FLASH_WRITE_SIZE }
+    }
+
+    // Pad to exactly 0x400 bytes with 0xFF (esptool full-block invariant).
+    let padded: Vec<u8> = Vec.with_capacity<u8>(ROM_FLASH_WRITE_SIZE)
+    for b in chunk {
+        padded.push(b)
+    }
+    if padded.len() < ROM_FLASH_WRITE_SIZE {
+        padded.resize_u8(ROM_FLASH_WRITE_SIZE, 0xFFu8)
+    }
+
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(ROM_FLASH_WRITE_SIZE.to_u32()) // len = 0x400 (padded)
+    data.push_u32_le(seq)
+    data.push_u32_le(0u32)
+    data.push_u32_le(0u32)
+    data.push_bytes(padded.view_of())
+    let chk: u32 = rom_checksum(padded.view_of()).to_u32()
+
+    let attempt: u64 = 0u64
+    let last_error: Option<FlasherError> = .None
+    while attempt < ROM_FLASH_DATA_MAX_ATTEMPTS {
+        let result: Option<RomResponse> = try {
+            .Some(c.command(ROM_OP_FLASH_DATA, data.view_of(), chk, 0u64)?)
+        } catch {
+            FlasherError.PacketStatusFailure { status, reason } => {
+                last_error = .Some(.PacketStatusFailure { status: status, reason: reason })
+                .None
+            }
+            FlasherError.SlipTimeout => {
+                last_error = .Some(.SlipTimeout)
+                .None
+            }
+            FlasherError.CommandExhausted { op, attempts } => {
+                last_error = .Some(.CommandExhausted { op: op, attempts: attempts })
+                .None
+            }
+            FlasherError.PacketMissingStatus { size } => {
+                last_error = .Some(.PacketMissingStatus { size: size })
+                .None
+            }
+            _ => ?,
+        }
+        if result is .Some(_) {
+            return
+        }
+        attempt = attempt + 1u64
+    }
+    // Propagate the real last error.
+    let .Some(err) = last_error else { fail .CommandExhausted { op: ROM_OP_FLASH_DATA, attempts: attempt } }
+    fail err
+}
+
+/// Sends SPI_FLASH_MD5 (op 0x13) and returns the ROM-reported MD5 as
+/// 32 lowercase ASCII-hex bytes (case-normalized).
+///
+/// Request data (16 bytes): addr u32, size u32, 0 u32, 0 u32.
+/// The ROM response data is 32 ASCII-hex characters followed by status bytes.
+/// Both uppercase and lowercase hex from the ROM are accepted and normalized
+/// to lowercase for later comparison.
+///
+/// The verify range is exactly `[base_address, base_address + base_size)` over
+/// the PREPARED logical image: aligned-down base and prepared length including
+/// sector prefix and 4-byte padding, but excluding FLASH_DATA wire-only tail
+/// padding. Never substitute the whole-file MD5 or the 0x400-padded wire size.
+/// ROM mode returns 32 ASCII-hex bytes; stub mode's 16 raw bytes are out of
+/// scope. C6 ROM flash operations require prior in-session SPI_ATTACH and
+/// SPI_SET_PARAMS. This read primitive is not identity-gated and is not an
+/// approval boundary; the fake-only high-level flow performs all live checks
+/// and compares the local prepared-image MD5 exactly once.
+pub fn RomClient.spi_flash_md5(mut c: RomClient, addr: u32, size: u32) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(addr)
+    data.push_u32_le(size)
+    data.push_u32_le(0u32)
+    data.push_u32_le(0u32)
+    let resp: RomResponse = c.command(ROM_OP_SPI_FLASH_MD5, data.view_of(), 0u32, ROM_MD5_RESPONSE_LEN)?
+    if resp.data.len() < ROM_MD5_RESPONSE_LEN {
+        fail .Md5NotAsciiHex { at: resp.data.len(), byte: 0u8 }
+    }
+    // Validate and normalize to lowercase.
+    let hex: [u8] = resp.data.view_of()[0..ROM_MD5_RESPONSE_LEN]
+    let _ = md5_hex_decode(hex)?
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..ROM_MD5_RESPONSE_LEN {
+        out.push(hex_lower(hex[i]))
+    }
+    out
+}
+
+// --- Test helpers ---
+
+/// Builds a SLIP-framed ROM response packet for the fake transport.
+///
+/// Per the Espressif C6 serial protocol doc, the response header `Size`
+/// field is the size of the Data field INCLUDING status/trailer bytes.
+/// The C6 ROM uses a 4-byte trailer (status, error, reserved, reserved);
+/// the stub uses 2 bytes (status, error). `trailer_len` selects which:
+/// pass 2 for stub-style or 4 for C6-ROM-style. The header size is set to
+/// `data.len() + trailer_len`.
+///
+/// `rom_decode_response` uses caller-expected positioning and accepts both
+/// trailer lengths, ignoring reserved bytes.
+priv fn build_response_frame(op: u8, value: u32, data: [u8], status: u8, reason: u8, trailer_len: u64) -> Vec<u8> {
+    let pkt: Vec<u8> = Vec.new<u8>()
+    pkt.push(ROM_DIR_RESPONSE)
+    pkt.push(op)
+    // Header Size includes the trailer bytes (Espressif C6 doc).
+    pkt.push_u16_le((data.len() + trailer_len).to_u16())
+    pkt.push_u32_le(value)
+    pkt.push_bytes(data)
+    pkt.push(status)
+    pkt.push(reason)
+    // Reserved trailer bytes (C6 ROM uses 2 extra; stub uses 0).
+    for _ in 2u64..trailer_len {
+        pkt.push(0u8)
+    }
+    slip_encode(pkt.view_of())
+}
+
+/// Builds a successful response frame with no data, stub-style 2-byte trailer.
+priv fn ok_frame(op: u8) -> Vec<u8> {
+    build_response_frame(op, 0u32, [], 0u8, 0u8, 2u64)
+}
+
+/// Builds a successful response frame with no data, C6-ROM-style 4-byte trailer.
+priv fn ok_frame_rom(op: u8) -> Vec<u8> {
+    build_response_frame(op, 0u32, [], 0u8, 0u8, 4u64)
+}
+
+/// Builds a successful response frame with data, stub-style 2-byte trailer.
+priv fn ok_data_frame(op: u8, value: u32, data: [u8]) -> Vec<u8> {
+    build_response_frame(op, value, data, 0u8, 0u8, 2u64)
+}
+
+/// Builds a successful response frame with data, C6-ROM-style 4-byte trailer.
+priv fn ok_data_frame_rom(op: u8, value: u32, data: [u8]) -> Vec<u8> {
+    build_response_frame(op, value, data, 0u8, 0u8, 4u64)
+}
+
+/// Queues 8 sync response frames on the fake transport.
+priv fn queue_sync_responses(mut t: Transport) {
+    for _ in 0..ROM_SYNC_RESPONSES {
+        t.queue_read(.Data { bytes: ok_frame(ROM_OP_SYNC) })
+    }
+}
+
+/// Builds a 20-byte C6 security info response data block.
+priv fn build_security_info_data(flags: u32, flash_crypt_cnt: u8, chip_id: u32, api_version: u32) -> Vec<u8> {
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(flags)
+    data.push(flash_crypt_cnt)
+    for _ in 0..7u64 {
+        data.push(0u8)
+    }
+    data.push_u32_le(chip_id)
+    data.push_u32_le(api_version)
+    data
+}
+
+/// Creates a client with a fake transport pre-loaded with 8 sync responses,
+/// then performs sync. Identity is NOT yet validated.
+priv fn synced_client() -> RomClient
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    let t: Transport = Transport.fake()
+    queue_sync_responses(mut t)
+    let c: RomClient = RomClient.new(move t)
+    let _ = c.sync()?
+    c
+}
+
+/// Creates a client that has completed sync AND identity validation.
+/// Use this for tests of SPI_ATTACH, SPI_SET_PARAMS, FLASH_BEGIN, FLASH_DATA.
+priv fn validated_client() -> RomClient
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    let c: RomClient = synced_client()?
+    let sec_data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
+    let _ = c.get_security_info()?
+    c
+}
+
+// --- Tests: security info parsing and validation ---
+
+test "security_info_parse golden vector C6" {
+    provide { std.os.Libc, std.sys.Host } {
+    let data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    assert info.flags == 0u32
+    assert info.flash_crypt_cnt == 0u8
+    assert info.chip_id == 13u32
+    assert info.api_version == 1u32
+    assert !SecurityInfo.secure_boot_enabled(info)
+    assert !SecurityInfo.secure_download_enabled(info)
+    }
+}
+
+test "security_info_parse reject too short" {
+    provide { std.os.Libc, std.sys.Host } {
+    let data: [u8; 12] = [0u8; 12]
+    let rejected: bool = try {
+        let _ = security_info_parse(data)?
+        false
+    } catch {
+        FlasherError.SecurityInfoTooShort { size: 12u64 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info_validate_identity accepts C6 with no flags" {
+    provide { std.os.Libc, std.sys.Host } {
+    let data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    security_info_validate_identity(info)?
+    }
+}
+
+test "security_info_validate_identity rejects wrong chip id" {
+    provide { std.os.Libc, std.sys.Host } {
+    let data: Vec<u8> = build_security_info_data(0u32, 0u8, 5u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let rejected: bool = try {
+        security_info_validate_identity(info)?
+        false
+    } catch {
+        FlasherError.WrongChipId { expected: 13u32, found: 5u32 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info_validate_identity rejects secure boot" {
+    provide { std.os.Libc, std.sys.Host } {
+    let data: Vec<u8> = build_security_info_data(SEC_FLAG_SECURE_BOOT_EN, 0u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let rejected: bool = try {
+        security_info_validate_identity(info)?
+        false
+    } catch {
+        FlasherError.SecureBootEnabled => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info_validate_identity rejects secure download" {
+    provide { std.os.Libc, std.sys.Host } {
+    let data: Vec<u8> = build_security_info_data(SEC_FLAG_SECURE_DOWNLOAD_ENABLE, 0u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let rejected: bool = try {
+        security_info_validate_identity(info)?
+        false
+    } catch {
+        FlasherError.SecureDownloadEnabled => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info_validate_identity rejects both secure flags" {
+    provide { std.os.Libc, std.sys.Host } {
+    let flags: u32 = SEC_FLAG_SECURE_BOOT_EN | SEC_FLAG_SECURE_DOWNLOAD_ENABLE
+    let data: Vec<u8> = build_security_info_data(flags, 0u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let rejected: bool = try {
+        security_info_validate_identity(info)?
+        false
+    } catch {
+        FlasherError.SecureBootEnabled => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info_validate_identity rejects flash_crypt_cnt=1 (popcount 1, odd)" {
+    provide { std.os.Libc, std.sys.Host } {
+    let data: Vec<u8> = build_security_info_data(0u32, 1u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let rejected: bool = try {
+        security_info_validate_identity(info)?
+        false
+    } catch {
+        FlasherError.FlashCryptCountOdd { count: 1u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info_validate_identity rejects flash_crypt_cnt=2 (popcount 1, odd)" {
+    provide { std.os.Libc, std.sys.Host } {
+    // cnt=2 = 0b00000010: one set bit => encryption enabled. Integer parity
+    // would incorrectly accept this; popcount parity correctly rejects.
+    let data: Vec<u8> = build_security_info_data(0u32, 2u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let rejected: bool = try {
+        security_info_validate_identity(info)?
+        false
+    } catch {
+        FlasherError.FlashCryptCountOdd { count: 2u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info_validate_identity accepts flash_crypt_cnt=3 (popcount 2, even)" {
+    provide { std.os.Libc, std.sys.Host } {
+    // cnt=3 = 0b00000011: two set bits => encryption disabled. Integer parity
+    // would incorrectly reject this; popcount parity correctly accepts.
+    let data: Vec<u8> = build_security_info_data(0u32, 3u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    security_info_validate_identity(info)?
+    }
+}
+
+test "security_info_validate_identity accepts flash_crypt_cnt=0 (popcount 0, even)" {
+    provide { std.os.Libc, std.sys.Host } {
+    let data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    security_info_validate_identity(info)?
+    }
+}
+
+test "security_info_validate_identity rejects flash_crypt_cnt=7 (popcount 3, odd)" {
+    provide { std.os.Libc, std.sys.Host } {
+    // cnt=7 = 0b00000111: three set bits => encryption enabled.
+    let data: Vec<u8> = build_security_info_data(0u32, 7u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let rejected: bool = try {
+        security_info_validate_identity(info)?
+        false
+    } catch {
+        FlasherError.FlashCryptCountOdd { count: 7u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info_validate_identity accepts flash_crypt_cnt=15 (popcount 4, even)" {
+    provide { std.os.Libc, std.sys.Host } {
+    // cnt=15 = 0b00001111: four set bits => encryption disabled.
+    let data: Vec<u8> = build_security_info_data(0u32, 15u8, 13u32, 1u32)
+    let info: SecurityInfo = security_info_parse(data.view_of())?
+    security_info_validate_identity(info)?
+    }
+}
+
+// --- Tests: MD5 hex handling ---
+
+test "md5_hex_decode golden vector" {
+    provide { std.os.Libc, std.sys.Host } {
+    let hex: [u8; 32] = [
+        0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+        0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+        0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+        0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+    ]
+    let digest: [u8; 16] = md5_hex_decode(hex)?
+    assert digest[0u64] == 0x01u8
+    assert digest[5u64] == 0xABu8
+    assert digest[15u64] == 0xEFu8
+    }
+}
+
+test "md5_hex_decode reject non-hex byte" {
+    provide { std.os.Libc, std.sys.Host } {
+    let hex: [u8; 32] = [0x30u8; 32]
+    let bad: [u8; 32] = hex
+    bad[5u64] = 0x47u8 // 'G' is not hex
+    let rejected: bool = try {
+        let _ = md5_hex_decode(bad)?
+        false
+    } catch {
+        FlasherError.Md5NotAsciiHex { at: 5u64, byte: 0x47u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "md5_hex_decode accepts uppercase" {
+    provide { std.os.Libc, std.sys.Host } {
+    let hex: [u8; 32] = [
+        0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+        0x38u8, 0x39u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8,
+        0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+        0x38u8, 0x39u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8,
+    ]
+    let digest: [u8; 16] = md5_hex_decode(hex)?
+    assert digest[5u64] == 0xABu8
+    }
+}
+
+test "md5_hex_encode round-trip" {
+    provide { std.os.Libc, std.sys.Host } {
+    let digest: [u8; 16] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8,
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8]
+    let hex: Vec<u8> = md5_hex_encode(digest)
+    assert hex.len() == 32u64
+    let decoded: [u8; 16] = md5_hex_decode(hex.view_of())?
+    for i in 0..16u64 {
+        assert decoded[i] == digest[i]
+    }
+    }
+}
+
+// --- Tests: sync ---
+
+test "client sync sends correct request and reads 8 responses" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    queue_sync_responses(mut t)
+    let c: RomClient = RomClient.new(move t)
+    let n: u64 = c.sync()?
+    assert n == 8u64
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    assert w.len() == 1u64
+    let written: [u8] = w[0u64].view_of()
+    assert written.len() == 46u64
+    assert written[0u64] == 0xC0u8
+    assert written[45u64] == 0xC0u8
+    let pkt: Vec<u8> = slip_decode_frame(written)?
+    assert pkt.len() == 44u64
+    assert pkt[0u64] == 0x00u8
+    assert pkt[1u64] == 0x08u8 // op = SYNC
+    assert pkt[2u64] == 0x24u8 // len = 36
+    assert pkt[8u64] == 0x07u8
+    assert pkt[11u64] == 0x20u8
+    assert pkt[12u64] == 0x55u8
+    assert pkt[43u64] == 0x55u8
+    }
+}
+
+test "client sync retries on timeout" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    t.queue_read(.Timeout)
+    queue_sync_responses(mut t)
+    let c: RomClient = RomClient.new(move t)
+    let n: u64 = c.sync()?
+    assert n == 8u64
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    assert w.len() == 2u64
+    }
+}
+
+test "client sync fails after max attempts" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    for _ in 0..ROM_SYNC_MAX_ATTEMPTS {
+        t.queue_read(.Timeout)
+    }
+    let c: RomClient = RomClient.new(move t)
+    let rejected: bool = try {
+        let _ = c.sync()?
+        false
+    } catch {
+        FlasherError.SyncFailed { responses: 0u64 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client sync failure reports best-effort max per-attempt count" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Attempt 1: 3 valid sync responses then timeout.
+    // Attempt 2: 5 valid sync responses then timeout.
+    // Attempts 3-4: immediate timeout.
+    // SyncFailed should report 5 (the maximum per-attempt count).
+    let t: Transport = Transport.fake()
+    // Attempt 1: 3 responses then timeout
+    for _ in 0..3u64 {
+        t.queue_read(.Data { bytes: ok_frame(ROM_OP_SYNC) })
+    }
+    t.queue_read(.Timeout)
+    // Attempt 2: 5 responses then timeout
+    for _ in 0..5u64 {
+        t.queue_read(.Data { bytes: ok_frame(ROM_OP_SYNC) })
+    }
+    t.queue_read(.Timeout)
+    // Attempts 3-4: immediate timeout
+    t.queue_read(.Timeout)
+    t.queue_read(.Timeout)
+    let c: RomClient = RomClient.new(move t)
+    let rejected: bool = try {
+        let _ = c.sync()?
+        false
+    } catch {
+        FlasherError.SyncFailed { responses: 5u64 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client sync caps wrong-op frames per attempt" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Flood with wrong-op valid SLIP frames; the per-attempt frame cap
+    // (16) must prevent an infinite loop. All attempts exhaust.
+    let t: Transport = Transport.fake()
+    for _ in 0..(ROM_SYNC_MAX_ATTEMPTS * ROM_SYNC_MAX_FRAMES_PER_ATTEMPT + 8u64) {
+        t.queue_read(.Data { bytes: ok_frame(ROM_OP_READ_REG) }) // wrong op
+    }
+    let c: RomClient = RomClient.new(move t)
+    let rejected: bool = try {
+        let _ = c.sync()?
+        false
+    } catch {
+        FlasherError.SyncFailed { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client sync tolerates some wrong-op frames within margin" {
+    provide { std.os.Libc, std.sys.Host } {
+    // 4 wrong-op frames + 8 valid sync responses = 12 frames, within the
+    // 16-frame per-attempt cap. Sync must succeed.
+    let t: Transport = Transport.fake()
+    for _ in 0..4u64 {
+        t.queue_read(.Data { bytes: ok_frame(ROM_OP_READ_REG) })
+    }
+    queue_sync_responses(mut t)
+    let c: RomClient = RomClient.new(move t)
+    let n: u64 = c.sync()?
+    assert n == 8u64
+    }
+}
+
+// --- Tests: identity gating (P5) ---
+
+test "client spi_attach fails before identity validation" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    assert !c.is_identity_validated()
+    let rejected: bool = try {
+        c.spi_attach()?
+        false
+    } catch {
+        FlasherError.IdentityNotValidated => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client spi_set_params fails before identity validation" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    let rejected: bool = try {
+        c.spi_set_params(0x800000u64)?
+        false
+    } catch {
+        FlasherError.IdentityNotValidated => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client flash_begin fails before identity validation" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    let rejected: bool = try {
+        let _ = c.flash_begin(0x1000u64, 0u64)?
+        false
+    } catch {
+        FlasherError.IdentityNotValidated => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client flash_data fails before identity validation" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    let rejected: bool = try {
+        c.flash_data([0x01u8, 0x02u8], 0u32)?
+        false
+    } catch {
+        FlasherError.IdentityNotValidated => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client get_security_info latches identity validation" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    assert !c.is_identity_validated()
+    let sec_data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
+    let info: SecurityInfo = c.get_security_info()?
+    assert info.chip_id == 13u32
+    assert c.is_identity_validated()
+    }
+}
+
+test "client get_security_info rejects flash_crypt_cnt=1 (odd popcount) and does not latch" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    let sec_data: Vec<u8> = build_security_info_data(0u32, 1u8, 13u32, 1u32)
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
+    let rejected: bool = try {
+        let _ = c.get_security_info()?
+        false
+    } catch {
+        FlasherError.FlashCryptCountOdd { count: 1u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+    assert !c.is_identity_validated()
+    }
+}
+
+test "client get_security_info rejects wrong chip id before flash" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    let sec_data: Vec<u8> = build_security_info_data(0u32, 0u8, 5u32, 1u32)
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
+    let rejected: bool = try {
+        let _ = c.get_security_info()?
+        false
+    } catch {
+        FlasherError.WrongChipId { expected: 13u32, found: 5u32 } => true,
+        _ => ?,
+    }
+    assert rejected
+    assert !c.is_identity_validated()
+    }
+}
+
+test "client get_security_info rejects secure boot before flash" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    let sec_data: Vec<u8> = build_security_info_data(SEC_FLAG_SECURE_BOOT_EN, 0u8, 13u32, 1u32)
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
+    let rejected: bool = try {
+        let _ = c.get_security_info()?
+        false
+    } catch {
+        FlasherError.SecureBootEnabled => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client get_security_info rejects secure download before flash" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    let sec_data: Vec<u8> = build_security_info_data(SEC_FLAG_SECURE_DOWNLOAD_ENABLE, 0u8, 13u32, 1u32)
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
+    let rejected: bool = try {
+        let _ = c.get_security_info()?
+        false
+    } catch {
+        FlasherError.SecureDownloadEnabled => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+// --- Tests: read_reg ---
+
+test "client read_reg sends correct request and parses value" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_READ_REG, 0x12345678u32, []) })
+    let val: u32 = c.read_reg(0x6000007Cu32)?
+    assert val == 0x12345678u32
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    let last: [u8] = w[w.len() - 1u64].view_of()
+    let pkt: Vec<u8> = slip_decode_frame(last)?
+    assert pkt[1u64] == 0x0Au8 // op = READ_REG
+    assert pkt[2u64] == 0x04u8 // len = 4
+    assert pkt[8u64] == 0x7Cu8
+    assert pkt[11u64] == 0x60u8
+    }
+}
+
+test "client read_reg works without identity validation" {
+    provide { std.os.Libc, std.sys.Host } {
+    // READ_REG is intentionally not gated: eFuse cross-checks need it.
+    let c: RomClient = synced_client()?
+    assert !c.is_identity_validated()
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_READ_REG, 0xDEADBEEFu32, []) })
+    let val: u32 = c.read_reg(0x600B0800u32)?
+    assert val == 0xDEADBEEFu32
+    }
+}
+
+// --- Tests: SPI_ATTACH ---
+
+test "client spi_attach sends correct request after validation" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_SPI_ATTACH) })
+    c.spi_attach()?
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    let last: [u8] = w[w.len() - 1u64].view_of()
+    let pkt: Vec<u8> = slip_decode_frame(last)?
+    assert pkt[1u64] == 0x0Du8 // op = SPI_ATTACH
+    assert pkt[2u64] == 0x08u8 // len = 8
+    assert pkt[8u64] == 0u8
+    assert pkt[12u64] == 0u8 // is_legacy
+    }
+}
+
+// --- Tests: SPI_SET_PARAMS ---
+
+test "client spi_set_params sends exact six-word request" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_SPI_SET_PARAMS) })
+    c.spi_set_params(0x800000u64)? // 8 MiB detected flash
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    let last: [u8] = w[w.len() - 1u64].view_of()
+    let pkt: Vec<u8> = slip_decode_frame(last)?
+    assert pkt[1u64] == 0x0Bu8 // op = SPI_SET_PARAMS
+    assert pkt[2u64] == 0x18u8 // len = 24 (6 x u32)
+    assert pkt[3u64] == 0x00u8
+    // Word 0: fl_id = 0
+    assert pkt[8u64] == 0u8 && pkt[9u64] == 0u8 && pkt[10u64] == 0u8 && pkt[11u64] == 0u8
+    // Word 1: total_size = 0x800000 LE
+    assert pkt[12u64] == 0x00u8 && pkt[13u64] == 0x00u8 && pkt[14u64] == 0x80u8 && pkt[15u64] == 0x00u8
+    // Word 2: block_size = 65536 = 0x10000 LE
+    assert pkt[16u64] == 0x00u8 && pkt[17u64] == 0x00u8 && pkt[18u64] == 0x01u8 && pkt[19u64] == 0x00u8
+    // Word 3: sector_size = 4096 = 0x1000 LE
+    assert pkt[20u64] == 0x00u8 && pkt[21u64] == 0x10u8 && pkt[22u64] == 0x00u8 && pkt[23u64] == 0x00u8
+    // Word 4: page_size = 256 = 0x100 LE
+    assert pkt[24u64] == 0x00u8 && pkt[25u64] == 0x01u8 && pkt[26u64] == 0x00u8 && pkt[27u64] == 0x00u8
+    // Word 5: status_mask = 0xFFFF LE
+    assert pkt[28u64] == 0xFFu8 && pkt[29u64] == 0xFFu8 && pkt[30u64] == 0x00u8 && pkt[31u64] == 0x00u8
+    }
+}
+
+test "client spi_set_params rejects zero total_size" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    let rejected: bool = try {
+        c.spi_set_params(0u64)?
+        false
+    } catch {
+        FlasherError.FlashRangeInvalid { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client spi_set_params rejects oversize total_size" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    let rejected: bool = try {
+        c.spi_set_params(0x1000_0001u64)? // 16 MiB + 1
+        false
+    } catch {
+        FlasherError.FlashRangeInvalid { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+// --- Tests: FLASH_BEGIN ---
+
+test "client flash_begin sends correct request and returns block count" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_BEGIN) })
+    let num_blocks: u64 = c.flash_begin(0x2000u64, 0u64)?
+    assert num_blocks == 8u64
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    let last: [u8] = w[w.len() - 1u64].view_of()
+    let pkt: Vec<u8> = slip_decode_frame(last)?
+    assert pkt[1u64] == 0x02u8 // op = FLASH_BEGIN
+    assert pkt[2u64] == 0x14u8 // len = 20
+    assert pkt[8u64] == 0x00u8 // erase_size = 0x2000
+    assert pkt[9u64] == 0x20u8
+    assert pkt[12u64] == 0x08u8 // num_blocks = 8
+    assert pkt[16u64] == 0x00u8 // block_size = 0x400
+    assert pkt[17u64] == 0x04u8
+    assert pkt[20u64] == 0x00u8 // offset = 0
+    assert pkt[24u64] == 0x00u8 // encrypted = 0
+    }
+}
+
+test "client flash_begin partial block rounds up" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_BEGIN) })
+    let num_blocks: u64 = c.flash_begin(0x401u64, 0u64)?
+    assert num_blocks == 2u64
+    }
+}
+
+test "client flash_begin exact block boundary" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_BEGIN) })
+    let num_blocks: u64 = c.flash_begin(0x400u64, 0u64)?
+    assert num_blocks == 1u64
+    }
+}
+
+test "client flash_begin rejects zero size" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    let rejected: bool = try {
+        let _ = c.flash_begin(0u64, 0u64)?
+        false
+    } catch {
+        FlasherError.FlashRangeInvalid { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client flash_begin rejects offset plus size beyond 16MiB window" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    let rejected: bool = try {
+        let _ = c.flash_begin(0x1000u64, 0xFFF001u64)?
+        false
+    } catch {
+        FlasherError.FlashRangeInvalid { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client flash_begin rejects size exceeding u32" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    let rejected: bool = try {
+        let _ = c.flash_begin(0x1_0000_0000u64, 0u64)?
+        false
+    } catch {
+        FlasherError.FlashRangeInvalid { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client flash_begin accepts offset at window edge" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_BEGIN) })
+    // offset = 16MiB - 0x400, size = 0x400: end = 16MiB exactly, allowed.
+    let num_blocks: u64 = c.flash_begin(0x400u64, 0xFF_FC00u64)?
+    assert num_blocks == 1u64
+    }
+}
+
+// --- Tests: FLASH_DATA (P3 padding) ---
+
+test "client flash_data pads short chunk to 0x400 with 0xFF" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_DATA) })
+    let chunk: [u8; 4] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+    c.flash_data(chunk, 0u32)?
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    let last: [u8] = w[w.len() - 1u64].view_of()
+    let pkt: Vec<u8> = slip_decode_frame(last)?
+    assert pkt[1u64] == 0x03u8 // op = FLASH_DATA
+    // data len = 16 (header) + 0x400 (padded block) = 0x410
+    assert pkt[2u64] == 0x10u8 // len Lo = 0x10
+    assert pkt[3u64] == 0x04u8 // len Hi = 0x04
+    // len field in data = 0x400
+    assert pkt[8u64] == 0x00u8
+    assert pkt[9u64] == 0x04u8
+    // seq = 0
+    assert pkt[12u64] == 0x00u8
+    // Block data starts at offset 24: first 4 bytes are the chunk
+    assert pkt[24u64] == 0xAAu8
+    assert pkt[25u64] == 0xBBu8
+    assert pkt[26u64] == 0xCCu8
+    assert pkt[27u64] == 0xDDu8
+    // Padding bytes are 0xFF
+    assert pkt[28u64] == 0xFFu8
+    assert pkt[24u64 + 0x400u64 - 1u64] == 0xFFu8
+    // Checksum is over the PADDED block
+    let padded: Vec<u8> = Vec.new<u8>()
+    padded.push_bytes(chunk)
+    while padded.len() < ROM_FLASH_WRITE_SIZE {
+        padded.push(0xFFu8)
+    }
+    let expected_chk: u8 = rom_checksum(padded.view_of())
+    assert pkt[4u64] == expected_chk
+    }
+}
+
+test "client flash_data exact full block needs no padding" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_DATA) })
+    let chunk: Vec<u8> = Vec.filled<u8>(0x400u64, 0x42u8)
+    c.flash_data(chunk.view_of(), 0u32)?
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    let last: [u8] = w[w.len() - 1u64].view_of()
+    let pkt: Vec<u8> = slip_decode_frame(last)?
+    // All 0x400 bytes are 0x42 (no padding added)
+    assert pkt[24u64] == 0x42u8
+    assert pkt[24u64 + 0x400u64 - 1u64] == 0x42u8
+    let expected_chk: u8 = rom_checksum(chunk.view_of())
+    assert pkt[4u64] == expected_chk
+    }
+}
+
+test "client flash_data short final block of 1 byte" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_DATA) })
+    c.flash_data([0x99u8], 5u32)?
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    let last: [u8] = w[w.len() - 1u64].view_of()
+    let pkt: Vec<u8> = slip_decode_frame(last)?
+    assert pkt[24u64] == 0x99u8 // the one real byte
+    assert pkt[25u64] == 0xFFu8 // padding starts immediately
+    assert pkt[12u64] == 0x05u8 // seq = 5
+    }
+}
+
+test "client flash_data rejects empty chunk" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    let rejected: bool = try {
+        c.flash_data([], 0u32)?
+        false
+    } catch {
+        FlasherError.FlashChunkEmpty => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client flash_data rejects oversize chunk" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    let big: Vec<u8> = Vec.filled<u8>(0x401u64, 0x41u8)
+    let rejected: bool = try {
+        c.flash_data(big.view_of(), 0u32)?
+        false
+    } catch {
+        FlasherError.FlashBlockTooLarge { size: 0x401u64, max: 0x400u64 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client flash_data sequence numbers increment" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_DATA) })
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_DATA) })
+    let block: [u8; 4] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+    c.flash_data(block, 0u32)?
+    c.flash_data(block, 1u32)?
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    let last: [u8] = w[w.len() - 1u64].view_of()
+    let pkt: Vec<u8> = slip_decode_frame(last)?
+    assert pkt[12u64] == 0x01u8 // seq = 1
+    }
+}
+
+test "client flash_data retries on failure status" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Data { bytes: build_response_frame(ROM_OP_FLASH_DATA, 0u32, [], 1u8, 5u8, 2u64) })
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_DATA) })
+    let block: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    c.flash_data(block, 0u32)?
+    }
+}
+
+test "client flash_data retries on timeout" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Timeout)
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_DATA) })
+    let block: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    c.flash_data(block, 0u32)?
+    }
+}
+
+test "client flash_data propagates real last error after retries exhausted" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    // All attempts fail with status failure (status=1, reason=5)
+    for _ in 0..ROM_FLASH_DATA_MAX_ATTEMPTS {
+        c.transport.queue_read(.Data { bytes: build_response_frame(ROM_OP_FLASH_DATA, 0u32, [], 1u8, 5u8, 2u64) })
+    }
+    let block: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let rejected: bool = try {
+        c.flash_data(block, 0u32)?
+        false
+    } catch {
+        FlasherError.PacketStatusFailure { status: 1u8, reason: 5u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client flash_data propagates timeout after retries exhausted" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    for _ in 0..ROM_FLASH_DATA_MAX_ATTEMPTS {
+        c.transport.queue_read(.Timeout)
+    }
+    let block: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let rejected: bool = try {
+        c.flash_data(block, 0u32)?
+        false
+    } catch {
+        FlasherError.SlipTimeout => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client flash_data retries on PacketMissingStatus" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    // First attempt: truncated response (header + partial data, no status).
+    // Build a raw frame with header claiming data but missing status bytes.
+    let truncated: Vec<u8> = Vec.new<u8>()
+    truncated.push(ROM_DIR_RESPONSE)
+    truncated.push(ROM_OP_FLASH_DATA)
+    truncated.push(0x04u8) // header len = 4
+    truncated.push(0x00u8)
+    truncated.push_u32_le(0u32)
+    truncated.push(0x00u8) // only 1 post-header byte, need 0+2=2 for status
+    let truncated_frame: Vec<u8> = slip_encode(truncated.view_of())
+    c.transport.queue_read(.Data { bytes: truncated_frame })
+    // Second attempt: success
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_FLASH_DATA) })
+    let block: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    c.flash_data(block, 0u32)?
+    }
+}
+
+test "client flash_data disconnect is fatal (no retry)" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    c.transport.queue_read(.Disconnect)
+    let block: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let rejected: bool = try {
+        c.flash_data(block, 0u32)?
+        false
+    } catch {
+        FlasherError.TransportDisconnected => true,
+        _ => ?,
+    }
+    assert rejected
+    // Only one write attempt: disconnect is fatal, not retried.
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    // validated_client does sync(1) + get_security_info(1) = 2 writes,
+    // plus 1 flash_data attempt = 3 total.
+    assert w.len() == 3u64
+    }
+}
+
+// --- Tests: SPI_FLASH_MD5 ---
+
+test "client spi_flash_md5 sends correct request and normalizes case" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    // Uppercase hex from ROM; client must normalize to lowercase.
+    let md5_hex: Vec<u8> = Vec.new<u8>()
+    md5_hex.push_bytes(std.bytes.of_str("0123456789ABCDEF0123456789ABCDEF").view_of())
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_SPI_FLASH_MD5, 0u32, md5_hex.view_of()) })
+    let md5: Vec<u8> = c.spi_flash_md5(0x1000u32, 0x400u32)?
+    assert md5.len() == 32u64
+    assert md5[0u64] == 0x30u8 // '0'
+    assert md5[10u64] == 0x61u8 // 'a' (normalized from 'A')
+    assert md5[15u64] == 0x66u8 // 'f' (normalized from 'F')
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    let last: [u8] = w[w.len() - 1u64].view_of()
+    let pkt: Vec<u8> = slip_decode_frame(last)?
+    assert pkt[1u64] == 0x13u8 // op = SPI_FLASH_MD5
+    assert pkt[2u64] == 0x10u8 // len = 16
+    assert pkt[8u64] == 0x00u8 // addr = 0x1000
+    assert pkt[9u64] == 0x10u8
+    assert pkt[12u64] == 0x00u8 // size = 0x400
+    assert pkt[13u64] == 0x04u8
+    }
+}
+
+test "client spi_flash_md5 rejects non-hex response" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    let bad: Vec<u8> = Vec.filled<u8>(32u64, 0xFFu8)
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_SPI_FLASH_MD5, 0u32, bad.view_of()) })
+    let rejected: bool = try {
+        let _ = c.spi_flash_md5(0u32, 0x400u32)?
+        false
+    } catch {
+        FlasherError.Md5NotAsciiHex { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+// --- Tests: command-level behavior ---
+
+test "client command skips stale wrong-op frames" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_SYNC) })
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_READ_REG, 0xDEADBEEFu32, []) })
+    let val: u32 = c.read_reg(0x6000007Cu32)?
+    assert val == 0xDEADBEEFu32
+    }
+}
+
+test "client command exhausted after max frames with wrong-op" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    // Flood with more wrong-op frames than ROM_CMD_MAX_FRAMES.
+    for _ in 0..(ROM_CMD_MAX_FRAMES + 10u64) {
+        c.transport.queue_read(.Data { bytes: ok_frame(ROM_OP_SYNC) })
+    }
+    let rejected: bool = try {
+        let _ = c.read_reg(0x6000007Cu32)?
+        false
+    } catch {
+        FlasherError.CommandExhausted { op: 0x0Au8, attempts: 100u64 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client command propagates disconnect" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    c.transport.queue_read(.Disconnect)
+    let rejected: bool = try {
+        let _ = c.read_reg(0x6000007Cu32)?
+        false
+    } catch {
+        FlasherError.TransportDisconnected => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "client command propagates short write" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    c.transport.queue_write(.Short { count: 2u64 })
+    let rejected: bool = try {
+        let _ = c.read_reg(0x6000007Cu32)?
+        false
+    } catch {
+        FlasherError.TransportShortWrite { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+// --- Tests: response trailer handling (C6 doc: Size includes trailer) ---
+
+test "client accepts C6 ROM 4-byte trailer response" {
+    provide { std.os.Libc, std.sys.Host } {
+    // C6 ROM uses final four bytes: status, error, reserved, reserved.
+    let c: RomClient = synced_client()?
+    c.transport.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_READ_REG, 0xCAFEBABEu32, []) })
+    let val: u32 = c.read_reg(0x6000007Cu32)?
+    assert val == 0xCAFEBABEu32
+    }
+}
+
+test "client accepts stub 2-byte trailer response" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_READ_REG, 0x12345678u32, []) })
+    let val: u32 = c.read_reg(0x6000007Cu32)?
+    assert val == 0x12345678u32
+    }
+}
+
+test "client security info with C6 ROM 4-byte trailer" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = synced_client()?
+    let sec_data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
+    c.transport.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
+    let info: SecurityInfo = c.get_security_info()?
+    assert info.chip_id == 13u32
+    assert c.is_identity_validated()
+    }
+}
+
+test "client md5 with C6 ROM 4-byte trailer" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: RomClient = validated_client()?
+    let md5_hex: Vec<u8> = Vec.new<u8>()
+    md5_hex.push_bytes(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())
+    c.transport.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_SPI_FLASH_MD5, 0u32, md5_hex.view_of()) })
+    let md5: Vec<u8> = c.spi_flash_md5(0u32, 0x800u32)?
+    assert md5.len() == 32u64
+    }
+}
+
+// --- Tests: full sequence ---
+
+test "client full C6 ROM write sequence" {
+    provide { std.os.Libc, std.sys.Host } {
+    // sync -> get_security_info -> spi_attach -> spi_set_params ->
+    // flash_begin -> flash_data x2 -> spi_flash_md5
+    //
+    // Logical image: 0x600 bytes (block0=0x400 full + block1=0x200 short
+    // final). On the wire, block1 is padded to 0x400 with 0xFF, so the ROM
+    // receives 0x800 bytes total. FLASH_BEGIN and SPI_FLASH_MD5 use the
+    // LOGICAL size (0x600), not the wire size (0x800): the 0x200 padding
+    // bytes are transport-level filler, not part of the image. This mirrors
+    // esptool, where flash_begin(size) and flash_md5sum(addr, size) use the
+    // unpadded image length and only FLASH_DATA pads on the wire.
+    let t: Transport = Transport.fake()
+    queue_sync_responses(mut t)
+    let c: RomClient = RomClient.new(move t)
+
+    // 1. Sync
+    let n: u64 = c.sync()?
+    assert n == 8u64
+    assert !c.is_identity_validated()
+
+    // 2. Security info (valid C6, no secure flags, flash_crypt_cnt=0)
+    let sec_data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
+    c.transport.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
+    let info: SecurityInfo = c.get_security_info()?
+    assert info.chip_id == 13u32
+    assert c.is_identity_validated()
+
+    // 3. SPI attach (required before SPI_SET_PARAMS on C6 ROM)
+    c.transport.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_SPI_ATTACH) })
+    c.spi_attach()?
+
+    // 4. SPI set params with detected 8 MiB flash (required before FLASH_BEGIN)
+    c.transport.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_SPI_SET_PARAMS) })
+    c.spi_set_params(0x800000u64)?
+
+    // 5. Flash begin with LOGICAL size 0x600 (not wire size 0x800).
+    //    num_blocks = ceil(0x600 / 0x400) = 2.
+    c.transport.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_FLASH_BEGIN) })
+    let num_blocks: u64 = c.flash_begin(0x600u64, 0u64)?
+    assert num_blocks == 2u64
+
+    // 6. Flash data block 0: full 0x400 logical bytes (no padding needed).
+    c.transport.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_FLASH_DATA) })
+    let block0: Vec<u8> = Vec.filled<u8>(0x400u64, 0xAAu8)
+    c.flash_data(block0.view_of(), 0u32)?
+
+    // 7. Flash data block 1: 0x200 logical bytes, padded to 0x400 on wire.
+    //    The 0x200 padding bytes are NOT part of the logical image.
+    c.transport.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_FLASH_DATA) })
+    let block1: Vec<u8> = Vec.filled<u8>(0x200u64, 0xBBu8)
+    c.flash_data(block1.view_of(), 1u32)?
+
+    // 8. SPI flash MD5 over the LOGICAL range [0, 0x600), excluding the
+    //    0x200 wire-padding bytes in block 1.
+    let md5_hex: Vec<u8> = Vec.new<u8>()
+    md5_hex.push_bytes(std.bytes.of_str("0123456789abcdef0123456789abcdef").view_of())
+    c.transport.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_SPI_FLASH_MD5, 0u32, md5_hex.view_of()) })
+    let md5: Vec<u8> = c.spi_flash_md5(0u32, 0x600u32)?
+    assert md5.len() == 32u64
+
+    // Write count: 1 sync + 1 security + 1 spi_attach + 1 spi_set_params
+    //   + 1 flash_begin + 2 flash_data + 1 md5 = 8 writes
+    let w: Vec<Vec<u8>> = c.transport.writes()
+    assert w.len() == 8u64
+    }
+}
+
+test "client boot log noise before sync response is skipped" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    let combined: Vec<u8> = Vec.new<u8>()
+    combined.push_bytes(std.bytes.of_str("ETS Jun  8 2016 00:22:57\r\n").view_of())
+    combined.push_bytes(std.bytes.of_str("rst:0x1 (POWERON_RESET),boot:0x13\r\n").view_of())
+    for _ in 0..ROM_SYNC_RESPONSES {
+        combined.push_bytes(ok_frame(ROM_OP_SYNC).view_of())
+    }
+    t.queue_read(.Data { bytes: combined })
+    let c: RomClient = RomClient.new(move t)
+    let n: u64 = c.sync()?
+    assert n == 8u64
+    }
+}
+
+// --- Capture logging tests ---
+
+test "capture disabled by default" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        let c: RomClient = RomClient.new(move t)
+        assert !c.is_capture_enabled()
+        let frames: Vec<CapturedFrame> = c.captured_frames()
+        assert frames.len() == 0u64
+    }
+}
+
+test "capture enable disable clear accessors" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        let c: RomClient = RomClient.new(move t)
+
+        c.enable_capture()
+        assert c.is_capture_enabled()
+
+        c.disable_capture()
+        assert !c.is_capture_enabled()
+
+        c.enable_capture()
+        c.clear_capture()
+        assert c.is_capture_enabled() // clear does not disable
+        let frames: Vec<CapturedFrame> = c.captured_frames()
+        assert frames.len() == 0u64
+    }
+}
+
+test "capture logs sync request and response payloads" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        queue_sync_responses(mut t)
+        let c: RomClient = RomClient.new(move t)
+        c.enable_capture()
+
+        let n: u64 = c.sync()?
+        assert n == 8u64
+
+        let frames: Vec<CapturedFrame> = c.captured_frames()
+        // 1 request + 8 responses = 9 frames.
+        assert frames.len() == 9u64
+
+        // First frame is the sync request.
+        match frames[0u64].direction {
+            .Request => {},
+            .Response => { assert false },
+        }
+        // Request payload is the ROM packet: direction(0) + op(0x08) + len + checksum + data.
+        let req: Vec<u8> = frames[0u64].payload
+        assert req.len() == 44u64 // 8 header + 36 data
+        assert req[0u64] == 0x00u8 // direction = request
+        assert req[1u64] == ROM_OP_SYNC
+
+        // Remaining 8 frames are sync responses.
+        for i in 1u64..9u64 {
+            match frames[i].direction {
+                .Response => {},
+                .Request => { assert false },
+            }
+            let resp: Vec<u8> = frames[i].payload
+            // Response: direction(1) + op(0x08) + len + val + status + reason
+            assert resp[0u64] == 0x01u8 // direction = response
+            assert resp[1u64] == ROM_OP_SYNC
+        }
+    }
+}
+
+test "capture logs wrong-op frames before discard" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        // Queue a wrong-op frame, then the correct READ_REG response.
+        t.queue_read(.Data { bytes: ok_frame(ROM_OP_SYNC) }) // wrong op (expecting READ_REG)
+        t.queue_read(.Data { bytes: ok_data_frame(ROM_OP_READ_REG, 0xDEADBEEFu32, []) })
+        let c: RomClient = RomClient.new(move t)
+        c.enable_capture()
+
+        let val: u32 = c.read_reg(0x6000007Cu32)?
+        assert val == 0xDEADBEEFu32
+
+        let frames: Vec<CapturedFrame> = c.captured_frames()
+        // 1 request + 2 responses (wrong-op + correct) = 3 frames.
+        assert frames.len() == 3u64
+
+        // Frame 0: READ_REG request.
+        match frames[0u64].direction {
+            .Request => {},
+            .Response => { assert false },
+        }
+        assert frames[0u64].payload[1u64] == ROM_OP_READ_REG
+
+        // Frame 1: wrong-op response (SYNC op, captured before discard).
+        match frames[1u64].direction {
+            .Response => {},
+            .Request => { assert false },
+        }
+        assert frames[1u64].payload[1u64] == ROM_OP_SYNC
+
+        // Frame 2: correct READ_REG response.
+        match frames[2u64].direction {
+            .Response => {},
+            .Request => { assert false },
+        }
+        assert frames[2u64].payload[1u64] == ROM_OP_READ_REG
+    }
+}
+
+test "capture disabled means no frames recorded" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        queue_sync_responses(mut t)
+        let c: RomClient = RomClient.new(move t)
+        // Capture NOT enabled.
+        let _ = c.sync()?
+        let frames: Vec<CapturedFrame> = c.captured_frames()
+        assert frames.len() == 0u64
+    }
+}
+
+test "capture clear removes previously recorded frames" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        queue_sync_responses(mut t)
+        let c: RomClient = RomClient.new(move t)
+        c.enable_capture()
+
+        let _ = c.sync()?
+        let frames: Vec<CapturedFrame> = c.captured_frames()
+        assert frames.len() == 9u64
+
+        c.clear_capture()
+        let frames2: Vec<CapturedFrame> = c.captured_frames()
+        assert frames2.len() == 0u64
+        assert c.is_capture_enabled() // still enabled after clear
+    }
+}
+
+test "capture logs get_security_info request and response" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        queue_sync_responses(mut t)
+        let c: RomClient = RomClient.new(move t)
+        let _ = c.sync()?
+
+        c.enable_capture()
+        c.clear_capture()
+
+        let sec_data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
+        c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
+        let info: SecurityInfo = c.get_security_info()?
+        assert info.chip_id == 13u32
+
+        let frames: Vec<CapturedFrame> = c.captured_frames()
+        // 1 request + 1 response = 2 frames.
+        assert frames.len() == 2u64
+        assert frames[0u64].payload[1u64] == ROM_OP_GET_SECURITY_INFO
+        assert frames[1u64].payload[1u64] == ROM_OP_GET_SECURITY_INFO
+    }
+}

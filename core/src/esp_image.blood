@@ -1,0 +1,1001 @@
+namespace blood_esp32_core
+
+// ESP32-C6 ESP-image parser/validator.
+//
+// Parses and validates the ESP image format used by the ESP32-C6 ROM
+// bootloader, as produced by esptool 5.7.0. This is a pure parser: it does
+// not load segments into memory, map flash cache, or execute anything.
+//
+// Format reference (verified against esptool 5.7.0 bin_image.py):
+//   Common header (8 bytes):
+//     magic u8 = 0xE9, segment_count u8, flash_mode u8, flash_size_freq u8,
+//     entrypoint u32 LE
+//   Extended header (16 bytes, offsets 8..24):
+//     wp_pin u8, 3 drive bytes, chip_id u16 LE (offset 12, must be 13 for C6),
+//     min_rev u8, min_rev_full u16 LE, max_rev_full u16 LE, 4 reserved bytes,
+//     append_digest u8 (offset 23, only 0 or 1)
+//   Segments start at offset 24. Each: addr u32 LE, size u32 LE, then size
+//     data bytes. Max 16 segments. Size must be a multiple of 4 and < 16 MiB.
+//   After the last segment at position pos, the checksum byte is at
+//     pos | 0x0f (the LAST byte of the current 16-byte block, NOT rounded up
+//     to the next boundary). The checksum starts at 0xEF and XORs every byte
+//     of every segment's DATA (including address-0 padding segments).
+//   If append_digest=1, the next 32 bytes are SHA-256 over image bytes
+//     [0..digest_offset), including header, segments, alignment padding, and
+//     the checksum byte.
+//   Trailing bytes after the consumed image are allowed (for example partition
+//     padding or unrelated existing flash contents). They are OUTSIDE the
+//     SHA-256 digest and therefore unauthenticated. We report their length and
+//     whether they are all 0xFF; non-0xFF trailing data is accepted and reported.
+//     This parser is a format/project validator, not a secure-boot or flash gate.
+
+pub const ESP_IMAGE_MAGIC: u8 = 0xE9u8
+pub const ESP_CHECKSUM_MAGIC: u8 = 0xEFu8
+pub const ESP_CHIP_ID_C6: u16 = 13u16
+pub const ESP_MAX_SEGMENTS: u64 = 16u64
+pub const ESP_MAX_SEGMENT_SIZE: u64 = 0x1000000u64 // 16 MiB
+pub const ESP_COMMON_HEADER_SIZE: u64 = 8u64
+pub const ESP_EXTENDED_HEADER_SIZE: u64 = 16u64
+pub const ESP_HEADER_SIZE: u64 = 24u64 // common + extended
+pub const ESP_SEGMENT_HEADER_SIZE: u64 = 8u64
+pub const ESP_SHA256_DIGEST_LEN: u64 = 32u64
+
+// ESP32-C6 flash cache-mapped virtual address ranges (from esptool targets/esp32c6.py).
+pub const ESP_IROM_START: u32 = 0x42000000u32
+pub const ESP_IROM_END: u32 = 0x42800000u32
+pub const ESP_DROM_START: u32 = 0x42800000u32
+pub const ESP_DROM_END: u32 = 0x43000000u32
+// C6 SRAM window for classification (0x40800000 + 512 KiB).
+pub const ESP_C6_RAM_START: u32 = 0x40800000u32
+pub const ESP_C6_RAM_END: u32 = 0x40880000u32
+
+/// Structural parse errors and validation failures for ESP images.
+@derive(Copy, Show)
+pub enum EspImageError {
+    /// File too small to contain the common + extended headers (24 bytes).
+    TooSmall,
+    /// Bad magic byte (not 0xE9).
+    BadMagic { found: u8 },
+    /// Segment count exceeds the maximum of 16.
+    TooManySegments { count: u8 },
+    /// Chip ID is not 13 (ESP32-C6).
+    BadChipId { found: u16 },
+    /// append_digest byte is not 0 or 1.
+    BadAppendDigest { found: u8 },
+    /// Segment header extends past end of data.
+    TruncatedSegmentHeader { index: u64 },
+    /// Segment data extends past end of data.
+    TruncatedSegmentData { index: u64 },
+    /// Segment size is not a multiple of 4.
+    SegmentSizeNotAligned { index: u64, size: u32 },
+    /// Segment size is >= 16 MiB.
+    SegmentSizeTooLarge { index: u64, size: u32 },
+    /// Checksum byte is beyond end of data.
+    MissingChecksum,
+    /// Digest (32 bytes) extends past end of data.
+    MissingDigest,
+    /// Stored checksum does not match computed XOR checksum.
+    ChecksumMismatch { stored: u8, computed: u8 },
+    /// Stored SHA-256 digest does not match computed digest.
+    DigestMismatch,
+    /// Entry point is not contained in any non-padding, nonempty segment.
+    EntryNotInSegment { entry: u32 },
+    /// Two non-padding, nonempty segments have overlapping virtual address ranges.
+    OverlappingSegments { first: u64, second: u64 },
+}
+
+/// Classification of a segment by its START load address.
+///
+/// IROM/DROM addresses are flash cache-mapped virtual addresses; the segment's
+/// file offset has no fixed relationship to its address. Classification does
+/// not prove that the complete range is loadable by the ROM: a range crossing
+/// a region boundary is still labeled by its start, and `Other` is not itself
+/// an error (for example, RTC memory has a different valid address window).
+@derive(Copy, Eq, Show)
+pub enum EspSegmentClass {
+    /// Address 0: padding segment, excluded from entry/overlap checks but
+    /// included in the checksum.
+    Padding,
+    /// Flash IROM cache-mapped: 0x42000000..0x427FFFFF.
+    Irom,
+    /// Flash DROM cache-mapped: 0x42800000..0x42FFFFFF.
+    Drom,
+    /// C6 SRAM: 0x40800000..0x4087FFFF.
+    Ram,
+    /// Any other address.
+    Other,
+}
+
+/// A parsed segment descriptor. Offsets are file offsets into the image.
+@derive(Copy, Show)
+pub struct EspSegment {
+    /// Segment index (0-based, in file order).
+    pub index: u64,
+    /// Load address (virtual address for flash-mapped segments).
+    pub addr: u32,
+    /// Data size in bytes.
+    pub size: u32,
+    /// File offset of the 8-byte segment header.
+    pub header_offset: u64,
+    /// File offset of the segment data (header_offset + 8).
+    pub data_offset: u64,
+    /// Address-based classification.
+    pub class: EspSegmentClass,
+}
+
+/// Result of parsing and validating an ESP image.
+///
+/// Returned only when all structural and validation checks pass. Fields
+/// `checksum_valid` and `digest_valid` document that validation succeeded;
+/// they are always true (or `.Some(true)`) on a successful return.
+pub struct EspImageInfo {
+    /// Entry point from the common header.
+    pub entry: u32,
+    /// Number of segments declared in the header.
+    pub segment_count: u8,
+    /// Flash mode byte.
+    pub flash_mode: u8,
+    /// Flash size/freq byte.
+    pub flash_size_freq: u8,
+    /// Chip ID from the extended header (must be 13 for C6).
+    pub chip_id: u16,
+    /// Legacy minimum revision byte from the extended header.
+    pub min_rev: u8,
+    /// Full minimum revision (major * 100 + minor), when used by esptool.
+    pub min_rev_full: u16,
+    /// Full maximum revision (major * 100 + minor), when used by esptool.
+    pub max_rev_full: u16,
+    /// Whether a SHA-256 digest follows the checksum.
+    pub append_digest: bool,
+    /// Parsed segment descriptors (bounded by 16).
+    pub segments: Vec<EspSegment>,
+    /// File offset of the checksum byte.
+    pub checksum_offset: u64,
+    /// Checksum byte stored in the image.
+    pub checksum_stored: u8,
+    /// Checksum computed over all segment data bytes.
+    pub checksum_computed: u8,
+    /// Always true on successful return (validation passed).
+    pub checksum_valid: bool,
+    /// File offset of the SHA-256 digest, or `.None` when absent.
+    pub digest_offset: Option<u64>,
+    /// Stored digest bytes, or `.None` when absent.
+    pub digest_stored: Option<[u8; 32]>,
+    /// Computed digest bytes, or `.None` when absent.
+    pub digest_computed: Option<[u8; 32]>,
+    /// `.Some(true)` when a digest was present and validated, `.None` when absent.
+    pub digest_valid: Option<bool>,
+    /// Total bytes consumed by the image (headers + segments + padding +
+    /// checksum + optional digest).
+    pub consumed_length: u64,
+    /// Number of trailing bytes after the consumed image.
+    pub trailing_length: u64,
+    /// Whether all trailing bytes are 0xFF (vacuously true when none).
+    pub trailing_all_ff: bool,
+    /// Index of the segment containing the entry point.
+    pub entry_segment_index: u64,
+}
+
+/// Reads a little-endian u16 at `offset`. Caller must ensure `offset + 2 <= data.len()`.
+priv fn read_u16_le_at(data: [u8], offset: u64) -> u16 {
+    data[offset].to_u16() | (data[offset + 1u64].to_u16() << 8u16)
+}
+
+/// Reads a little-endian u32 at `offset`. Caller must ensure `offset + 4 <= data.len()`.
+priv fn read_u32_le_at(data: [u8], offset: u64) -> u32 {
+    data[offset].to_u32()
+        | (data[offset + 1u64].to_u32() << 8u32)
+        | (data[offset + 2u64].to_u32() << 16u32)
+        | (data[offset + 3u64].to_u32() << 24u32)
+}
+
+/// Classifies a segment load address into an `EspSegmentClass`.
+priv fn classify_segment(addr: u32) -> EspSegmentClass {
+    if addr == 0u32 { return EspSegmentClass.Padding }
+    if addr >= ESP_IROM_START && addr < ESP_IROM_END { return EspSegmentClass.Irom }
+    if addr >= ESP_DROM_START && addr < ESP_DROM_END { return EspSegmentClass.Drom }
+    if addr >= ESP_C6_RAM_START && addr < ESP_C6_RAM_END { return EspSegmentClass.Ram }
+    EspSegmentClass.Other
+}
+
+/// Copies 32 bytes from `data` at `offset` into a fixed-size array.
+/// Caller must ensure `offset + 32 <= data.len()`.
+priv fn copy_digest_from(data: [u8], offset: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..ESP_SHA256_DIGEST_LEN {
+        out[i] = data[offset + i]
+    }
+    out
+}
+
+/// Parses and validates an ESP32-C6 ESP image.
+///
+/// Performs structural parsing (headers, segments, checksum, digest) and
+/// validation (magic, chip ID, segment count/size/alignment, checksum XOR,
+/// SHA-256 digest, entry containment, segment overlap). Returns detailed
+/// metadata on success; fails with a precise `EspImageError` on any problem.
+///
+/// This function does not load segments into memory, map flash cache, or
+/// execute code. It is a pure parser/validator. Entry containment and overlap
+/// checks are project validation rules, not a claim of esptool `verify()`
+/// parity or proof of ROM loadability. Trailing bytes are not authenticated.
+pub fn esp_image_parse(data: [u8]) -> EspImageInfo fails { EspImageError } {
+    let data_len: u64 = data.len()
+
+    // --- Common header (offsets 0..8) ---
+    if data_len < ESP_HEADER_SIZE { fail .TooSmall }
+
+    let magic: u8 = data[0u64]
+    if magic != ESP_IMAGE_MAGIC { fail .BadMagic { found: magic } }
+
+    let segment_count: u8 = data[1u64]
+    if segment_count.to_u64() > ESP_MAX_SEGMENTS {
+        fail .TooManySegments { count: segment_count }
+    }
+
+    let flash_mode: u8 = data[2u64]
+    let flash_size_freq: u8 = data[3u64]
+    let entry: u32 = read_u32_le_at(data, 4u64)
+
+    // --- Extended header (offsets 8..24) ---
+    // wp_pin at 8, drive bytes at 9..12 (skipped)
+    let chip_id: u16 = read_u16_le_at(data, 12u64)
+    if chip_id != ESP_CHIP_ID_C6 { fail .BadChipId { found: chip_id } }
+
+    let min_rev: u8 = data[14u64]
+    let min_rev_full: u16 = read_u16_le_at(data, 15u64)
+    let max_rev_full: u16 = read_u16_le_at(data, 17u64)
+    // reserved at 19..23 (skipped)
+    let append_digest_byte: u8 = data[23u64]
+    if append_digest_byte != 0u8 && append_digest_byte != 1u8 {
+        fail .BadAppendDigest { found: append_digest_byte }
+    }
+    let append_digest: bool = append_digest_byte == 1u8
+
+    // --- Segments (starting at offset 24) ---
+    let segments: Vec<EspSegment> = Vec.with_capacity<EspSegment>(ESP_MAX_SEGMENTS)
+    let pos: u64 = ESP_HEADER_SIZE
+
+    for i in 0..segment_count.to_u64() {
+        let header_offset: u64 = pos
+
+        if header_offset + ESP_SEGMENT_HEADER_SIZE > data_len {
+            fail .TruncatedSegmentHeader { index: i }
+        }
+
+        let addr: u32 = read_u32_le_at(data, header_offset)
+        let size: u32 = read_u32_le_at(data, header_offset + 4u64)
+
+        if size % 4u32 != 0u32 {
+            fail .SegmentSizeNotAligned { index: i, size: size }
+        }
+        if size.to_u64() >= ESP_MAX_SEGMENT_SIZE {
+            fail .SegmentSizeTooLarge { index: i, size: size }
+        }
+
+        let data_offset: u64 = header_offset + ESP_SEGMENT_HEADER_SIZE
+        let data_end: u64 = data_offset + size.to_u64()
+        if data_end > data_len {
+            fail .TruncatedSegmentData { index: i }
+        }
+
+        let class: EspSegmentClass = classify_segment(addr)
+
+        segments.push(EspSegment {
+            index: i,
+            addr: addr,
+            size: size,
+            header_offset: header_offset,
+            data_offset: data_offset,
+            class: class,
+        })
+
+        pos = data_end
+    }
+
+    // --- Checksum ---
+    // The checksum byte is at the LAST byte of the current 16-byte block:
+    // pos | 0x0f. This is NOT round-up-to-next-boundary.
+    let checksum_offset: u64 = pos | 0x0fu64
+    if checksum_offset >= data_len { fail .MissingChecksum }
+
+    let checksum_stored: u8 = data[checksum_offset]
+
+    // XOR every byte of every segment's DATA (including padding segments).
+    let checksum_computed: u8 = ESP_CHECKSUM_MAGIC
+    for seg in segments {
+        let seg_start: u64 = seg.data_offset
+        let seg_end: u64 = seg_start + seg.size.to_u64()
+        let seg_data: [u8] = data[seg_start..seg_end]
+        for b in seg_data {
+            checksum_computed = checksum_computed ^ b
+        }
+    }
+
+    if checksum_stored != checksum_computed {
+        fail .ChecksumMismatch { stored: checksum_stored, computed: checksum_computed }
+    }
+
+    // --- Digest (optional) ---
+    let digest_offset: Option<u64> = .None
+    let digest_stored: Option<[u8; 32]> = .None
+    let digest_computed: Option<[u8; 32]> = .None
+    let digest_valid: Option<bool> = .None
+    let consumed_length: u64 = checksum_offset + 1u64
+
+    if append_digest {
+        let d_off: u64 = checksum_offset + 1u64
+        let d_end: u64 = d_off + ESP_SHA256_DIGEST_LEN
+        if d_end > data_len { fail .MissingDigest }
+
+        let stored: [u8; 32] = copy_digest_from(data, d_off)
+        let computed: [u8; 32] = std.crypto.sha256(data[0..d_off])
+
+        let dig_ok: bool = true
+        for j in 0..ESP_SHA256_DIGEST_LEN {
+            if stored[j] != computed[j] { dig_ok = false }
+        }
+        if !dig_ok { fail .DigestMismatch }
+
+        digest_offset = .Some(d_off)
+        digest_stored = .Some(stored)
+        digest_computed = .Some(computed)
+        digest_valid = .Some(true)
+        consumed_length = d_end
+    }
+
+    // --- Trailing bytes ---
+    let trailing_length: u64 = if data_len > consumed_length {
+        data_len - consumed_length
+    } else {
+        0u64
+    }
+
+    let trailing_all_ff: bool = true
+    if trailing_length > 0u64 {
+        for k in consumed_length..data_len {
+            if data[k] != 0xFFu8 { trailing_all_ff = false }
+        }
+    }
+
+    // --- Entry validation ---
+    // Entry must be contained in a non-padding, nonempty segment.
+    let entry_u64: u64 = entry.to_u64()
+    let entry_found: bool = false
+    let entry_segment_index: u64 = 0u64
+
+    for seg in segments {
+        if seg.class == EspSegmentClass.Padding { continue }
+        if seg.size == 0u32 { continue }
+
+        let seg_start: u64 = seg.addr.to_u64()
+        let seg_end: u64 = seg_start + seg.size.to_u64()
+
+        if entry_u64 >= seg_start && entry_u64 < seg_end {
+            entry_found = true
+            entry_segment_index = seg.index
+        }
+    }
+
+    if !entry_found { fail .EntryNotInSegment { entry: entry } }
+
+    // --- Overlap detection ---
+    // Among non-padding, nonempty segments, order-independent.
+    for i in 0..segments.len() {
+        let a: EspSegment = segments[i]
+        if a.class == EspSegmentClass.Padding { continue }
+        if a.size == 0u32 { continue }
+
+        let a_start: u64 = a.addr.to_u64()
+        let a_end: u64 = a_start + a.size.to_u64()
+
+        for j in i + 1u64..segments.len() {
+            let b: EspSegment = segments[j]
+            if b.class == EspSegmentClass.Padding { continue }
+            if b.size == 0u32 { continue }
+
+            let b_start: u64 = b.addr.to_u64()
+            let b_end: u64 = b_start + b.size.to_u64()
+
+            if a_start < b_end && b_start < a_end {
+                fail .OverlappingSegments { first: a.index, second: b.index }
+            }
+        }
+    }
+
+    EspImageInfo {
+        entry: entry,
+        segment_count: segment_count,
+        flash_mode: flash_mode,
+        flash_size_freq: flash_size_freq,
+        chip_id: chip_id,
+        min_rev: min_rev,
+        min_rev_full: min_rev_full,
+        max_rev_full: max_rev_full,
+        append_digest: append_digest,
+        segments: segments,
+        checksum_offset: checksum_offset,
+        checksum_stored: checksum_stored,
+        checksum_computed: checksum_computed,
+        checksum_valid: true,
+        digest_offset: digest_offset,
+        digest_stored: digest_stored,
+        digest_computed: digest_computed,
+        digest_valid: digest_valid,
+        consumed_length: consumed_length,
+        trailing_length: trailing_length,
+        trailing_all_ff: trailing_all_ff,
+        entry_segment_index: entry_segment_index,
+    }
+}
+
+// --- Test fixtures ---
+
+/// A test segment description for building synthetic images.
+priv struct TestSeg {
+    addr: u32,
+    data: Vec<u8>,
+}
+
+/// Creates a test segment from an address and a byte slice.
+priv fn test_seg(addr: u32, data: [u8]) -> TestSeg {
+    let v: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    v.push_bytes(data)
+    TestSeg { addr: addr, data: v }
+}
+
+/// Builds a synthetic ESP image with the given segments, entry, and digest flag.
+/// Uses chip ID 13 (C6). Computes correct checksum and digest.
+priv fn build_image(entry: u32, segs: Vec<TestSeg>, append_digest: bool) -> Vec<u8> {
+    build_image_full(entry, segs, append_digest, ESP_CHIP_ID_C6, ESP_IMAGE_MAGIC)
+}
+
+/// Builds a synthetic ESP image with full control over header fields.
+priv fn build_image_full(entry: u32, segs: Vec<TestSeg>, append_digest: bool, chip_id: u16, magic: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(256u64)
+
+    // Common header (8 bytes)
+    out.push(magic)
+    out.push(segs.len().to_u8())
+    out.push(0u8) // flash_mode
+    out.push(0u8) // flash_size_freq
+    out.push_u32_le(entry)
+
+    // Extended header (16 bytes)
+    out.push(0xEEu8) // wp_pin
+    out.push(0u8) // clk_drv | q_drv
+    out.push(0u8) // d_drv | cs_drv
+    out.push(0u8) // hd_drv | wp_drv
+    out.push_u16_le(chip_id)
+    out.push(0u8) // min_rev
+    out.push_u16_le(0u16) // min_rev_full
+    out.push_u16_le(0u16) // max_rev_full
+    out.push(0u8) // reserved
+    out.push(0u8) // reserved
+    out.push(0u8) // reserved
+    out.push(0u8) // reserved
+    out.push(if append_digest { 1u8 } else { 0u8 }) // append_digest
+
+    // Segments
+    for seg in segs {
+        out.push_u32_le(seg.addr)
+        out.push_u32_le(seg.data.len().to_u32())
+        out.push_bytes(seg.data.view_of())
+    }
+
+    // Checksum: pad to pos | 0x0f, then write checksum byte
+    let pos: u64 = out.len()
+    let checksum_offset: u64 = pos | 0x0fu64
+    let pad_len: u64 = checksum_offset - pos
+    for _ in 0..pad_len {
+        out.push(0u8)
+    }
+
+    let checksum: u8 = ESP_CHECKSUM_MAGIC
+    for seg in segs {
+        for b in seg.data.view_of() {
+            checksum = checksum ^ b
+        }
+    }
+    out.push(checksum)
+
+    // Digest
+    if append_digest {
+        let digest: [u8; 32] = std.crypto.sha256(out.view_of())
+        out.push_bytes(digest)
+    }
+
+    out
+}
+
+/// Patches a little-endian u32 at `offset` in a Vec<u8>.
+priv fn patch_u32_at(mut data: Vec<u8>, offset: u64, value: u32) {
+    data[offset] = value.to_u8()
+    data[offset + 1u64] = (value >> 8u32).to_u8()
+    data[offset + 2u64] = (value >> 16u32).to_u8()
+    data[offset + 3u64] = (value >> 24u32).to_u8()
+}
+
+/// Patches a little-endian u16 at `offset` in a Vec<u8>.
+priv fn patch_u16_at(mut data: Vec<u8>, offset: u64, value: u16) {
+    data[offset] = value.to_u8()
+    data[offset + 1u64] = (value >> 8u16).to_u8()
+}
+
+// --- Tests ---
+
+test "esp_image valid minimal with digest" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, true)
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    assert info.entry == 0x40800000u32
+    assert info.segment_count == 1u8
+    assert info.chip_id == 13u16
+    assert info.append_digest
+    assert info.segments.len() == 1u64
+    assert info.segments[0u64].addr == 0x40800000u32
+    assert info.segments[0u64].size == 4u32
+    assert info.segments[0u64].class == EspSegmentClass.Ram
+    assert info.checksum_valid
+    assert info.digest_valid == .Some(true)
+    assert info.entry_segment_index == 0u64
+    assert info.trailing_length == 0u64
+    assert info.trailing_all_ff
+}
+
+test "esp_image valid minimal without digest" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    assert info.entry == 0x40800000u32
+    assert !info.append_digest
+    assert info.digest_offset is .None
+    assert info.digest_valid is .None
+    assert info.checksum_valid
+    assert info.entry_segment_index == 0u64
+}
+
+test "esp_image exposes all revision compatibility fields" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    img[14u64] = 2u8
+    patch_u16_at(mut img, 15u64, 200u16)
+    patch_u16_at(mut img, 17u64, 302u16)
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    assert info.min_rev == 2u8
+    assert info.min_rev_full == 200u16
+    assert info.max_rev_full == 302u16
+}
+
+test "esp_image checksum alignment pos mod 16 == 0" {
+    // size=16: pos = 24 + 8 + 16 = 48, 48 % 16 == 0, checksum at 48 | 0x0f = 63
+    let data: [u8; 16] = [0u8; 16]
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, data))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, true)
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    assert info.checksum_offset == 63u64
+    let .Some(d_off) = info.digest_offset else { assert false }
+    assert d_off == 64u64
+    assert info.consumed_length == 96u64
+}
+
+test "esp_image checksum alignment pos mod 16 != 0" {
+    // size=4: pos = 24 + 8 + 4 = 36, 36 % 16 == 4, checksum at 36 | 0x0f = 47
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, true)
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    assert info.checksum_offset == 47u64
+    let .Some(d_off) = info.digest_offset else { assert false }
+    assert d_off == 48u64
+    assert info.consumed_length == 80u64
+}
+
+test "esp_image reject bad magic" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image_full(0x40800000u32, segs, false, ESP_CHIP_ID_C6, 0xE8u8)
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.BadMagic { found: 0xE8u8 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject too small" {
+    let data: [u8; 10] = [0xE9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let rejected: bool = try {
+        let _ = esp_image_parse(data)?
+        false
+    } catch {
+        EspImageError.TooSmall => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject too many segments" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Patch segment_count to 17
+    img[1u64] = 17u8
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.TooManySegments { count: 17u8 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject wrong chip id" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image_full(0x40800000u32, segs, false, 5u16, ESP_IMAGE_MAGIC)
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.BadChipId { found: 5u16 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject bad append digest flag" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Patch append_digest byte (offset 23) to 2
+    img[23u64] = 2u8
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.BadAppendDigest { found: 2u8 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject truncated segment header" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Truncate to just past the extended header + 4 bytes (partial segment header)
+    let truncated: [u8] = img.view_of()[0..28u64]
+    let rejected: bool = try {
+        let _ = esp_image_parse(truncated)?
+        false
+    } catch {
+        EspImageError.TruncatedSegmentHeader { index: 0u64 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject truncated segment data" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Truncate mid-segment-data: header(24) + seg_header(8) + 4 data bytes = 36
+    let truncated: [u8] = img.view_of()[0..36u64]
+    let rejected: bool = try {
+        let _ = esp_image_parse(truncated)?
+        false
+    } catch {
+        EspImageError.TruncatedSegmentData { index: 0u64 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject unaligned segment size" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Patch segment size (at offset 24 + 4 = 28) to 3 (not multiple of 4)
+    patch_u32_at(mut img, 28u64, 3u32)
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.SegmentSizeNotAligned { index: 0u64, size: 3u32 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject segment size >= 16 MiB" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Patch segment size (at offset 28) to 0x1000000 (16 MiB)
+    patch_u32_at(mut img, 28u64, 0x1000000u32)
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.SegmentSizeTooLarge { index: 0u64, size: 0x1000000u32 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject missing checksum" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Truncate to exactly pos (end of segment data), so checksum byte is absent.
+    // pos = 24 + 8 + 4 = 36. checksum_offset = 36 | 0x0f = 47. Truncate to 36.
+    let truncated: [u8] = img.view_of()[0..36u64]
+    let rejected: bool = try {
+        let _ = esp_image_parse(truncated)?
+        false
+    } catch {
+        EspImageError.MissingChecksum => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject missing digest" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, true)
+    // Truncate after checksum but before full digest.
+    // checksum_offset = 47, digest_offset = 48, digest_end = 80. Truncate to 50.
+    let truncated: [u8] = img.view_of()[0..50u64]
+    let rejected: bool = try {
+        let _ = esp_image_parse(truncated)?
+        false
+    } catch {
+        EspImageError.MissingDigest => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject checksum mismatch" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Corrupt the checksum byte (at offset 47)
+    img[47u64] = 0x00u8
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.ChecksumMismatch { .. } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject digest mismatch" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, true)
+    // Corrupt one byte of the digest (digest starts at offset 48)
+    img[48u64] = img[48u64] ^ 0xFFu8
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.DigestMismatch => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject entry outside all segments" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    // Entry at 0x40801000 is outside [0x40800000, 0x40800004)
+    let img: Vec<u8> = build_image(0x40801000u32, segs, false)
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.EntryNotInSegment { entry: 0x40801000u32 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject overlapping segments first order" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0u8; 16]))
+    segs.push(test_seg(0x40800008u32, [0u8; 16]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.OverlappingSegments { first: 0u64, second: 1u64 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image reject overlapping segments reverse order" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800008u32, [0u8; 16]))
+    segs.push(test_seg(0x40800000u32, [0u8; 16]))
+    let img: Vec<u8> = build_image(0x40800008u32, segs, false)
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.OverlappingSegments { first: 0u64, second: 1u64 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image address-0 padding excluded from overlap but in checksum" {
+    // Segment 0: addr=0 (padding), size=0x1000 — covers [0, 0x1000)
+    // Segment 1: addr=0x800 (Other), size=0x100 — covers [0x800, 0x900), overlaps segment 0
+    // Since segment 0 is padding, no overlap error. Entry in segment 1.
+    let pad_data: [u8; 16] = [0x11u8; 16]
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0u32, pad_data))
+    segs.push(test_seg(0x800u32, [0x22u8, 0x23u8, 0x24u8, 0x25u8]))
+    let img: Vec<u8> = build_image(0x800u32, segs, false)
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    assert info.segments.len() == 2u64
+    assert info.segments[0u64].class == EspSegmentClass.Padding
+    assert info.segments[1u64].class == EspSegmentClass.Other
+    assert info.entry_segment_index == 1u64
+    // Checksum includes padding segment data: 0xEF ^ 0x11*16 ^ 0x22 ^ 0x23 ^ 0x24 ^ 0x25
+    // 0x11 XORed 16 times = 0x00 (even count), so checksum = 0xEF ^ 0x22 ^ 0x23 ^ 0x24 ^ 0x25
+    let expected: u8 = 0xEFu8 ^ 0x22u8 ^ 0x23u8 ^ 0x24u8 ^ 0x25u8
+    assert info.checksum_computed == expected
+    assert info.checksum_stored == expected
+}
+
+test "esp_image trailing bytes reported" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Append 8 trailing bytes (not all 0xFF)
+    img.push(0x00u8)
+    img.push(0xFFu8)
+    img.push(0x00u8)
+    img.push(0xFFu8)
+    img.push(0x00u8)
+    img.push(0xFFu8)
+    img.push(0x00u8)
+    img.push(0xFFu8)
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    assert info.trailing_length == 8u64
+    assert !info.trailing_all_ff
+}
+
+test "esp_image trailing all 0xFF reported" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Append 16 trailing 0xFF bytes
+    for _ in 0..16u64 {
+        img.push(0xFFu8)
+    }
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    assert info.trailing_length == 16u64
+    assert info.trailing_all_ff
+}
+
+test "esp_image no out-of-bounds on malicious size" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    // Patch size to 0xFFFFFFFC (aligned but huge) — must fail cleanly, not trap
+    patch_u32_at(mut img, 28u64, 0xFFFFFFFCu32)
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.SegmentSizeTooLarge { .. } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image no out-of-bounds on malicious count with tiny data" {
+    // Valid header claiming 16 segments but data ends immediately after
+    let img: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    img.push(0xE9u8) // magic
+    img.push(16u8) // segment_count = 16
+    img.push(0u8) // flash_mode
+    img.push(0u8) // flash_size_freq
+    img.push_u32_le(0x40800000u32) // entry
+    img.push(0xEEu8) // wp_pin
+    img.push(0u8)
+    img.push(0u8)
+    img.push(0u8)
+    img.push_u16_le(13u16) // chip_id
+    img.push(0u8) // min_rev
+    img.push_u16_le(0u16)
+    img.push_u16_le(0u16)
+    img.push(0u8)
+    img.push(0u8)
+    img.push(0u8)
+    img.push(0u8)
+    img.push(0u8) // append_digest = 0
+    // Now at offset 24, no segment data. First segment header read fails.
+    let rejected: bool = try {
+        let _ = esp_image_parse(img.view_of())?
+        false
+    } catch {
+        EspImageError.TruncatedSegmentHeader { index: 0u64 } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "esp_image segment classification" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0u32, [0u8; 4])) // Padding
+    segs.push(test_seg(0x42000020u32, [0u8; 4])) // Irom
+    segs.push(test_seg(0x42800020u32, [0u8; 4])) // Drom
+    segs.push(test_seg(0x40800000u32, [0u8; 4])) // Ram
+    segs.push(test_seg(0x50000000u32, [0u8; 4])) // Other
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    assert info.segments[0u64].class == EspSegmentClass.Padding
+    assert info.segments[1u64].class == EspSegmentClass.Irom
+    assert info.segments[2u64].class == EspSegmentClass.Drom
+    assert info.segments[3u64].class == EspSegmentClass.Ram
+    assert info.segments[4u64].class == EspSegmentClass.Other
+    assert info.entry_segment_index == 3u64
+}
+
+test "esp_image irom drom boundary classification" {
+    assert classify_segment(0x42000000u32) == EspSegmentClass.Irom
+    assert classify_segment(0x427FFFFCu32) == EspSegmentClass.Irom
+    assert classify_segment(0x42800000u32) == EspSegmentClass.Drom
+    assert classify_segment(0x42FFFFFCu32) == EspSegmentClass.Drom
+    assert classify_segment(0x43000000u32) == EspSegmentClass.Other
+    assert classify_segment(0x40800000u32) == EspSegmentClass.Ram
+    assert classify_segment(0x4087FFFcu32) == EspSegmentClass.Ram
+    assert classify_segment(0x40880000u32) == EspSegmentClass.Other
+    assert classify_segment(0u32) == EspSegmentClass.Padding
+}
+
+test "esp_image multiple segments valid" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    segs.push(test_seg(0x42000020u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    segs.push(test_seg(0x40800000u32, [0x05u8, 0x06u8, 0x07u8, 0x08u8]))
+    segs.push(test_seg(0x42800020u32, [0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, true)
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    assert info.segment_count == 3u8
+    assert info.segments.len() == 3u64
+    assert info.segments[0u64].class == EspSegmentClass.Irom
+    assert info.segments[1u64].class == EspSegmentClass.Ram
+    assert info.segments[2u64].class == EspSegmentClass.Drom
+    assert info.entry_segment_index == 1u64
+    assert info.checksum_valid
+    assert info.digest_valid == .Some(true)
+}
+
+test "esp_image zero-size segment excluded from entry and overlap" {
+    let segs: Vec<TestSeg> = Vec.new<TestSeg>()
+    let empty: [u8; 0] = []
+    segs.push(test_seg(0x40800000u32, empty)) // zero-size, same addr as seg 1
+    segs.push(test_seg(0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    let img: Vec<u8> = build_image(0x40800000u32, segs, false)
+    let info: EspImageInfo = esp_image_parse(img.view_of())?
+    // Zero-size segment at same address does not cause overlap
+    assert info.segments.len() == 2u64
+    assert info.entry_segment_index == 1u64
+}

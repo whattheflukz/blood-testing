@@ -1,0 +1,637 @@
+namespace blood_esp32_flasher
+
+// ESP32 ROM bootloader packet codec.
+//
+// Request header (8 bytes, struct "<BBHI"):
+//   direction u8 = 0x00, op u8, data_length u16 LE, checksum u32 LE
+//   followed by data_length bytes of command data.
+//
+// Response header (8 bytes, struct "<BBHI"):
+//   direction u8 = 0x01, op u8, data_length u16 LE, value u32 LE
+//   followed by response data, then a 4-byte C6 ROM trailer (status, reason,
+//   two reserved bytes). Some responses use a 2-byte stub-style trailer.
+//   The approved C6 capture established that this ROM instance's header Size
+//   includes the trailer; caller-expected status positioning handles both.
+//
+// Status positioning mirrors esptool 5.7.0 `check_command` (loader.py:672-702):
+// the header's `len_ret` field is RETAINED for diagnostics but NOT used to
+// position status bytes. Status sits at the caller-expected `resp_data_len`
+// offset within the post-header data, exactly as esptool positions it at
+// `data[resp_data_len : resp_data_len + 2]`. When the frame is shorter than
+// `resp_data_len + 2`, esptool falls back to checking the first 2 post-header
+// bytes as status for error reporting; we mirror that fallback.
+//
+// Checksum: XOR of every data byte, seeded with 0xEF (ESP_CHECKSUM_MAGIC).
+//
+// Protocol reference: esptool 5.7.0 loader.py `command()` / `check_command()`.
+// One approved C6 ROM instance is capture-validated in docs/CAPTURE.md; this
+// does not validate stub behavior, other revisions, or every possible response.
+
+/// Request direction byte (host to ROM).
+pub const ROM_DIR_REQUEST: u8 = 0x00u8
+/// Response direction byte (ROM to host).
+pub const ROM_DIR_RESPONSE: u8 = 0x01u8
+/// XOR checksum seed (ESP_CHECKSUM_MAGIC).
+pub const ROM_CHECKSUM_SEED: u8 = 0xEFu8
+/// Size of the fixed 8-byte packet header.
+pub const ROM_HEADER_SIZE: u64 = 8u64
+/// Number of status bytes after response data (ROM may add 2 reserved).
+pub const ROM_STATUS_BYTES: u64 = 2u64
+/// Maximum request data length (u16 header field).
+pub const ROM_MAX_REQUEST_DATA: u64 = 65535u64
+
+// --- ROM command opcodes (esptool 5.7.0 ESP_CMDS) ---
+
+pub const ROM_OP_FLASH_BEGIN: u8 = 0x02u8
+pub const ROM_OP_FLASH_DATA: u8 = 0x03u8
+pub const ROM_OP_FLASH_END: u8 = 0x04u8
+pub const ROM_OP_MEM_BEGIN: u8 = 0x05u8
+pub const ROM_OP_MEM_END: u8 = 0x06u8
+pub const ROM_OP_MEM_DATA: u8 = 0x07u8
+pub const ROM_OP_SYNC: u8 = 0x08u8
+pub const ROM_OP_WRITE_REG: u8 = 0x09u8
+pub const ROM_OP_READ_REG: u8 = 0x0Au8
+pub const ROM_OP_SPI_SET_PARAMS: u8 = 0x0Bu8
+pub const ROM_OP_SPI_ATTACH: u8 = 0x0Du8
+pub const ROM_OP_READ_FLASH_SLOW: u8 = 0x0Eu8
+pub const ROM_OP_CHANGE_BAUDRATE: u8 = 0x0Fu8
+pub const ROM_OP_FLASH_DEFL_BEGIN: u8 = 0x10u8
+pub const ROM_OP_FLASH_DEFL_DATA: u8 = 0x11u8
+pub const ROM_OP_FLASH_DEFL_END: u8 = 0x12u8
+pub const ROM_OP_SPI_FLASH_MD5: u8 = 0x13u8
+pub const ROM_OP_GET_SECURITY_INFO: u8 = 0x14u8
+
+/// ROM block size for flash writes (FLASH_WRITE_SIZE).
+pub const ROM_FLASH_WRITE_SIZE: u64 = 0x400u64
+/// ROM block size for RAM writes (ESP_RAM_BLOCK).
+pub const ROM_RAM_BLOCK: u64 = 0x1800u64
+/// Expected ESP32-C6 chip id from GET_SECURITY_INFO.
+pub const ROM_CHIP_ID_C6: u32 = 13u32
+/// C6 ROM flash window size: 16 MiB. The detected physical flash size must
+/// be stricter in the later CLI/write flow; this is only a sanity bound.
+pub const ROM_C6_FLASH_WINDOW_SIZE: u64 = 0x100_0000u64
+
+/// Computes the ROM XOR checksum over `data`, seeded with 0xEF.
+pub fn rom_checksum(data: [u8]) -> u8 {
+    let state: u8 = ROM_CHECKSUM_SEED
+    for b in data {
+        state = state ^ b
+    }
+    state
+}
+
+/// Encodes a ROM request packet: 8-byte header `<BBHI` followed by `data`.
+///
+/// The header is: direction=0x00, `op`, data length as u16 LE, `checksum`
+/// as u32 LE. The caller computes the checksum (usually `rom_checksum(data)`
+/// for commands that carry a data checksum, or 0 for commands that do not).
+///
+/// Fails with `RequestTooLarge` when `data` exceeds 65535 bytes (the u16
+/// header length field maximum); no silent truncation.
+pub fn rom_encode_request(op: u8, data: [u8], checksum: u32) -> Vec<u8> fails { FlasherError } {
+    if data.len() > ROM_MAX_REQUEST_DATA {
+        fail .RequestTooLarge { size: data.len(), max: ROM_MAX_REQUEST_DATA }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(ROM_HEADER_SIZE + data.len())
+    out.push(ROM_DIR_REQUEST)
+    out.push(op)
+    out.push_u16_le(data.len().to_u16())
+    out.push_u32_le(checksum)
+    out.push_bytes(data)
+    out
+}
+
+/// A parsed ROM response packet.
+pub struct RomResponse {
+    /// The op code echoed by the ROM.
+    pub op: u8,
+    /// The 32-bit value field from the response header.
+    pub value: u32,
+    /// Header-declared data length (len_ret). Retained for diagnostics and optional
+    /// header-Size/post-header-length consistency checks; NOT used to position
+    /// status bytes (esptool caller-expected semantics).
+    pub header_len: u64,
+    /// Response data bytes: exactly `expected_data_len` bytes copied from
+    /// after the 8-byte header.
+    pub data: Vec<u8>,
+    /// First status byte (0 = success), read at the caller-expected offset.
+    pub status: u8,
+    /// Second status byte (reason code when status != 0).
+    pub reason: u8,
+}
+
+/// Decodes and validates a ROM response packet using esptool 5.7.0
+/// caller-expected status positioning.
+///
+/// `raw` is the complete SLIP-decoded frame payload. `expected_op` is the
+/// request op that this response must match. `expected_data_len` is the
+/// number of response data bytes the caller expects; status bytes are read at
+/// offset `ROM_HEADER_SIZE + expected_data_len` within `raw`, matching
+/// esptool's `data[resp_data_len : resp_data_len + 2]`. The header's
+/// `len_ret` field is retained in `RomResponse.header_len` for diagnostics
+/// but is NOT used for positioning.
+///
+/// When the frame has fewer than `expected_data_len + 2` post-header bytes,
+/// the first 2 post-header bytes are checked as a fallback status (mirroring
+/// esptool's short-response error reporting): a non-zero first byte fails
+/// with `PacketStatusFailure`; otherwise `PacketMissingStatus` is raised.
+///
+/// Fails with:
+/// - `PacketTooShort` when fewer than 8 header bytes are present
+/// - `PacketWrongDirection` when the direction byte is not 0x01
+/// - `PacketWrongOp` when the response op does not match `expected_op`
+/// - `PacketStatusFailure` when the status byte (at the caller-expected
+///   offset, or the fallback offset) is non-zero
+/// - `PacketMissingStatus` when there are not enough bytes for the
+///   caller-expected data plus status, and the fallback status is zero
+pub fn rom_decode_response(raw: [u8], expected_op: u8, expected_data_len: u64) -> RomResponse fails { FlasherError } {
+    if raw.len() < ROM_HEADER_SIZE {
+        fail .PacketTooShort { size: raw.len() }
+    }
+
+    let direction: u8 = raw[0u64]
+    if direction != ROM_DIR_RESPONSE {
+        fail .PacketWrongDirection { found: direction }
+    }
+
+    let op: u8 = raw[1u64]
+    if op != expected_op {
+        fail .PacketWrongOp { expected: expected_op, found: op }
+    }
+
+    // Header len_ret: retained for diagnostics, NOT used for positioning.
+    let header_len: u64 = raw[2u64].to_u64() | (raw[3u64].to_u64() << 8u64)
+    let value: u32 = raw[4u64].to_u32()
+        | (raw[5u64].to_u32() << 8u32)
+        | (raw[6u64].to_u32() << 16u32)
+        | (raw[7u64].to_u32() << 24u32)
+
+    // Bytes available after the 8-byte header.
+    let available: u64 = raw.len() - ROM_HEADER_SIZE
+
+    // esptool check_command semantics: status is at data[resp_data_len],
+    // where `data` is everything after the 8-byte header.
+    let status_offset: u64 = ROM_HEADER_SIZE + expected_data_len
+
+    if available < expected_data_len + ROM_STATUS_BYTES {
+        // Short response: esptool checks the first 2 post-header bytes as
+        // status for error reporting before giving up.
+        if available >= ROM_STATUS_BYTES && raw[ROM_HEADER_SIZE] != 0u8 {
+            fail .PacketStatusFailure {
+                status: raw[ROM_HEADER_SIZE],
+                reason: raw[ROM_HEADER_SIZE + 1u64],
+            }
+        }
+        fail .PacketMissingStatus { size: raw.len() }
+    }
+
+    let status: u8 = raw[status_offset]
+    let reason: u8 = raw[status_offset + 1u64]
+
+    if status != 0u8 {
+        fail .PacketStatusFailure { status: status, reason: reason }
+    }
+
+    // Response data: exactly `expected_data_len` bytes after the header.
+    let data: Vec<u8> = Vec.new<u8>()
+    for i in 0..expected_data_len {
+        data.push(raw[ROM_HEADER_SIZE + i])
+    }
+
+    RomResponse {
+        op: op,
+        value: value,
+        header_len: header_len,
+        data: data,
+        status: status,
+        reason: reason,
+    }
+}
+
+// --- Tests ---
+
+test "rom_checksum empty data" {
+    assert rom_checksum([]) == 0xEFu8
+}
+
+test "rom_checksum golden vector" {
+    // 0xEF ^ 0x01 ^ 0x02 ^ 0x03 = 0xEF ^ 0x00 = 0xEF (01^02^03 = 0x00)
+    assert rom_checksum([0x01u8, 0x02u8, 0x03u8]) == 0xEFu8
+}
+
+test "rom_checksum golden vector 2" {
+    // 0xEF ^ 0xFF = 0x10
+    assert rom_checksum([0xFFu8]) == 0x10u8
+}
+
+test "rom_checksum golden vector 3" {
+    // 0xEF ^ 0x55 = 0xBA; 32 times 0x55: even count cancels out
+    let data: Vec<u8> = Vec.filled<u8>(32u64, 0x55u8)
+    assert rom_checksum(data.view_of()) == 0xEFu8
+}
+
+test "rom_checksum sync data golden vector" {
+    // SYNC data: 07 07 12 20 + 32 x 0x55
+    // 0xEF ^ 0x07 ^ 0x07 ^ 0x12 ^ 0x20 ^ (0x55 x 32)
+    // 0x07 ^ 0x07 = 0x00; 0x55 x 32 (even) = 0x00
+    // = 0xEF ^ 0x12 ^ 0x20 = 0xEF ^ 0x32 = 0xDD
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push(0x07u8)
+    data.push(0x07u8)
+    data.push(0x12u8)
+    data.push(0x20u8)
+    for _ in 0..32u64 {
+        data.push(0x55u8)
+    }
+    assert rom_checksum(data.view_of()) == 0xDDu8
+}
+
+test "rom_encode_request golden vector sync" {
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push(0x07u8)
+    data.push(0x07u8)
+    data.push(0x12u8)
+    data.push(0x20u8)
+    for _ in 0..32u64 {
+        data.push(0x55u8)
+    }
+    let pkt: Vec<u8> = rom_encode_request(ROM_OP_SYNC, data.view_of(), 0u32)?
+    assert pkt.len() == 44u64
+    assert pkt[0u64] == 0x00u8 // direction
+    assert pkt[1u64] == 0x08u8 // op = SYNC
+    assert pkt[2u64] == 0x24u8 // len Lo = 36
+    assert pkt[3u64] == 0x00u8 // len Hi
+    assert pkt[4u64] == 0x00u8 // checksum byte 0
+    assert pkt[5u64] == 0x00u8
+    assert pkt[6u64] == 0x00u8
+    assert pkt[7u64] == 0x00u8
+    assert pkt[8u64] == 0x07u8 // first data byte
+    assert pkt[43u64] == 0x55u8 // last data byte
+}
+
+test "rom_encode_request golden vector read_reg" {
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(0x6000007Cu32)
+    let pkt: Vec<u8> = rom_encode_request(ROM_OP_READ_REG, data.view_of(), 0u32)?
+    assert pkt.len() == 12u64
+    assert pkt[0u64] == 0x00u8
+    assert pkt[1u64] == 0x0Au8
+    assert pkt[2u64] == 0x04u8 // len = 4
+    assert pkt[3u64] == 0x00u8
+    assert pkt[8u64] == 0x7Cu8 // addr byte 0
+    assert pkt[11u64] == 0x60u8 // addr byte 3
+}
+
+test "rom_encode_request golden vector flash_begin" {
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(0x1000u32) // erase_size
+    data.push_u32_le(4u32) // num_blocks
+    data.push_u32_le(0x400u32) // block_size = FLASH_WRITE_SIZE
+    data.push_u32_le(0u32) // offset
+    data.push_u32_le(0u32) // encrypted = false
+    let pkt: Vec<u8> = rom_encode_request(ROM_OP_FLASH_BEGIN, data.view_of(), 0u32)?
+    assert pkt.len() == 28u64
+    assert pkt[0u64] == 0x00u8
+    assert pkt[1u64] == 0x02u8
+    assert pkt[2u64] == 0x14u8 // len = 20
+    assert pkt[8u64] == 0x00u8
+    assert pkt[9u64] == 0x10u8
+    assert pkt[12u64] == 0x04u8
+    assert pkt[16u64] == 0x00u8
+    assert pkt[17u64] == 0x04u8
+}
+
+test "rom_encode_request golden vector flash_data" {
+    let block: [u8; 4] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(4u32) // len
+    data.push_u32_le(0u32) // seq
+    data.push_u32_le(0u32) // reserved
+    data.push_u32_le(0u32) // reserved
+    data.push_bytes(block)
+    let chk: u32 = rom_checksum(block).to_u32()
+    let pkt: Vec<u8> = rom_encode_request(ROM_OP_FLASH_DATA, data.view_of(), chk)?
+    assert pkt.len() == 8u64 + 16u64 + 4u64
+    assert pkt[0u64] == 0x00u8
+    assert pkt[1u64] == 0x03u8
+    assert pkt[2u64] == 0x14u8 // len = 20
+    let expected_chk: u8 = 0xEFu8 ^ 0xAAu8 ^ 0xBBu8 ^ 0xCCu8 ^ 0xDDu8
+    assert pkt[4u64] == expected_chk
+    assert pkt[24u64] == 0xAAu8
+    assert pkt[27u64] == 0xDDu8
+}
+
+test "rom_encode_request golden vector spi_attach" {
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(0u32) // hspi_arg = 0 (default SPI pins)
+    data.push(0u8) // is_legacy = 0
+    data.push(0u8)
+    data.push(0u8)
+    data.push(0u8)
+    let pkt: Vec<u8> = rom_encode_request(ROM_OP_SPI_ATTACH, data.view_of(), 0u32)?
+    assert pkt.len() == 16u64
+    assert pkt[1u64] == 0x0Du8
+    assert pkt[2u64] == 0x08u8 // len = 8
+}
+
+test "rom_encode_request golden vector spi_flash_md5" {
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(0x1000u32) // addr
+    data.push_u32_le(0x400u32) // size
+    data.push_u32_le(0u32)
+    data.push_u32_le(0u32)
+    let pkt: Vec<u8> = rom_encode_request(ROM_OP_SPI_FLASH_MD5, data.view_of(), 0u32)?
+    assert pkt.len() == 24u64
+    assert pkt[1u64] == 0x13u8
+    assert pkt[2u64] == 0x10u8 // len = 16
+}
+
+test "rom_encode_request golden vector get_security_info" {
+    let pkt: Vec<u8> = rom_encode_request(ROM_OP_GET_SECURITY_INFO, [], 0u32)?
+    assert pkt.len() == 8u64
+    assert pkt[1u64] == 0x14u8
+    assert pkt[2u64] == 0x00u8 // len = 0
+}
+
+test "rom_encode_request rejects oversize data" {
+    let big: Vec<u8> = Vec.filled<u8>(65536u64, 0x41u8)
+    let rejected: bool = try {
+        let _ = rom_encode_request(ROM_OP_FLASH_DATA, big.view_of(), 0u32)?
+        false
+    } catch {
+        FlasherError.RequestTooLarge { size: 65536u64, max: 65535u64 } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "rom_encode_request accepts exactly 65535 bytes" {
+    let max_data: Vec<u8> = Vec.filled<u8>(65535u64, 0x41u8)
+    let pkt: Vec<u8> = rom_encode_request(ROM_OP_FLASH_DATA, max_data.view_of(), 0u32)?
+    assert pkt.len() == 8u64 + 65535u64
+    assert pkt[2u64] == 0xFFu8 // len Lo = 0xFF
+    assert pkt[3u64] == 0xFFu8 // len Hi = 0xFF
+}
+
+test "rom_decode_response golden vector success no data" {
+    // Response: 01 08 00 00 00 00 00 00 <status=00> <reason=00>
+    let raw: [u8; 10] = [
+        0x01u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8,
+    ]
+    let resp: RomResponse = rom_decode_response(raw, ROM_OP_SYNC, 0u64)?
+    assert resp.op == ROM_OP_SYNC
+    assert resp.value == 0u32
+    assert resp.header_len == 0u64
+    assert resp.data.len() == 0u64
+    assert resp.status == 0u8
+    assert resp.reason == 0u8
+}
+
+test "rom_decode_response golden vector read_reg" {
+    // READ_REG: register value is in the header `val` field.
+    // expected_data_len=0, so status is at offset 8 (immediately after header).
+    // Header len_ret=4 per C6 doc (Size includes 4-byte trailer: status+error+2 reserved).
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0x01u8) // direction
+    raw.push(0x0Au8) // op = READ_REG
+    raw.push(0x04u8) // header len_ret = 4 (Size includes trailer, per C6 doc)
+    raw.push(0x00u8)
+    raw.push_u32_le(0x12345678u32) // value = register value
+    raw.push(0x00u8) // status at offset 8 (expected_data_len=0)
+    raw.push(0x00u8) // reason at offset 9
+    raw.push(0x00u8) // reserved (C6 ROM 4-byte trailer)
+    raw.push(0x00u8) // reserved
+    let resp: RomResponse = rom_decode_response(raw.view_of(), ROM_OP_READ_REG, 0u64)?
+    assert resp.op == ROM_OP_READ_REG
+    assert resp.value == 0x12345678u32
+    assert resp.header_len == 4u64 // retained from header
+    assert resp.data.len() == 0u64 // expected_data_len=0
+    assert resp.status == 0u8
+}
+
+test "rom_decode_response caller-expected data len positions status" {
+    // expected_data_len=4: status must be at offset 8+4=12, NOT at header len.
+    // Header len_ret=2 (deliberately different from expected 4).
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0x01u8)
+    raw.push(0x14u8) // GET_SECURITY_INFO
+    raw.push(0x02u8) // header len_ret = 2 (deliberately wrong)
+    raw.push(0x00u8)
+    raw.push_u32_le(0u32) // value
+    raw.push(0xAAu8) // data[0]
+    raw.push(0xBBu8) // data[1]
+    raw.push(0xCCu8) // data[2]
+    raw.push(0xDDu8) // data[3]
+    raw.push(0x00u8) // status at offset 12 (8 + expected_data_len=4)
+    raw.push(0x00u8) // reason at offset 13
+    let resp: RomResponse = rom_decode_response(raw.view_of(), ROM_OP_GET_SECURITY_INFO, 4u64)?
+    assert resp.header_len == 2u64 // retained, not used for positioning
+    assert resp.data.len() == 4u64
+    assert resp.data[0u64] == 0xAAu8
+    assert resp.data[3u64] == 0xDDu8
+    assert resp.status == 0u8
+}
+
+test "rom_decode_response header len differs from expected - status still at expected" {
+    // Header len_ret=10 but caller expects 2 data bytes.
+    // Status must be at offset 8+2=10, not at offset 8+10=18.
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0x01u8)
+    raw.push(0x13u8) // SPI_FLASH_MD5
+    raw.push(0x0Au8) // header len_ret = 10 (deliberately different)
+    raw.push(0x00u8)
+    raw.push_u32_le(0u32)
+    raw.push(0x30u8) // data[0] = '0'
+    raw.push(0x31u8) // data[1] = '1'
+    raw.push(0x00u8) // status at offset 10 (8 + 2)
+    raw.push(0x00u8) // reason at offset 11
+    let resp: RomResponse = rom_decode_response(raw.view_of(), ROM_OP_SPI_FLASH_MD5, 2u64)?
+    assert resp.header_len == 10u64
+    assert resp.data.len() == 2u64
+    assert resp.data[0u64] == 0x30u8
+    assert resp.status == 0u8
+}
+
+test "rom_decode_response header len larger than expected with failure status at expected offset" {
+    // Header len_ret=20, caller expects 0 data bytes.
+    // Status at offset 8 (expected_data_len=0) is non-zero -> failure.
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0x01u8)
+    raw.push(0x14u8)
+    raw.push(0x14u8) // header len_ret = 20
+    raw.push(0x00u8)
+    raw.push_u32_le(0u32)
+    raw.push(0x01u8) // status at offset 8 (expected_data_len=0) = failure
+    raw.push(0x05u8) // reason = 5
+    let rejected: bool = try {
+        let _ = rom_decode_response(raw.view_of(), ROM_OP_GET_SECURITY_INFO, 0u64)?
+        false
+    } catch {
+        FlasherError.PacketStatusFailure { status: 0x01u8, reason: 0x05u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "rom_decode_response golden vector with reserved bytes" {
+    // ROM appends 2 extra reserved bytes after the status bytes; they are ignored.
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0x01u8)
+    raw.push(0x08u8)
+    raw.push(0x00u8)
+    raw.push(0x00u8)
+    raw.push_u32_le(0u32)
+    raw.push(0x00u8) // status at offset 8
+    raw.push(0x00u8) // reason
+    raw.push(0x00u8) // reserved (ignored)
+    raw.push(0x00u8) // reserved (ignored)
+    let resp: RomResponse = rom_decode_response(raw.view_of(), ROM_OP_SYNC, 0u64)?
+    assert resp.status == 0u8
+    assert resp.data.len() == 0u64
+}
+
+test "rom_decode_response reject too short" {
+    let raw: [u8; 4] = [0x01u8, 0x08u8, 0x00u8, 0x00u8]
+    let rejected: bool = try {
+        let _ = rom_decode_response(raw, ROM_OP_SYNC, 0u64)?
+        false
+    } catch {
+        FlasherError.PacketTooShort { size: 4u64 } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "rom_decode_response reject wrong direction" {
+    let raw: [u8; 10] = [
+        0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8,
+    ]
+    let rejected: bool = try {
+        let _ = rom_decode_response(raw, ROM_OP_SYNC, 0u64)?
+        false
+    } catch {
+        FlasherError.PacketWrongDirection { found: 0x00u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "rom_decode_response reject wrong op" {
+    let raw: [u8; 10] = [
+        0x01u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8,
+    ]
+    let rejected: bool = try {
+        let _ = rom_decode_response(raw, ROM_OP_SYNC, 0u64)?
+        false
+    } catch {
+        FlasherError.PacketWrongOp { expected: 0x08u8, found: 0x0Au8 } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "rom_decode_response reject missing status with zero fallback" {
+    // Header says len=8 but only 2 post-header bytes present, both zero.
+    // Fallback status check: first byte is 0 -> PacketMissingStatus.
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0x01u8)
+    raw.push(0x08u8)
+    raw.push(0x08u8) // header len_ret = 8
+    raw.push(0x00u8)
+    raw.push_u32_le(0u32)
+    raw.push(0x00u8) // fallback status byte 0 = 0
+    raw.push(0x00u8) // fallback status byte 1 = 0
+    // expected_data_len=8: need 8+2=10 post-header bytes, only 2 available
+    let rejected: bool = try {
+        let _ = rom_decode_response(raw.view_of(), ROM_OP_SYNC, 8u64)?
+        false
+    } catch {
+        FlasherError.PacketMissingStatus { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "rom_decode_response short response with non-zero fallback status" {
+    // Fewer bytes than expected_data_len+2, but first post-header byte is
+    // non-zero: esptool reports this as a status failure.
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0x01u8)
+    raw.push(0x08u8)
+    raw.push(0x08u8) // header len_ret = 8
+    raw.push(0x00u8)
+    raw.push_u32_le(0u32)
+    raw.push(0x01u8) // fallback status = 1 (failure)
+    raw.push(0x05u8) // fallback reason = 5
+    let rejected: bool = try {
+        let _ = rom_decode_response(raw.view_of(), ROM_OP_SYNC, 8u64)?
+        false
+    } catch {
+        FlasherError.PacketStatusFailure { status: 0x01u8, reason: 0x05u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "rom_decode_response reject failure status at expected offset" {
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0x01u8)
+    raw.push(0x08u8)
+    raw.push(0x00u8)
+    raw.push(0x00u8)
+    raw.push_u32_le(0u32)
+    raw.push(0x01u8) // status = 1 (failure) at offset 8 (expected_data_len=0)
+    raw.push(0x05u8) // reason = 5 (ROM_INVALID_RECV_MSG)
+    let rejected: bool = try {
+        let _ = rom_decode_response(raw.view_of(), ROM_OP_SYNC, 0u64)?
+        false
+    } catch {
+        FlasherError.PacketStatusFailure { status: 0x01u8, reason: 0x05u8 } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "rom_decode_response security info 20-byte data" {
+    // expected_data_len=20: status at offset 8+20=28.
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0x01u8)
+    raw.push(0x14u8) // GET_SECURITY_INFO
+    raw.push(0x14u8) // header len_ret = 20
+    raw.push(0x00u8)
+    raw.push_u32_le(0u32)
+    // 20 bytes of security info data
+    for i in 0..20u64 {
+        raw.push(i.to_u8())
+    }
+    raw.push(0x00u8) // status at offset 28
+    raw.push(0x00u8) // reason at offset 29
+    let resp: RomResponse = rom_decode_response(raw.view_of(), ROM_OP_GET_SECURITY_INFO, 20u64)?
+    assert resp.header_len == 20u64
+    assert resp.data.len() == 20u64
+    assert resp.data[0u64] == 0u8
+    assert resp.data[19u64] == 19u8
+    assert resp.status == 0u8
+}
+
+test "rom_decode_response md5 32-byte data" {
+    // expected_data_len=32: status at offset 8+32=40.
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0x01u8)
+    raw.push(0x13u8) // SPI_FLASH_MD5
+    raw.push(0x20u8) // header len_ret = 32
+    raw.push(0x00u8)
+    raw.push_u32_le(0u32)
+    // 32 ASCII-hex bytes
+    for i in 0..32u64 {
+        raw.push(0x30u8 + (i % 10u64).to_u8())
+    }
+    raw.push(0x00u8) // status at offset 40
+    raw.push(0x00u8) // reason at offset 41
+    let resp: RomResponse = rom_decode_response(raw.view_of(), ROM_OP_SPI_FLASH_MD5, 32u64)?
+    assert resp.data.len() == 32u64
+    assert resp.status == 0u8
+}

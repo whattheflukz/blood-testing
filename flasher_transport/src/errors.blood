@@ -1,0 +1,142 @@
+namespace blood_esp32_flasher
+
+// Shared error type for the ESP32-C6 ROM flasher foundation.
+//
+// This library provides a pure SLIP/ROM-packet codec, a scripted fake
+// transport, a Linux TTY transport (nonblocking fd + Poll, PTY-tested), and
+// a ROM command client that works against both. Every failure is a precise,
+// hardware-independent `FlasherError` variant. Tests use fake transports or
+// kernel PTYs and never access real hardware. Protocol facts are encoded from
+// the esptool 5.7.0 ROM loader reference (read-only); esptool is never a
+// dependency or implementation language.
+//
+// One explicitly approved read-only C6 ROM capture completed and was analyzed
+// independently (docs/CAPTURE.md). It validated this instance's ROM framing,
+// identity commands, and allowlisted READ_REG flow. No erase/write/flash/SPI
+// attach/flash-MD5 command has been issued; other ROMs/stubs remain unvalidated.
+
+/// All failure modes of the flasher foundation: SLIP framing, ROM packet
+/// codec, fake transport, and ROM command client.
+@derive(Show)
+pub enum FlasherError {
+    // --- SLIP codec ---
+    /// Frame does not start with the 0xC0 delimiter.
+    SlipMissingStart,
+    /// Frame does not end with the 0xC0 delimiter.
+    SlipMissingEnd,
+    /// Escape byte 0xDB is the last byte of the frame body (truncated escape).
+    SlipTruncatedEscape,
+    /// Escape byte 0xDB is followed by a byte other than 0xDC or 0xDD.
+    SlipInvalidEscape { second: u8 },
+    /// Frame has no payload bytes between the 0xC0 delimiters.
+    SlipEmptyFrame,
+    /// Decoded frame exceeds the configured maximum size.
+    SlipFrameTooLarge { size: u64, max: u64 },
+    /// Resync reader skipped more than the configured bound of non-frame bytes.
+    SlipResyncLimit { skipped: u64, max: u64 },
+    /// Transport returned no data (timeout) while a frame was expected.
+    SlipTimeout,
+
+    // --- Transport ---
+    /// The transport link was disconnected.
+    TransportDisconnected,
+    /// The transport accepted fewer bytes than requested (short write).
+    TransportShortWrite { requested: u64, written: u64 },
+
+    // --- ROM packet codec ---
+    /// Packet is shorter than the 8-byte header.
+    PacketTooShort { size: u64 },
+    /// Response direction byte is not 1.
+    PacketWrongDirection { found: u8 },
+    /// Response op does not match the request op.
+    PacketWrongOp { expected: u8, found: u8 },
+    /// Header data length does not match the actual payload length.
+    PacketLengthMismatch { header_len: u64, actual_len: u64 },
+    /// Fewer than 2 status bytes follow the response data.
+    PacketMissingStatus { size: u64 },
+    /// ROM returned a non-zero failure status.
+    PacketStatusFailure { status: u8, reason: u8 },
+    /// Request data exceeds the u16 length field maximum (65535 bytes).
+    RequestTooLarge { size: u64, max: u64 },
+
+    // --- ROM command client ---
+    /// Security info chip_id does not match the expected ESP32-C6 id (13).
+    WrongChipId { expected: u32, found: u32 },
+    /// Secure boot is enabled; refusing to send flash commands.
+    SecureBootEnabled,
+    /// Secure download mode is enabled; refusing to send flash commands.
+    SecureDownloadEnabled,
+    /// Flash encryption counter has an odd population count (odd number of
+    /// set bits across all 8 bits); flash encryption has been enabled and
+    /// writing plaintext may brick the device. Matches esptool's
+    /// `bin(flash_crypt_cnt).count("1") & 1` check (targets/esp32.py:185-191).
+    FlashCryptCountOdd { count: u8 },
+    /// A flash command was attempted before identity validation succeeded.
+    IdentityNotValidated,
+    /// Fewer than 8 sync responses were received within the bounded attempts.
+    SyncFailed { responses: u64 },
+    /// A generic command exhausted its frame-read attempts without a matching
+    /// response.
+    CommandExhausted { op: u8, attempts: u64 },
+    /// Security info response is shorter than the 20-byte C6 layout.
+    SecurityInfoTooShort { size: u64 },
+    /// SPI_FLASH_MD5 response is not 32 ASCII-hex bytes.
+    Md5NotAsciiHex { at: u64, byte: u8 },
+    /// Computed MD5 does not match the ROM-reported MD5.
+    Md5Mismatch { expected: str, found: str },
+    /// Flash data chunk is empty; the ROM requires at least one byte.
+    FlashChunkEmpty,
+    /// Flash data chunk exceeds the ROM block limit (0x400 bytes).
+    FlashBlockTooLarge { size: u64, max: u64 },
+    /// Flash begin size/offset arithmetic overflowed or exceeds the C6
+    /// 16 MiB ROM flash window.
+    FlashRangeInvalid { size: u64, offset: u64, detail: str },
+
+    // --- Fake-only high-level write-flow acceptance driver ---
+    /// The package-private acceptance driver was given a non-fake transport.
+    WriteFlowRequiresFake,
+    /// A mutable plan failed independent integrity/bounds revalidation.
+    WriteFlowPlanInvalid { detail: str },
+    /// A security policy check failed; detail is a fixed reason, not a raw word.
+    WriteFlowSecurity { detail: str },
+    /// GET_SECURITY_INFO and direct eFuse evidence disagree.
+    WriteFlowEvidenceMismatch { check: str },
+    /// A key purpose is unsafe or lacks the required direct evidence.
+    WriteFlowKeyPurpose { index: u64 },
+    /// Scripted physical-flash evidence is malformed or unsupported.
+    WriteFlowPhysicalFlash { detail: str },
+    /// Flash-capability and physical-size evidence disagree or are unknown.
+    WriteFlowFlashCapability { detail: str },
+    /// The live chip revision is incompatible with the ESP image.
+    WriteFlowRevisionIncompatible,
+    /// Raw direct-boot write lacks the explicit no-embedded-identity ack.
+    WriteFlowDirectBootAckRequired,
+    /// Approval token is malformed, stale, or bound to different plan/evidence.
+    WriteFlowApproval { detail: str },
+    /// A single-use fake approval token was already consumed.
+    WriteFlowApprovalAlreadyUsed,
+    /// Locally recomputed FLASH_BEGIN block count differs from the plan.
+    /// Defense in depth: unreachable after integrity preflight with the
+    /// current client, which computes this count locally rather than receiving
+    /// it from the ROM.
+    WriteFlowBlockCount { expected: u64, found: u64 },
+    /// ROM MD5 equals MD5(0xFF * range), indicating an empty/failed write.
+    WriteFlowMd5RegionEmpty { size: u64 },
+    /// Internal fake-flow state transition invariant failed.
+    WriteFlowState { detail: str },
+
+    // --- Linux TTY transport ---
+    /// Failed to open the TTY device path.
+    TtyOpenFailed { path: str, code: i32 },
+    /// TTY configuration failed (termios raw_mode/restore).
+    TtyConfigureFailed { path: str, detail: str },
+    /// TTY operation on a closed descriptor.
+    TtyNotOpen,
+    /// Raw OS error from a TTY syscall (ioctl, read, write).
+    TtyErrno { code: i32 },
+    /// TTY I/O error from a std.sys service (Poll, Tty).
+    TtyIoError { code: i32, detail: str },
+    /// Pure dispatch called on the TTY variant; use the effectful
+    /// `write_io`/`read_io` methods which carry the host-service needs row.
+    TtyRequiresHost,
+}

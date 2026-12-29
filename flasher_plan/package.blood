@@ -1,0 +1,8 @@
+Package {
+    name: "blood_esp32_flasher_plan"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "blood_esp32_core", source: .Path { path: "../core" }, caps: [] }
+    ]
+}

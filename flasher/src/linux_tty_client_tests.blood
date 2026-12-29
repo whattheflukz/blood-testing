@@ -1,0 +1,246 @@
+namespace blood_esp32_flasher
+
+// RomClient integration tests over the Linux TTY transport (kernel PTYs) and
+// the scripted fake.
+//
+// These tests lived in linux_tty.blood before the flasher_transport package
+// split. They exercise `RomClient` (which remains in the blood_esp32_flasher
+// package, flasher/src/client.blood) built on top of `Transport`/`LinuxTty`
+// (which moved to the blood_esp32_flasher_transport package). They cannot
+// live in flasher_transport because that would require flasher_transport to
+// depend on flasher — a circular dependency, since flasher depends on
+// flasher_transport. They are therefore hosted here in the flasher package,
+// keeping the legacy `blood_esp32_flasher` namespace; all transport types
+// they name are pub and reached through flasher's direct dependency on
+// blood_esp32_flasher_transport.
+
+// --- End-to-end: RomClient over real LinuxTty via PTY ---
+
+/// Builds the 8 SLIP-framed SYNC response frames that the ROM sends,
+/// writes them to the PTY master, so the client on the slave can read them.
+priv fn feed_sync_responses_to_master(master_fd: i32) -> () needs { std.os.Libc } fails { FlasherError } {
+    for _ in 0..8u64 {
+        let frame: [u8; 12] = [
+            0xC0u8,
+            0x01u8, 0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8,
+            0xC0u8,
+        ]
+        let n_result: Result<i64, std.os.Errno> = try {
+            std.os.Libc.write(master_fd, frame)?
+        }
+        match move n_result {
+            .Ok(n) => {
+                if n != 12 { fail .TtyErrno { code: 0 } }
+            }
+            .Err(e) => fail .TtyErrno { code: e.code },
+        }
+    }
+}
+
+test "e2e RomClient sync over real LinuxTty PTY" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 2_000_000_000u64, 2_000_000_000u64)?
+        let t: Transport = Transport.tty(move ty)
+        let c: RomClient = RomClient.new(move t)
+
+        // Pre-feed the 8 SYNC responses from the master side. The client's
+        // sync() writes its request first (to the master's read buffer,
+        // which we don't need), then reads the 8 pre-fed responses.
+        feed_sync_responses_to_master(pair.master_fd)?
+
+        let n: u64 = c.sync()?
+        assert n == 8u64
+        assert !c.is_identity_validated()
+
+        // Drain the sync request from the master and verify it matches
+        // the expected SLIP-encoded SYNC request bytes (M14 strengthening).
+        let buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+        let rn: i64 = std.os.Libc.read(pair.master_fd, mut buf.view_of_mut())?
+        assert rn > 0
+        let drained: Vec<u8> = Vec.new<u8>()
+        for i in 0..rn.to_u64() {
+            drained.push(buf[i])
+        }
+        // Build the expected SYNC request: SLIP(rom_encode_request(0x08, sync_data, checksum))
+        let sync_data: Vec<u8> = Vec.new<u8>()
+        sync_data.push(0x07u8)
+        sync_data.push(0x07u8)
+        sync_data.push(0x12u8)
+        sync_data.push(0x20u8)
+        for _ in 0..32u64 {
+            sync_data.push(0x55u8)
+        }
+        let expected_pkt: Vec<u8> = rom_encode_request(0x08u8, sync_data.view_of(), 0u32)?
+        let expected_frame: Vec<u8> = slip_encode(expected_pkt.view_of())
+        assert drained.len() == expected_frame.len()
+        for i in 0..drained.len() {
+            assert drained[i] == expected_frame[i]
+        }
+
+        // Close through the public API.
+        c.close()?
+        pair.close()
+    }
+}
+
+test "e2e RomClient get_security_info over real LinuxTty PTY" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 2_000_000_000u64, 2_000_000_000u64)?
+        let t: Transport = Transport.tty(move ty)
+        let c: RomClient = RomClient.new(move t)
+
+        // First: sync (pre-feed 8 responses).
+        feed_sync_responses_to_master(pair.master_fd)?
+        let n: u64 = c.sync()?
+        assert n == 8u64
+
+        // Drain the sync request from master.
+        let buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+        let _ = std.os.Libc.read(pair.master_fd, mut buf.view_of_mut())?
+
+        // Pre-feed the GET_SECURITY_INFO response.
+        // Response: direction=1, op=0x14, len=22 (20 data + 2 status),
+        // val=0, then 20 bytes security info, then status=0, reason=0.
+        // Security info: flags=0, flash_crypt_cnt=0, key_purposes[7]=0,
+        // chip_id=13, api_version=1.
+        let sec_frame: Vec<u8> = Vec.new<u8>()
+        sec_frame.push(0xC0u8)
+        sec_frame.push(0x01u8) // direction
+        sec_frame.push(0x14u8) // op = GET_SECURITY_INFO
+        sec_frame.push(0x16u8) // len = 22 (20 data + 2 status)
+        sec_frame.push(0x00u8)
+        sec_frame.push(0x00u8) // val = 0
+        sec_frame.push(0x00u8)
+        sec_frame.push(0x00u8)
+        sec_frame.push(0x00u8)
+        // 20 bytes security info data:
+        sec_frame.push(0x00u8) // flags byte 0
+        sec_frame.push(0x00u8) // flags byte 1
+        sec_frame.push(0x00u8) // flags byte 2
+        sec_frame.push(0x00u8) // flags byte 3
+        sec_frame.push(0x00u8) // flash_crypt_cnt = 0
+        for _ in 0..7u64 {
+            sec_frame.push(0x00u8) // key_purposes
+        }
+        sec_frame.push(0x0Du8) // chip_id = 13 LE
+        sec_frame.push(0x00u8)
+        sec_frame.push(0x00u8)
+        sec_frame.push(0x00u8)
+        sec_frame.push(0x01u8) // api_version = 1 LE
+        sec_frame.push(0x00u8)
+        sec_frame.push(0x00u8)
+        sec_frame.push(0x00u8)
+        sec_frame.push(0x00u8) // status = 0
+        sec_frame.push(0x00u8) // reason = 0
+        sec_frame.push(0xC0u8)
+        let sn: i64 = std.os.Libc.write(pair.master_fd, sec_frame.view_of())?
+        assert sn == sec_frame.len().to_i64()
+
+        let info: SecurityInfo = c.get_security_info()?
+        assert info.chip_id == 13u32
+        assert info.flags == 0u32
+        assert c.is_identity_validated()
+
+        // Drain the GET_SECURITY_INFO request from master.
+        let _ = std.os.Libc.read(pair.master_fd, mut buf.view_of_mut())?
+
+        // Close through the public API; identity latch must clear.
+        c.close()?
+        assert !c.is_identity_validated()
+
+        pair.close()
+    }
+}
+
+test "rom_client close clears identity latch on fake (M6)" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        let c: RomClient = RomClient.new(move t)
+        assert !c.is_identity_validated()
+
+        // Close on a fresh (unvalidated) client is a no-op for the fake.
+        c.close()?
+        assert !c.is_identity_validated()
+    }
+}
+
+test "rom_client timeout setters getters (M6)" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        let c: RomClient = RomClient.new(move t)
+
+        // Fake starts with the same defaults as TTY.
+        assert c.read_timeout_ns() == TTY_DEFAULT_TIMEOUT_NS
+        assert c.write_timeout_ns() == TTY_DEFAULT_TIMEOUT_NS
+
+        // Fake retains settings so frame-deadline wiring is testable.
+        c.set_read_timeout_ns(123_000_000u64)
+        c.set_write_timeout_ns(456_000_000u64)
+        assert c.read_timeout_ns() == 123_000_000u64
+        assert c.write_timeout_ns() == 456_000_000u64
+    }
+}
+
+test "rom_client timeout setters getters on tty (M6)" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, 600_000_000u64)?
+        let t: Transport = Transport.tty(move ty)
+        let c: RomClient = RomClient.new(move t)
+
+        assert c.read_timeout_ns() == 500_000_000u64
+        assert c.write_timeout_ns() == 600_000_000u64
+
+        c.set_read_timeout_ns(111_000_000u64)
+        c.set_write_timeout_ns(222_000_000u64)
+        assert c.read_timeout_ns() == 111_000_000u64
+        assert c.write_timeout_ns() == 222_000_000u64
+
+        c.close()?
+        pair.close()
+    }
+}
+
+test "rom_client close on tty clears latch and closes fd (M6)" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, 500_000_000u64)?
+        let t: Transport = Transport.tty(move ty)
+        let c: RomClient = RomClient.new(move t)
+
+        // Close should succeed and clear the latch.
+        c.close()?
+        assert !c.is_identity_validated()
+
+        // A second close should be idempotent (already closed).
+        c.close()?
+
+        pair.close()
+    }
+}
+
+test "client short write detection via fake (M10)" {
+    provide { std.os.Libc, std.sys.Host } {
+        // FakeWrite.Short now RETURNS the short count. The client's
+        // write-all loop must detect the short write and either retry
+        // or fail with TransportShortWrite.
+        let t: Transport = Transport.fake()
+        t.queue_write(.Short { count: 2u64 })
+        let c: RomClient = RomClient.new(move t)
+
+        // sync() writes a request; the fake returns short (2 of N bytes).
+        // The client must detect this and fail.
+        let rejected: bool = try {
+            let _ = c.sync()?
+            false
+        } catch {
+            FlasherError.TransportShortWrite { .. } => true,
+            FlasherError.CommandExhausted { .. } => true, // or after retries
+            _ => ?,
+        }
+        assert rejected
+    }
+}

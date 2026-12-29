@@ -1,0 +1,782 @@
+namespace blood_esp32_flasher
+
+// Byte transport abstraction and scripted fake for the ESP32 ROM flasher.
+//
+// Two variants exist: the scripted in-memory fake (deterministic tests) and
+// the Linux TTY (real serial via nonblocking fd + Poll). Both are exercised
+// through the effectful `write_io`/`read_io`/`read_io_until`/`close_io`
+// dispatch, which carry the host-service `needs` row. The pure `write`/
+// `read` dispatch handles only the fake; the TTY variant fails
+// `TtyRequiresHost` there.
+//
+// Transport contract (each variant implements):
+// - `write(bytes) -> u64`: returns bytes accepted. The fake may return
+//   short (caller loops or fails); the TTY loops until all bytes are
+//   accepted or the deadline/errors occur (never silently short).
+// - `read(max) -> Vec<u8>`: returns up to `max` bytes; empty vector means
+//   the bounded wait timed out with no data. Fails `TransportDisconnected`
+//   on link loss/hangup.
+// - `read_until(max, deadline) -> Vec<u8>`: same but with an absolute
+//   deadline, letting `SlipReader` enforce one overall frame deadline.
+// - `close()`: releases OS resources. After close the transport must not
+//   be used; construct a fresh `RomClient` for reconnection.
+//
+// All tests that touch `write_io`/`read_io`/`SlipReader.read_frame`/
+// `RomClient` methods require `provide { std.os.Libc, std.sys.Host }`
+// (or the narrower `std.sys.Poll`) because the effectful dispatch carries
+// host-service needs even when the fake variant is used.
+
+/// Scripted result for one fake transport read call.
+@derive(Show)
+pub enum FakeRead {
+    /// Return these bytes (up to the requested maximum; remainder is retained).
+    Data { bytes: Vec<u8> },
+    /// Return zero bytes: the bounded wait timed out with no data.
+    Timeout,
+    /// Fail the read with `TransportDisconnected`.
+    Disconnect,
+}
+
+/// Scripted behavior for one fake transport write call.
+@derive(Copy, Show)
+pub enum FakeWrite {
+    /// Accept all bytes (the default when no script entry is queued).
+    Full,
+    /// Accept only `count` bytes, simulating a short write.
+    Short { count: u64 },
+    /// Fail the write with `TransportDisconnected`.
+    Disconnect,
+}
+
+/// A recorded modem-line primitive call on the fake transport.
+@derive(Copy, Show)
+pub enum ModemCall {
+    /// TIOCMGET equivalent: read current modem bits.
+    GetLines,
+    /// Raw DTR write (TIOCMBIS/TIOCMBIC DTR bit).
+    SetDtr { on: bool },
+    /// Raw RTS write (TIOCMBIS/TIOCMBIC RTS bit).
+    SetRts { on: bool },
+}
+
+/// Scripted in-memory fake transport state.
+///
+/// Records every write payload verbatim and serves reads from a FIFO script
+/// queue. When the read script is empty, reads return zero bytes (timeout).
+/// When the write script is empty, writes succeed in full.
+///
+/// Also tracks modem line state (DTR/RTS) and records every modem primitive
+/// call for test assertions on reset sequences.
+pub struct FakeTransport {
+    /// Every write payload, in call order, exactly as passed to `write`.
+    /// Package-private: external code uses the `Transport.writes()` accessor.
+    priv writes: Vec<Vec<u8>>,
+    /// Pending read results, consumed FIFO from the front.
+    priv read_queue: Vec<FakeRead>,
+    /// Pending write behaviors, consumed FIFO from the front.
+    priv write_queue: Vec<FakeWrite>,
+    /// Leftover bytes from a previous partial `Data` read.
+    priv read_remainder: Vec<u8>,
+    /// Absolute deadlines recorded from `read_io_until` calls, in call order.
+    /// Package-private: tests use `Transport.recorded_read_deadlines()`.
+    priv read_deadlines: Vec<u64>,
+    /// Current DTR state on the fake (false = deasserted initially).
+    priv modem_dtr: bool,
+    /// Current RTS state on the fake (false = deasserted initially).
+    priv modem_rts: bool,
+    /// Every modem primitive call, in call order.
+    priv modem_calls: Vec<ModemCall>,
+    /// Configured read timeout. The fake ignores it for scripted timing but
+    /// SlipReader uses it to compute and record absolute frame deadlines.
+    priv read_timeout_ns: u64,
+    /// Configured write timeout, retained for fake/TTY API parity.
+    priv write_timeout_ns: u64,
+    /// Every read-timeout setting, in call order, for deterministic wiring tests.
+    priv read_timeout_settings: Vec<u64>,
+    /// Consumed fake-write approval tokens; real hardware flow is out of scope.
+    priv used_write_approval_tokens: Vec<str>,
+}
+
+/// Creates a new scripted fake transport state with empty queues.
+pub fn FakeTransport.new() -> FakeTransport {
+    FakeTransport {
+        writes: Vec.new<Vec<u8>>(),
+        read_queue: Vec.new<FakeRead>(),
+        write_queue: Vec.new<FakeWrite>(),
+        read_remainder: Vec.new<u8>(),
+        read_deadlines: Vec.new<u64>(),
+        modem_dtr: false,
+        modem_rts: false,
+        modem_calls: Vec.new<ModemCall>(),
+        read_timeout_ns: TTY_DEFAULT_TIMEOUT_NS,
+        write_timeout_ns: TTY_DEFAULT_TIMEOUT_NS,
+        read_timeout_settings: Vec.new<u64>(),
+        used_write_approval_tokens: Vec.new<str>(),
+    }
+}
+
+/// Queues a scripted read result. Consumed FIFO by `read`.
+pub fn FakeTransport.queue_read(mut f: FakeTransport, move r: FakeRead) {
+    f.read_queue.push(move r)
+}
+
+/// Queues a scripted write behavior. Consumed FIFO by `write`.
+pub fn FakeTransport.queue_write(mut f: FakeTransport, w: FakeWrite) {
+    f.write_queue.push(w)
+}
+
+/// Number of queued read results remaining (excluding any read remainder).
+pub fn FakeTransport.pending_reads(f: FakeTransport) -> u64 {
+    f.read_queue.len()
+}
+
+/// Fake transport write: records the payload, then applies the scripted
+/// write behavior. See `Transport.write` for the contract.
+///
+/// `FakeWrite.Short` RETURNS the short count (does not fail), so callers
+/// can exercise their own short-write detection/looping logic. The TTY
+/// variant never returns short; only the fake can, for testing.
+pub fn FakeTransport.write(mut f: FakeTransport, bytes: [u8]) -> u64 fails { FlasherError } {
+    let recorded: Vec<u8> = Vec.new<u8>()
+    for b in bytes {
+        recorded.push(b)
+    }
+    f.writes.push(recorded)
+
+    if f.write_queue.len() == 0u64 {
+        return bytes.len()
+    }
+    let behavior: FakeWrite = f.write_queue[0u64]
+    f.write_queue.drop_front(1u64)
+    match behavior {
+        FakeWrite.Full => bytes.len(),
+        FakeWrite.Short { count } => {
+            // Return the short count; the caller decides whether to loop
+            // or fail. This makes client-side short-write checks reachable.
+            if count < bytes.len() { count } else { bytes.len() }
+        }
+        FakeWrite.Disconnect => fail .TransportDisconnected,
+    }
+}
+
+/// Fake transport read: serves leftover remainder first, then the next
+/// scripted `FakeRead`. See `Transport.read` for the contract.
+pub fn FakeTransport.read(mut f: FakeTransport, max: u64) -> Vec<u8> fails { FlasherError } {
+    if f.read_remainder.len() > 0u64 {
+        let take: u64 = if f.read_remainder.len() < max { f.read_remainder.len() } else { max }
+        let out: Vec<u8> = Vec.new<u8>()
+        for i in 0..take {
+            out.push(f.read_remainder[i])
+        }
+        f.read_remainder.drop_front(take)
+        return out
+    }
+
+    if f.read_queue.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+
+    let front: FakeRead = f.read_queue[0u64].clone()
+    match front {
+        FakeRead.Timeout => {
+            f.read_queue.drop_front(1u64)
+            Vec.new<u8>()
+        }
+        FakeRead.Disconnect => {
+            f.read_queue.drop_front(1u64)
+            fail .TransportDisconnected
+        }
+        FakeRead.Data { bytes } => {
+            f.read_queue.drop_front(1u64)
+            let take: u64 = if bytes.len() < max { bytes.len() } else { max }
+            let out: Vec<u8> = Vec.new<u8>()
+            for i in 0..take {
+                out.push(bytes[i])
+            }
+            if take < bytes.len() {
+                for i in take..bytes.len() {
+                    f.read_remainder.push(bytes[i])
+                }
+            }
+            out
+        }
+    }
+}
+
+/// A byte transport for ROM flashing.
+///
+/// Enum-dispatched so `RomClient` and `SlipReader` use the same protocol
+/// code against both the scripted fake and the Linux TTY. The effectful
+/// `write_io`/`read_io`/`read_io_until`/`close_io` methods carry the
+/// host-service `needs` row and handle both variants; the pure `write`/
+/// `read` dispatch handles only the fake (TTY fails `TtyRequiresHost`).
+///
+/// The `write`/`read` contract each variant implements:
+/// - `write(bytes) -> u64`: returns bytes accepted; the fake may return
+///   short (caller loops or fails), the TTY loops until all bytes are
+///   accepted or the deadline/errors occur (never silently short).
+/// - `read(max) -> Vec<u8>`: returns up to `max` bytes; empty = bounded wait
+///   timed out. Fails `TransportDisconnected` on link loss/hangup.
+pub enum Transport {
+    /// Scripted in-memory fake for deterministic tests.
+    Fake(FakeTransport),
+    /// Linux TTY serial transport (raw fd stored as i32, non-linear).
+    Tty(LinuxTty),
+}
+
+/// Creates a scripted fake transport.
+pub fn Transport.fake() -> Transport {
+    .Fake(FakeTransport.new())
+}
+
+/// Creates a Linux TTY transport variant from an opened `LinuxTty`.
+pub fn Transport.tty(move ty: LinuxTty) -> Transport {
+    .Tty(move ty)
+}
+
+/// Queues a scripted read result on a fake transport.
+/// No-op on the TTY variant (test-only helper).
+pub fn Transport.queue_read(mut t: Transport, move r: FakeRead) {
+    match move t {
+        .Fake(f) => {
+            f.queue_read(move r)
+            t = .Fake(f)
+        }
+        .Tty(ty) => {
+            t = .Tty(ty)
+        }
+    }
+}
+
+/// Queues a scripted write behavior on a fake transport.
+/// No-op on the TTY variant (test-only helper).
+pub fn Transport.queue_write(mut t: Transport, w: FakeWrite) {
+    match move t {
+        .Fake(f) => {
+            f.queue_write(w)
+            t = .Fake(f)
+        }
+        .Tty(ty) => {
+            t = .Tty(ty)
+        }
+    }
+}
+
+/// Number of queued read results remaining on a fake transport.
+/// Returns 0 on the TTY variant.
+pub fn Transport.pending_reads(t: Transport) -> u64 {
+    match t {
+        .Fake(f) => f.pending_reads(),
+        .Tty(_) => 0u64,
+    }
+}
+
+/// Test helper: recorded write payloads from a fake transport.
+/// Returns an empty vector on the TTY variant.
+pub fn Transport.writes(t: Transport) -> Vec<Vec<u8>> {
+    match t {
+        .Fake(f) => {
+            let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+            for w in f.writes.view_of() {
+                out.push(w.clone())
+            }
+            out
+        }
+        .Tty(_) => Vec.new<Vec<u8>>(),
+    }
+}
+
+/// Writes bytes to the transport via the pure dispatch. Only the fake
+/// variant is supported here; the TTY variant fails `TtyRequiresHost`.
+/// Use `write_io` for the TTY variant.
+///
+/// Returns the number of bytes accepted, which may be less than
+/// `bytes.len()` (short write). The caller must loop to write-all or fail.
+/// Fails `TransportDisconnected` on link loss.
+pub fn Transport.write(mut t: Transport, bytes: [u8]) -> u64 fails { FlasherError } {
+    match move t {
+        .Fake(f) => {
+            let result: Result<u64, FlasherError> = try { f.write(bytes)? }
+            t = .Fake(f)
+            result?
+        }
+        .Tty(ty) => {
+            t = .Tty(ty)
+            fail .TtyRequiresHost
+        }
+    }
+}
+
+/// Reads up to `max` bytes via the pure dispatch. Only the fake variant is
+/// supported here; the TTY variant fails `TtyRequiresHost`.
+/// Use `read_io` for the TTY variant.
+///
+/// Returns the bytes read; an empty vector means the bounded wait timed out.
+/// Fails `TransportDisconnected` on link loss.
+pub fn Transport.read(mut t: Transport, max: u64) -> Vec<u8> fails { FlasherError } {
+    match move t {
+        .Fake(f) => {
+            let result: Result<Vec<u8>, FlasherError> = try { f.read(max)? }
+            t = .Fake(f)
+            result?
+        }
+        .Tty(ty) => {
+            t = .Tty(ty)
+            fail .TtyRequiresHost
+        }
+    }
+}
+
+/// Effectful write dispatch: handles both variants. The fake uses its
+/// scripted behavior; the TTY loops short writes/POLLOUT until all bytes
+/// are accepted or the deadline/errors occur (never silently short).
+pub fn Transport.write_io(mut t: Transport, bytes: [u8]) -> u64
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    match move t {
+        .Fake(f) => {
+            let result: Result<u64, FlasherError> = try { f.write(bytes)? }
+            t = .Fake(f)
+            result?
+        }
+        .Tty(ty) => {
+            let result: Result<u64, FlasherError> = try { ty.write(bytes)? }
+            t = .Tty(ty)
+            result?
+        }
+    }
+}
+
+/// Effectful read dispatch: handles both variants. The fake serves scripted
+/// reads; the TTY waits for readability within the configured deadline.
+/// Empty vector means timeout, consistent across variants.
+pub fn Transport.read_io(mut t: Transport, max: u64) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    match move t {
+        .Fake(f) => {
+            let result: Result<Vec<u8>, FlasherError> = try { f.read(max)? }
+            t = .Fake(f)
+            result?
+        }
+        .Tty(ty) => {
+            let result: Result<Vec<u8>, FlasherError> = try { ty.read(max)? }
+            t = .Tty(ty)
+            result?
+        }
+    }
+}
+
+/// Effectful read dispatch with an absolute deadline (from
+/// `std.perf.now_ns()`). The TTY variant honors the deadline exactly; the
+/// fake ignores it for timing but RECORDS it in `read_deadlines` so tests
+/// can assert that `SlipReader` shares one absolute deadline across all
+/// chunk reads of a frame. This lets `SlipReader` enforce one overall
+/// frame deadline across multiple chunk reads.
+pub fn Transport.read_io_until(mut t: Transport, max: u64, deadline: u64) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    match move t {
+        .Fake(f) => {
+            f.read_deadlines.push(deadline)
+            let result: Result<Vec<u8>, FlasherError> = try { f.read(max)? }
+            t = .Fake(f)
+            result?
+        }
+        .Tty(ty) => {
+            let result: Result<Vec<u8>, FlasherError> = try { ty.read_until(max, deadline)? }
+            t = .Tty(ty)
+            result?
+        }
+    }
+}
+
+/// Test helper: absolute deadlines recorded from `read_io_until` calls on a
+/// fake transport, in call order. Returns an empty vector on the TTY variant.
+/// Used to prove `SlipReader.read_frame` shares one deadline across chunks.
+pub fn Transport.recorded_read_deadlines(t: Transport) -> Vec<u64> {
+    match t {
+        .Fake(f) => {
+            let out: Vec<u64> = Vec.new<u64>()
+            for d in f.read_deadlines.view_of() {
+                out.push(d)
+            }
+            out
+        }
+        .Tty(_) => Vec.new<u64>(),
+    }
+}
+
+/// Test helper: every read-timeout value set on the fake, in call order.
+pub fn Transport.recorded_read_timeout_settings(t: Transport) -> Vec<u64> {
+    match t {
+        .Fake(f) => {
+            let out: Vec<u64> = Vec.new<u64>()
+            for ns in f.read_timeout_settings.view_of() {
+                out.push(ns)
+            }
+            out
+        },
+        .Tty(_) => Vec.new<u64>(),
+    }
+}
+
+/// Returns whether a fake-write approval token was already consumed.
+pub fn Transport.write_approval_token_used(t: Transport, token: str) -> bool {
+    match t {
+        .Fake(f) => {
+            for existing in f.used_write_approval_tokens.view_of() {
+                if existing == token { return true }
+            }
+            false
+        },
+        .Tty(_) => false,
+    }
+}
+
+/// Consumes a fake-write approval token. Visibility note: this was
+/// package-private (`priv`) before the flasher_transport split, when the
+/// fake-only write-flow driver lived in the same package. The driver
+/// (flasher/src/write_flow.blood) remains in the blood_esp32_flasher package
+/// while this transport moved to blood_esp32_flasher_transport, and
+/// cross-package `priv` is not permitted, so it is now `pub` — the minimum
+/// visibility change that keeps the legacy driver working. This helper
+/// mutates fake acceptance state only. It is not a hardware approval API,
+/// and no real write-flow approval path exists here. On the `.Tty` variant
+/// it is a no-op. Legacy public flash methods have their own identity checks,
+/// not this fake approval check.
+pub fn record_write_approval_token(mut t: Transport, token: str) {
+    match move t {
+        .Fake(f) => {
+            f.used_write_approval_tokens.push(token.clone())
+            t = .Fake(f)
+        },
+        .Tty(ty) => { t = .Tty(ty) },
+    }
+}
+
+/// Effectful close dispatch. The fake is a no-op; the TTY variant restores
+/// termios, best-effort deasserts DTR/RTS, and closes the fd. After close,
+/// the transport must not be used for I/O; construct a fresh `RomClient`
+/// for reconnection so identity validation cannot carry across connections.
+pub fn Transport.close_io(mut t: Transport) -> ()
+    needs { std.os.Libc, std.sys.Tty, std.sys.Poll }
+    fails { FlasherError }
+{
+    match move t {
+        .Fake(f) => {
+            t = .Fake(f)
+        }
+        .Tty(ty) => {
+            let result: Result<(), FlasherError> = try { ty.close()? }
+            t = .Tty(ty)
+            result?
+        }
+    }
+}
+
+// --- Modem line forwarding (raw primitives for reset sequences) ---
+//
+// These are RAW primitives: set_dtr_io/set_rts_io each issue exactly ONE
+// ioctl. They do NOT re-apply the other line. The logical-RTS expansion
+// (SetRts + SetDtr reapplication for the Windows usbser workaround) is
+// done by the reset planner in reset.blood, not here.
+//
+// Modem operations do NOT require prior identity validation — reset
+// happens before sync. Reconnect requires close + fresh Transport/RomClient.
+
+/// Returns the raw modem line status bits (TIOCMGET on TTY).
+/// The fake returns its tracked DTR/RTS state as TIOCM_DTR|TIOCM_RTS bits.
+pub fn Transport.get_modem_lines_io(mut t: Transport) -> u32
+    needs { std.os.Libc }
+    fails { FlasherError }
+{
+    match move t {
+        .Fake(f) => {
+            f.modem_calls.push(.GetLines)
+            let bits: u32 = (if f.modem_dtr { LINUX_TIOCM_DTR } else { 0u32 })
+                | (if f.modem_rts { LINUX_TIOCM_RTS } else { 0u32 })
+            t = .Fake(f)
+            bits
+        }
+        .Tty(ty) => {
+            let result: Result<u32, FlasherError> = try { ty.get_modem_lines()? }
+            t = .Tty(ty)
+            result?
+        }
+    }
+}
+
+/// Raw DTR write: sets or clears ONLY the DTR bit (TIOCMBIS/TIOCMBIC).
+/// Does NOT touch RTS. The fake tracks state and records the call.
+pub fn Transport.set_dtr_io(mut t: Transport, on: bool) -> ()
+    needs { std.os.Libc }
+    fails { FlasherError }
+{
+    match move t {
+        .Fake(f) => {
+            f.modem_calls.push(.SetDtr { on: on })
+            f.modem_dtr = on
+            t = .Fake(f)
+        }
+        .Tty(ty) => {
+            let result: Result<(), FlasherError> = try { ty.set_dtr(on)? }
+            t = .Tty(ty)
+            result?
+        }
+    }
+}
+
+/// Raw RTS write: sets or clears ONLY the RTS bit (TIOCMBIS/TIOCMBIC).
+/// Does NOT re-apply DTR — that expansion is the reset planner's job.
+/// The fake tracks state and records the call.
+pub fn Transport.set_rts_io(mut t: Transport, on: bool) -> ()
+    needs { std.os.Libc }
+    fails { FlasherError }
+{
+    match move t {
+        .Fake(f) => {
+            f.modem_calls.push(.SetRts { on: on })
+            f.modem_rts = on
+            t = .Fake(f)
+        }
+        .Tty(ty) => {
+            let result: Result<(), FlasherError> = try { ty.set_rts(on)? }
+            t = .Tty(ty)
+            result?
+        }
+    }
+}
+
+/// Test helper: current DTR state on the fake. Returns false on TTY.
+pub fn Transport.modem_dtr(t: Transport) -> bool {
+    match t {
+        .Fake(f) => f.modem_dtr,
+        .Tty(_) => false,
+    }
+}
+
+/// Test helper: current RTS state on the fake. Returns false on TTY.
+pub fn Transport.modem_rts(t: Transport) -> bool {
+    match t {
+        .Fake(f) => f.modem_rts,
+        .Tty(_) => false,
+    }
+}
+
+/// Test helper: recorded modem primitive calls on the fake, in call order.
+/// Returns an empty vector on the TTY variant.
+pub fn Transport.modem_calls(t: Transport) -> Vec<ModemCall> {
+    match t {
+        .Fake(f) => {
+            let out: Vec<ModemCall> = Vec.new<ModemCall>()
+            for c in f.modem_calls.view_of() {
+                out.push(c)
+            }
+            out
+        }
+        .Tty(_) => Vec.new<ModemCall>(),
+    }
+}
+
+/// Test helper: sets the fake's initial modem state without recording a call.
+/// No-op on the TTY variant. Used to set up initial-DTR-true test scenarios.
+pub fn Transport.set_fake_modem_state(mut t: Transport, dtr: bool, rts: bool) {
+    match move t {
+        .Fake(f) => {
+            f.modem_dtr = dtr
+            f.modem_rts = rts
+            t = .Fake(f)
+        }
+        .Tty(ty) => { t = .Tty(ty) }
+    }
+}
+
+// --- Timeout plumbing (no host services needed; struct field access only) ---
+
+/// Sets the read timeout in nanoseconds. The fake retains the value so
+/// SlipReader computes realistic recorded deadlines; scripted reads still
+/// complete deterministically without sleeping.
+pub fn Transport.set_read_timeout_ns(mut t: Transport, ns: u64) {
+    match move t {
+        .Fake(f) => {
+            f.read_timeout_ns = ns
+            f.read_timeout_settings.push(ns)
+            t = .Fake(f)
+        }
+        .Tty(ty) => {
+            ty.set_read_timeout_ns(ns)
+            t = .Tty(ty)
+        }
+    }
+}
+
+/// Sets the write timeout in nanoseconds. The fake retains the value for
+/// fake/TTY API parity; scripted writes still complete deterministically.
+pub fn Transport.set_write_timeout_ns(mut t: Transport, ns: u64) {
+    match move t {
+        .Fake(f) => {
+            f.write_timeout_ns = ns
+            t = .Fake(f)
+        }
+        .Tty(ty) => {
+            ty.set_write_timeout_ns(ns)
+            t = .Tty(ty)
+        }
+    }
+}
+
+/// Returns the configured read timeout in nanoseconds.
+pub fn Transport.read_timeout_ns(t: Transport) -> u64 {
+    match t {
+        .Fake(f) => f.read_timeout_ns,
+        .Tty(ty) => ty.read_timeout_ns(),
+    }
+}
+
+/// Returns the configured write timeout in nanoseconds.
+pub fn Transport.write_timeout_ns(t: Transport) -> u64 {
+    match t {
+        .Fake(f) => f.write_timeout_ns,
+        .Tty(ty) => ty.write_timeout_ns(),
+    }
+}
+
+/// Returns whether this transport is the Linux TTY variant.
+pub fn Transport.is_tty(t: Transport) -> bool {
+    match t {
+        .Fake(_) => false,
+        .Tty(_) => true,
+    }
+}
+
+// --- Tests ---
+
+test "transport fake records exact writes" {
+    let t: Transport = Transport.fake()
+    let n1: u64 = t.write([0x01u8, 0x02u8, 0x03u8])?
+    assert n1 == 3u64
+    let n2: u64 = t.write([0xAAu8, 0xBBu8])?
+    assert n2 == 2u64
+    let w: [Vec<u8>] = t.writes()
+    assert w.len() == 2u64
+    assert w[0u64].len() == 3u64
+    assert w[0u64][0u64] == 0x01u8
+    assert w[0u64][2u64] == 0x03u8
+    assert w[1u64].len() == 2u64
+    assert w[1u64][0u64] == 0xAAu8
+}
+
+test "transport fake read returns scripted data" {
+    let t: Transport = Transport.fake()
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push(0xDEu8)
+    data.push(0xADu8)
+    data.push(0xBEu8)
+    data.push(0xEFu8)
+    t.queue_read(.Data { bytes: data })
+    let got: Vec<u8> = t.read(16u64)?
+    assert got.len() == 4u64
+    assert got[0u64] == 0xDEu8
+    assert got[3u64] == 0xEFu8
+    assert t.pending_reads() == 0u64
+}
+
+test "transport fake read respects max and retains remainder" {
+    let t: Transport = Transport.fake()
+    let data: Vec<u8> = Vec.new<u8>()
+    for i in 0..10u64 {
+        data.push(i.to_u8())
+    }
+    t.queue_read(.Data { bytes: data })
+    let first: Vec<u8> = t.read(4u64)?
+    assert first.len() == 4u64
+    assert first[0u64] == 0u8
+    assert first[3u64] == 3u8
+    let second: Vec<u8> = t.read(4u64)?
+    assert second.len() == 4u64
+    assert second[0u64] == 4u8
+    assert second[3u64] == 7u8
+    let third: Vec<u8> = t.read(4u64)?
+    assert third.len() == 2u64
+    assert third[0u64] == 8u8
+    assert third[1u64] == 9u8
+    assert t.pending_reads() == 0u64
+}
+
+test "transport fake read timeout returns empty" {
+    let t: Transport = Transport.fake()
+    t.queue_read(.Timeout)
+    let got: Vec<u8> = t.read(16u64)?
+    assert got.len() == 0u64
+    assert t.pending_reads() == 0u64
+}
+
+test "transport fake read empty queue returns empty (timeout)" {
+    let t: Transport = Transport.fake()
+    let got: Vec<u8> = t.read(16u64)?
+    assert got.len() == 0u64
+}
+
+test "transport fake read disconnect fails" {
+    let t: Transport = Transport.fake()
+    t.queue_read(.Disconnect)
+    let rejected: bool = try {
+        let _ = t.read(16u64)?
+        false
+    } catch {
+        FlasherError.TransportDisconnected => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "transport fake write short write returns short count" {
+    let t: Transport = Transport.fake()
+    t.queue_write(.Short { count: 2u64 })
+    // Short now RETURNS the count; the caller decides to loop or fail.
+    let n: u64 = t.write([0x01u8, 0x02u8, 0x03u8, 0x04u8])?
+    assert n == 2u64
+    let w: [Vec<u8>] = t.writes()
+    assert w.len() == 1u64
+    assert w[0u64].len() == 4u64
+}
+
+test "transport fake write disconnect fails" {
+    let t: Transport = Transport.fake()
+    t.queue_write(.Disconnect)
+    let rejected: bool = try {
+        let _ = t.write([0x01u8])?
+        false
+    } catch {
+        FlasherError.TransportDisconnected => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "transport fake write full succeeds" {
+    let t: Transport = Transport.fake()
+    t.queue_write(.Full)
+    let n: u64 = t.write([0x01u8, 0x02u8])?
+    assert n == 2u64
+}
+
+test "transport fake multiple scripted reads in order" {
+    let t: Transport = Transport.fake()
+    t.queue_read(.Data { bytes: [0x01u8] })
+    t.queue_read(.Timeout)
+    t.queue_read(.Data { bytes: [0x02u8, 0x03u8] })
+    let r1: Vec<u8> = t.read(16u64)?
+    assert r1.len() == 1u64
+    assert r1[0u64] == 0x01u8
+    let r2: Vec<u8> = t.read(16u64)?
+    assert r2.len() == 0u64
+    let r3: Vec<u8> = t.read(16u64)?
+    assert r3.len() == 2u64
+    assert r3[0u64] == 0x02u8
+    assert t.pending_reads() == 0u64
+}

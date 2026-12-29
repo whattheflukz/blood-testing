@@ -1,0 +1,981 @@
+namespace blood_esp32_flasher
+
+// Fake-transport acceptance tests for the package-private write-flow driver.
+// No real serial device, hardware, network, or filesystem is accessed.
+
+priv fn flow_pattern_byte(i: u64) -> u8 {
+    ((i * 37u64 + 11u64) % 256u64).to_u8()
+}
+
+priv fn flow_direct_image(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    out.push_u32_le(blood_esp32_core.DIRECT_BOOT_MAGIC)
+    out.push_u32_le(blood_esp32_core.DIRECT_BOOT_MAGIC)
+    for i in 8u64..n {
+        out.push(flow_pattern_byte(i))
+    }
+    out
+}
+
+priv fn flow_esp_image(n: u64, min_rev: u8, min_full: u16, max_full: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    out.push(0xE9u8)
+    out.push(1u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u32_le(0x40800000u32)
+    out.push(0xEEu8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u16_le(13u16)
+    out.push(min_rev)
+    out.push_u16_le(min_full)
+    out.push_u16_le(max_full)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u32_le(0x40800000u32)
+    out.push_u32_le(4u32)
+    out.push_bytes([0x01u8, 0x02u8, 0x03u8, 0x04u8])
+    let pos: u64 = out.len()
+    let checksum_offset: u64 = pos | 0x0Fu64
+    for _ in 0..(checksum_offset - pos) {
+        out.push(0u8)
+    }
+    out.push(0xEBu8)
+    for i in out.len()..n {
+        out.push(flow_pattern_byte(i))
+    }
+    out
+}
+
+priv fn flow_constraints(direct_ack: bool) -> blood_esp32_flasher_plan.PlanConstraints {
+    blood_esp32_flasher_plan.PlanConstraints {
+        flash_bound: .None,
+        chip_revision: .None,
+        direct_boot_ack: direct_ack,
+    }
+}
+
+priv fn flow_direct_plan(n: u64) -> blood_esp32_flasher_plan.WritePlan
+    fails { blood_esp32_flasher_plan.PlanError }
+{
+    let image: Vec<u8> = flow_direct_image(n)
+    blood_esp32_flasher_plan.build_write_plan(image.view_of(), 0u64, .Auto, .None, flow_constraints(true))?
+}
+
+priv fn flow_esp_plan(n: u64, offset: u64, min_rev: u8, min_full: u16, max_full: u16) -> blood_esp32_flasher_plan.WritePlan
+    fails { blood_esp32_flasher_plan.PlanError }
+{
+    let image: Vec<u8> = flow_esp_image(n, min_rev, min_full, max_full)
+    blood_esp32_flasher_plan.build_write_plan(image.view_of(), offset, .Auto, .None, flow_constraints(false))?
+}
+
+priv fn flow_physical(size: u64) -> PhysicalFlashEvidence {
+    PhysicalFlashEvidence {
+        method: .Sfdp,
+        identifier: SFDP_SIGNATURE,
+        size: size,
+    }
+}
+
+priv fn flow_revision_word(pkg: u32, major: u32, minor: u32) -> u32 {
+    (pkg << 24u32) | (major << 22u32) | (minor << 18u32)
+}
+
+@derive(Copy)
+priv struct FlowWords {
+    dis_download: u32,
+    crypt_revoke_key: u32,
+    secure_boot_key: u32,
+    revision: u32,
+    flash_cap: u32,
+}
+
+priv fn flow_good_words() -> FlowWords {
+    FlowWords {
+        dis_download: 0u32,
+        crypt_revoke_key: 0u32,
+        // Bit 19 is reserved and may be set; only documented fields are checked.
+        secure_boot_key: 1u32 << 19u32,
+        revision: flow_revision_word(1u32, 0u32, 2u32),
+        flash_cap: 2u32,
+    }
+}
+
+priv fn flow_security_data(flags: u32, crypt: u8, purposes: [u8; 7], chip_id: u32) -> Vec<u8> {
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(flags)
+    data.push(crypt)
+    for purpose in purposes {
+        data.push(purpose)
+    }
+    data.push_u32_le(chip_id)
+    data.push_u32_le(1u32)
+    data
+}
+
+priv fn flow_queue_sync(mut t: Transport, zero_values: bool) {
+    for i in 0..ROM_SYNC_RESPONSES {
+        let value: u32 = if zero_values { 0u32 } else { 0x1000u32 + i.to_u32() }
+        t.queue_read(.Data { bytes: build_response_frame(ROM_OP_SYNC, value, [], 0u8, 0u8, 4u64) })
+    }
+}
+
+priv fn flow_queue_security(mut t: Transport, data: [u8]) {
+    t.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_GET_SECURITY_INFO, 0u32, data) })
+}
+
+priv fn flow_queue_registers(mut t: Transport, words: FlowWords) {
+    t.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_READ_REG, words.dis_download, []) })
+    t.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_READ_REG, words.crypt_revoke_key, []) })
+    t.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_READ_REG, words.secure_boot_key, []) })
+    t.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_READ_REG, words.revision, []) })
+    t.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_READ_REG, words.flash_cap, []) })
+}
+
+priv fn flow_queue_identity(mut t: Transport, info: [u8], words: FlowWords) {
+    flow_queue_sync(mut t, false)
+    flow_queue_security(mut t, info)
+    flow_queue_registers(mut t, words)
+}
+
+priv fn flow_queue_write_responses(mut t: Transport, plan: blood_esp32_flasher_plan.WritePlan, rom_md5: str) {
+    t.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_SPI_ATTACH) })
+    t.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_SPI_SET_PARAMS) })
+    t.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_FLASH_BEGIN) })
+    for _ in 0..plan.num_blocks {
+        t.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_FLASH_DATA) })
+    }
+    t.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_SPI_FLASH_MD5, 0u32, std.bytes.of_str(rom_md5).view_of()) })
+}
+
+priv fn flow_queue_full_success(
+    mut t: Transport,
+    plan: blood_esp32_flasher_plan.WritePlan,
+    info: [u8],
+    words: FlowWords,
+    rom_md5: str,
+) {
+    flow_queue_identity(mut t, info, words)
+    flow_queue_write_responses(mut t, plan, rom_md5)
+}
+
+priv fn flow_approval(
+    plan: blood_esp32_flasher_plan.WritePlan,
+    physical: PhysicalFlashEvidence,
+    generation: u64,
+    direct_ack: bool,
+) -> WriteApproval {
+    WriteApproval {
+        token: compute_fake_approval_token(plan, physical, generation, direct_ack),
+        connection_generation: generation,
+        direct_boot_ack: direct_ack,
+    }
+}
+
+priv fn flow_request_payload(frame: [u8]) -> Vec<u8> fails { FlasherError } {
+    slip_decode_frame(frame)?
+}
+
+priv fn flow_request_op(frame: [u8]) -> u8 fails { FlasherError } {
+    let payload: Vec<u8> = flow_request_payload(frame)?
+    payload[1u64]
+}
+
+priv fn flow_assert_ops(writes: [Vec<u8>], expected: [u8]) -> () fails { FlasherError } {
+    assert writes.len() == expected.len()
+    for i in 0..expected.len() {
+        assert flow_request_op(writes[i].view_of())? == expected[i]
+    }
+}
+
+priv fn flow_assert_no_ops(writes: [Vec<u8>], forbidden: [u8]) -> () fails { FlasherError } {
+    for write in writes {
+        let op: u8 = flow_request_op(write.view_of())?
+        for bad in forbidden {
+            assert op != bad
+        }
+    }
+}
+
+// --- Complete success paths and exact wire evidence ---
+
+test "write flow fake direct-boot exact sequence wire blocks and logical MD5" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x601u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let info: Vec<u8> = flow_security_data(0u32, 0u8, [0u8; 7], 13u32)
+        let t: Transport = Transport.fake()
+        flow_queue_full_success(mut t, plan, info.view_of(), flow_good_words(), plan.prepared_md5)
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 7u64, true)
+        let outcome: WriteOutcome = run_fake_write_flow(mut c, plan, physical, 7u64, approval)?
+
+        assert outcome.state == .DoneVerified
+        assert outcome.closed
+        assert outcome.blocks_written == 2u64
+        assert outcome.verified_md5 == "afadcf7e27f2c46ea63a9fc05b7bdd9d"
+        assert outcome.consumed_token == approval.token
+        assert !c.is_identity_validated()
+        let expected_states: [WriteState; 9] = [
+            .Idle, .Synced, .IdentityValidated, .EvidenceValidated, .FlashDetected,
+            .Armed, .Writing, .Verifying, .DoneVerified,
+        ]
+        assert outcome.states.len() == expected_states.len()
+        for i in 0..expected_states.len() {
+            assert outcome.states[i] == expected_states[i]
+        }
+
+        let writes: Vec<Vec<u8>> = c.transport.writes()
+        let expected_ops: [u8; 13] = [
+            ROM_OP_SYNC, ROM_OP_GET_SECURITY_INFO,
+            ROM_OP_READ_REG, ROM_OP_READ_REG, ROM_OP_READ_REG, ROM_OP_READ_REG, ROM_OP_READ_REG,
+            ROM_OP_SPI_ATTACH, ROM_OP_SPI_SET_PARAMS, ROM_OP_FLASH_BEGIN,
+            ROM_OP_FLASH_DATA, ROM_OP_FLASH_DATA, ROM_OP_SPI_FLASH_MD5,
+        ]
+        flow_assert_ops(writes.view_of(), expected_ops)?
+
+        // Exact allowlisted READ_REG order.
+        let expected_regs: [u32; 5] = [
+            REG_DIS_DOWNLOAD_MANUAL_ENCRYPT, REG_CRYPT_REVOKE_KEY, REG_SECURE_BOOT_KEY,
+            REG_REVISION, REG_FLASH_CAPABILITY,
+        ]
+        for i in 0..5u64 {
+            let payload: Vec<u8> = flow_request_payload(writes[2u64 + i].view_of())?
+            assert std.bytes.load_u32_le(payload.view_of(), 8u64) == expected_regs[i]
+        }
+
+        // SPI_SET_PARAMS uses detected physical size, not the ROM window.
+        let params: Vec<u8> = flow_request_payload(writes[8u64].view_of())?
+        assert std.bytes.load_u32_le(params.view_of(), 12u64) == 0x800000u32
+
+        // FLASH_BEGIN uses prepared logical size and aligned base, not wire size.
+        let begin: Vec<u8> = flow_request_payload(writes[9u64].view_of())?
+        assert std.bytes.load_u32_le(begin.view_of(), 8u64) == 0x604u32
+        assert std.bytes.load_u32_le(begin.view_of(), 12u64) == 2u32
+        assert std.bytes.load_u32_le(begin.view_of(), 16u64) == 0x400u32
+        assert std.bytes.load_u32_le(begin.view_of(), 20u64) == 0u32
+        assert std.bytes.load_u32_le(begin.view_of(), 24u64) == 0u32
+
+        // Both FLASH_DATA requests carry full 0x400 wire blocks and checksum
+        // the padded bytes. The second block has 0x204 logical + 0x1FC 0xFF.
+        for seq in 0..2u64 {
+            let payload: Vec<u8> = flow_request_payload(writes[10u64 + seq].view_of())?
+            assert payload.len() == 8u64 + 16u64 + 0x400u64
+            assert std.bytes.load_u32_le(payload.view_of(), 8u64) == 0x400u32
+            assert std.bytes.load_u32_le(payload.view_of(), 12u64) == seq.to_u32()
+            let block: [u8] = payload.view_of()[24u64..payload.len()]
+            assert std.bytes.load_u32_le(payload.view_of(), 4u64) == rom_checksum(block).to_u32()
+            let .Some(logical) = blood_esp32_flasher_plan.plan_chunk(plan, seq) else { assert false }
+            for i in 0..logical.len() {
+                assert block[i] == logical[i]
+            }
+            for i in logical.len()..0x400u64 {
+                assert block[i] == 0xFFu8
+            }
+        }
+        let second: Vec<u8> = flow_request_payload(writes[11u64].view_of())?
+        assert second.len() - 24u64 - 0x204u64 == 0x1FCu64
+
+        // SPI_FLASH_MD5 covers [0, 0x604), never the 0x800 wire range.
+        let md5: Vec<u8> = flow_request_payload(writes[12u64].view_of())?
+        assert std.bytes.load_u32_le(md5.view_of(), 8u64) == 0u32
+        assert std.bytes.load_u32_le(md5.view_of(), 12u64) == 0x604u32
+        assert std.bytes.load_u32_le(md5.view_of(), 16u64) == 0u32
+        assert std.bytes.load_u32_le(md5.view_of(), 20u64) == 0u32
+    }
+}
+
+test "write flow fake ESP sector prefix uses aligned logical ranges" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_esp_plan(0x100u64, 0x1800u64, 0u8, 0u16, 0u16)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let info: Vec<u8> = flow_security_data(0u32, 0u8, [0u8; 7], 13u32)
+        let t: Transport = Transport.fake()
+        flow_queue_full_success(mut t, plan, info.view_of(), flow_good_words(), plan.prepared_md5)
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 8u64, false)
+        let outcome: WriteOutcome = run_fake_write_flow(mut c, plan, physical, 8u64, approval)?
+        assert outcome.blocks_written == 3u64
+        assert outcome.verified_md5 == "522799ca5e5d2f0114681b54492b0ef7"
+
+        let writes: Vec<Vec<u8>> = c.transport.writes()
+        let begin: Vec<u8> = flow_request_payload(writes[9u64].view_of())?
+        assert std.bytes.load_u32_le(begin.view_of(), 8u64) == 0x900u32
+        assert std.bytes.load_u32_le(begin.view_of(), 12u64) == 3u32
+        assert std.bytes.load_u32_le(begin.view_of(), 20u64) == 0x1000u32
+        let md5: Vec<u8> = flow_request_payload(writes[13u64].view_of())?
+        assert std.bytes.load_u32_le(md5.view_of(), 8u64) == 0x1000u32
+        assert std.bytes.load_u32_le(md5.view_of(), 12u64) == 0x900u32
+
+        // First wire block is entirely sector-prefix 0xFF; prefix is logical
+        // and therefore included in MD5, unlike final wire-only padding.
+        let first: Vec<u8> = flow_request_payload(writes[10u64].view_of())?
+        for i in 24u64..24u64 + 0x400u64 {
+            assert first[i] == 0xFFu8
+        }
+    }
+}
+
+test "write flow fake timeout settings and absolute deadlines are wired" {
+    provide { std.os.Libc, std.sys.Host } {
+        // 400000 bytes produces erase=16s and MD5=3.2s, both above the 3s floor.
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(400000u64)?
+        assert plan.num_blocks == 391u64
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let info: Vec<u8> = flow_security_data(0u32, 0u8, [0u8; 7], 13u32)
+        let t: Transport = Transport.fake()
+        flow_queue_full_success(mut t, plan, info.view_of(), flow_good_words(), plan.prepared_md5)
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 9u64, true)
+        let before: u64 = std.perf.now_ns()
+        let outcome: WriteOutcome = run_fake_write_flow(mut c, plan, physical, 9u64, approval)?
+        let after: u64 = std.perf.now_ns()
+        assert outcome.blocks_written == 391u64
+
+        let settings: Vec<u64> = c.transport.recorded_read_timeout_settings()
+        let expected: [u64; 6] = [
+            TTY_SYNC_TIMEOUT_NS,
+            TTY_DEFAULT_TIMEOUT_NS,
+            16_000_000_000u64,
+            TTY_DEFAULT_TIMEOUT_NS,
+            3_200_000_000u64,
+            TTY_DEFAULT_TIMEOUT_NS,
+        ]
+        assert settings.len() == expected.len()
+        for i in 0..expected.len() {
+            assert settings[i] == expected[i]
+        }
+
+        // 8 sync + 1 security + 5 registers + attach + params + begin +
+        // 391 data + 1 MD5 = 409 responses, each with one scripted frame read.
+        let deadlines: Vec<u64> = c.transport.recorded_read_deadlines()
+        assert deadlines.len() == 409u64
+        let begin_deadline: u64 = deadlines[16u64]
+        assert begin_deadline >= std.u64.saturating_add(before, 16_000_000_000u64)
+        assert begin_deadline <= std.u64.saturating_add(after, 16_000_000_000u64)
+        let md5_deadline: u64 = deadlines[408u64]
+        assert md5_deadline >= std.u64.saturating_add(before, 3_200_000_000u64)
+        assert md5_deadline <= std.u64.saturating_add(after, 3_200_000_000u64)
+    }
+}
+
+// --- Preflight and approval boundaries: zero serial writes ---
+
+test "write flow preflight rejects stale token generation and plan tampering with zero writes" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+
+        let c1: RomClient = RomClient.new(Transport.fake())
+        let bad: WriteApproval = flow_approval(plan, physical, 2u64, true)
+        bad.token = "0000000000000000000000000000000000000000000000000000000000000000"
+        let bad_token: bool = try {
+            let _ = run_fake_write_flow(mut c1, plan, physical, 2u64, bad)?
+            false
+        } catch {
+            FlasherError.WriteFlowApproval { .. } => true,
+            _ => ?,
+        }
+        assert bad_token
+        assert c1.transport.writes().len() == 0u64
+
+        let c2: RomClient = RomClient.new(Transport.fake())
+        let stale: WriteApproval = flow_approval(plan, physical, 2u64, true)
+        let generation: bool = try {
+            let _ = run_fake_write_flow(mut c2, plan, physical, 3u64, stale)?
+            false
+        } catch {
+            FlasherError.WriteFlowApproval { .. } => true,
+            _ => ?,
+        }
+        assert generation
+        assert c2.transport.writes().len() == 0u64
+
+        let c3: RomClient = RomClient.new(Transport.fake())
+        let tampered: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        tampered.num_blocks = tampered.num_blocks + 1u64
+        let approval3: WriteApproval = flow_approval(tampered, physical, 2u64, true)
+        let integrity: bool = try {
+            let _ = run_fake_write_flow(mut c3, tampered, physical, 2u64, approval3)?
+            false
+        } catch {
+            FlasherError.WriteFlowPlanInvalid { .. } => true,
+            _ => ?,
+        }
+        assert integrity
+        assert c3.transport.writes().len() == 0u64
+    }
+}
+
+test "write flow preflight rejects bad physical evidence and insufficient bounds with zero writes" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        let bad_sfdp: PhysicalFlashEvidence = PhysicalFlashEvidence {
+            method: .Sfdp,
+            identifier: 0u32,
+            size: 0x800000u64,
+        }
+        let c1: RomClient = RomClient.new(Transport.fake())
+        let approval1: WriteApproval = flow_approval(plan, bad_sfdp, 1u64, true)
+        let sfdp_rejected: bool = try {
+            let _ = run_fake_write_flow(mut c1, plan, bad_sfdp, 1u64, approval1)?
+            false
+        } catch {
+            FlasherError.WriteFlowPhysicalFlash { .. } => true,
+            _ => ?,
+        }
+        assert sfdp_rejected
+        assert c1.transport.writes().len() == 0u64
+
+        let bad_id: PhysicalFlashEvidence = PhysicalFlashEvidence {
+            method: .FlashId,
+            identifier: 0xFFFFFFu32,
+            size: 0x800000u64,
+        }
+        let c2: RomClient = RomClient.new(Transport.fake())
+        let approval2: WriteApproval = flow_approval(plan, bad_id, 1u64, true)
+        let id_rejected: bool = try {
+            let _ = run_fake_write_flow(mut c2, plan, bad_id, 1u64, approval2)?
+            false
+        } catch {
+            FlasherError.WriteFlowPhysicalFlash { .. } => true,
+            _ => ?,
+        }
+        assert id_rejected
+        assert c2.transport.writes().len() == 0u64
+
+        let unknown: PhysicalFlashEvidence = flow_physical(0x800001u64)
+        let c3: RomClient = RomClient.new(Transport.fake())
+        let approval3: WriteApproval = flow_approval(plan, unknown, 1u64, true)
+        let size_rejected: bool = try {
+            let _ = run_fake_write_flow(mut c3, plan, unknown, 1u64, approval3)?
+            false
+        } catch {
+            FlasherError.WriteFlowPhysicalFlash { .. } => true,
+            _ => ?,
+        }
+        assert size_rejected
+        assert c3.transport.writes().len() == 0u64
+
+        // The sector-rounded erase end is 0x102000, above this valid 1 MiB
+        // detection, so preflight must reject before any serial write.
+        let large: blood_esp32_flasher_plan.WritePlan = flow_esp_plan(0x100u64, 0x100800u64, 0u8, 0u16, 0u16)?
+        let tiny: PhysicalFlashEvidence = flow_physical(0x100000u64)
+        let c4: RomClient = RomClient.new(Transport.fake())
+        let approval4: WriteApproval = flow_approval(large, tiny, 1u64, false)
+        let bounds_rejected: bool = try {
+            let _ = run_fake_write_flow(mut c4, large, tiny, 1u64, approval4)?
+            false
+        } catch {
+            FlasherError.WriteFlowPlanInvalid { .. } => true,
+            _ => ?,
+        }
+        assert bounds_rejected
+        assert c4.transport.writes().len() == 0u64
+    }
+}
+
+test "write flow direct-boot acknowledgment is mandatory before any write" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let c: RomClient = RomClient.new(Transport.fake())
+        let approval: WriteApproval = flow_approval(plan, physical, 1u64, false)
+        let rejected: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 1u64, approval)?
+            false
+        } catch {
+            FlasherError.WriteFlowDirectBootAckRequired => true,
+            _ => ?,
+        }
+        assert rejected
+        assert c.transport.writes().len() == 0u64
+    }
+}
+
+test "write flow fake approval token is single-use even before protocol I/O" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let c: RomClient = RomClient.new(Transport.fake())
+        let approval: WriteApproval = flow_approval(plan, physical, 4u64, true)
+        let consumed: str = fake_write_preflight(mut c, plan, physical, 4u64, approval)?
+        assert consumed == approval.token
+        assert c.transport.write_approval_token_used(approval.token)
+        assert c.transport.writes().len() == 0u64
+
+        let reused: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 4u64, approval)?
+            false
+        } catch {
+            FlasherError.WriteFlowApprovalAlreadyUsed => true,
+            _ => ?,
+        }
+        assert reused
+        assert c.transport.writes().len() == 0u64
+        assert !c.is_identity_validated()
+    }
+}
+
+test "write flow TTY rejection leaves the real transport open and untouched" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, TTY_DEFAULT_TIMEOUT_NS, TTY_DEFAULT_TIMEOUT_NS)?
+        let c: RomClient = RomClient.new(Transport.tty(move ty))
+        let approval: WriteApproval = flow_approval(plan, physical, 1u64, true)
+        let rejected: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 1u64, approval)?
+            false
+        } catch {
+            FlasherError.WriteFlowRequiresFake => true,
+            _ => ?,
+        }
+        assert rejected
+        match c.transport {
+            .Tty(ty) => assert ty.is_open(),
+            .Fake(_) => assert false,
+        }
+        // Cleanup is explicit and only after the untouched assertion.
+        c.close()?
+        pair.close()
+    }
+}
+
+// --- Pure security, revision, and capability policy ---
+
+test "write flow security evidence accepts zero policy and rejects every flag class" {
+    let info: SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, [0u8; 7], 13u32).view_of())?
+    validate_security_evidence(info, 0u32, 0u32, 0u32)?
+
+    let aggressive: SecurityInfo = security_info_parse(flow_security_data(SEC_FLAG_SECURE_BOOT_AGGRESSIVE_REVOKE, 0u8, [0u8; 7], 13u32).view_of())?
+    let aggressive_rejected: bool = try {
+        validate_security_evidence(aggressive, 0u32, 0u32, EFUSE_SECURE_BOOT_AGGRESSIVE_REVOKE)?
+        false
+    } catch {
+        FlasherError.WriteFlowSecurity { .. } => true,
+        _ => ?,
+    }
+    assert aggressive_rejected
+
+    let revoke: SecurityInfo = security_info_parse(flow_security_data(SEC_FLAG_SECURE_BOOT_KEY_REVOKE0, 0u8, [0u8; 7], 13u32).view_of())?
+    let revoke_rejected: bool = try {
+        validate_security_evidence(revoke, 0u32, 1u32 << 21u32, 0u32)?
+        false
+    } catch {
+        FlasherError.WriteFlowSecurity { .. } => true,
+        _ => ?,
+    }
+    assert revoke_rejected
+
+    let jtag: SecurityInfo = security_info_parse(flow_security_data(SEC_FLAG_SOFT_DIS_JTAG, 0u8, [0u8; 7], 13u32).view_of())?
+    let jtag_rejected: bool = try {
+        validate_security_evidence(jtag, 0u32, 0u32, 0u32)?
+        false
+    } catch {
+        FlasherError.WriteFlowSecurity { .. } => true,
+        _ => ?,
+    }
+    assert jtag_rejected
+
+    let manual_disabled: bool = try {
+        validate_security_evidence(info, EFUSE_DIS_DOWNLOAD_MANUAL_ENCRYPT, 0u32, 0u32)?
+        false
+    } catch {
+        FlasherError.WriteFlowSecurity { .. } => true,
+        _ => ?,
+    }
+    assert manual_disabled
+}
+
+test "write flow security evidence cross-checks crypt revoke and secure-boot words" {
+    let info: SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, [0u8; 7], 13u32).view_of())?
+    let crypt_mismatch: bool = try {
+        validate_security_evidence(info, 0u32, 1u32 << 18u32, 0u32)?
+        false
+    } catch {
+        FlasherError.WriteFlowEvidenceMismatch { check } => check == "flash_crypt_cnt",
+        _ => ?,
+    }
+    assert crypt_mismatch
+
+    let boot_mismatch: bool = try {
+        validate_security_evidence(info, 0u32, 0u32, EFUSE_SECURE_BOOT_EN)?
+        false
+    } catch {
+        FlasherError.WriteFlowEvidenceMismatch { check } => check == "secure_boot_en",
+        _ => ?,
+    }
+    assert boot_mismatch
+
+    let aggressive_mismatch: bool = try {
+        validate_security_evidence(info, 0u32, 0u32, EFUSE_SECURE_BOOT_AGGRESSIVE_REVOKE)?
+        false
+    } catch {
+        FlasherError.WriteFlowEvidenceMismatch { check } => check == "secure_boot_aggressive_revoke",
+        _ => ?,
+    }
+    assert aggressive_mismatch
+
+    let revoke_mismatch: bool = try {
+        validate_security_evidence(info, 0u32, 1u32 << 21u32, 0u32)?
+        false
+    } catch {
+        FlasherError.WriteFlowEvidenceMismatch { check } => check == "secure_boot_key_revoke_0",
+        _ => ?,
+    }
+    assert revoke_mismatch
+
+    let odd_info: SecurityInfo = security_info_parse(flow_security_data(0u32, 1u8, [0u8; 7], 13u32).view_of())?
+    let odd_rejected: bool = try {
+        validate_security_evidence(odd_info, 0u32, 1u32 << 18u32, 0u32)?
+        false
+    } catch {
+        FlasherError.FlashCryptCountOdd { count } => count == 1u8,
+        _ => ?,
+    }
+    assert odd_rejected
+}
+
+test "write flow key purposes are cross-checked and unsafe or unverified purposes stop" {
+    let purposes: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let info: SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, purposes, 13u32).view_of())?
+    let mismatch: bool = try {
+        validate_security_evidence(info, 0u32, 4u32 << 24u32, 0u32)?
+        false
+    } catch {
+        FlasherError.WriteFlowEvidenceMismatch { check } => check == "key_purpose_0",
+        _ => ?,
+    }
+    assert mismatch
+
+    let xts_purposes: [u8; 7] = [4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let xts: SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, xts_purposes, 13u32).view_of())?
+    let xts_rejected: bool = try {
+        validate_security_evidence(xts, 0u32, 4u32 << 24u32, 0u32)?
+        false
+    } catch {
+        FlasherError.WriteFlowKeyPurpose { index } => index == 0u64,
+        _ => ?,
+    }
+    assert xts_rejected
+
+    let unverified_purposes: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let unverified: SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, unverified_purposes, 13u32).view_of())?
+    let unverified_rejected: bool = try {
+        validate_security_evidence(unverified, 0u32, 0u32, 0u32)?
+        false
+    } catch {
+        FlasherError.WriteFlowKeyPurpose { index } => index == 6u64,
+        _ => ?,
+    }
+    assert unverified_rejected
+}
+
+test "write flow live revision and flash capability are independently enforced" {
+    let esp: blood_esp32_flasher_plan.WritePlan = flow_esp_plan(0x100u64, 0u64, 0u8, 300u16, 302u16)?
+    let old_revision: bool = try {
+        validate_live_revision_and_capability(esp, flow_revision_word(0u32, 0u32, 2u32), 0u32, 0x800000u64)?
+        false
+    } catch {
+        FlasherError.WriteFlowRevisionIncompatible => true,
+        _ => ?,
+    }
+    assert old_revision
+    validate_live_revision_and_capability(esp, flow_revision_word(0u32, 3u32, 0u32), 0u32, 0x800000u64)?
+
+    let direct: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+    validate_live_revision_and_capability(direct, flow_revision_word(1u32, 0u32, 2u32), 2u32, 0x800000u64)?
+    let cap_mismatch: bool = try {
+        validate_live_revision_and_capability(direct, flow_revision_word(1u32, 0u32, 2u32), 2u32, 0x400000u64)?
+        false
+    } catch {
+        FlasherError.WriteFlowFlashCapability { .. } => true,
+        _ => ?,
+    }
+    assert cap_mismatch
+    let unknown_cap: bool = try {
+        validate_live_revision_and_capability(direct, flow_revision_word(1u32, 0u32, 2u32), 3u32, 0x800000u64)?
+        false
+    } catch {
+        FlasherError.WriteFlowFlashCapability { .. } => true,
+        _ => ?,
+    }
+    assert unknown_cap
+    let unknown_pkg: bool = try {
+        validate_live_revision_and_capability(direct, flow_revision_word(2u32, 0u32, 2u32), 2u32, 0x800000u64)?
+        false
+    } catch {
+        FlasherError.WriteFlowFlashCapability { .. } => true,
+        _ => ?,
+    }
+    assert unknown_pkg
+    // QFN40/pkg0 has no capability bound; physical evidence is still required.
+    validate_live_revision_and_capability(direct, flow_revision_word(0u32, 0u32, 2u32), 7u32, 0x800000u64)?
+}
+
+// --- Full-flow stop conditions ---
+
+test "write flow zero sync values stop after one request and spend the token" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let t: Transport = Transport.fake()
+        flow_queue_sync(mut t, true)
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 5u64, true)
+        let rejected: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 5u64, approval)?
+            false
+        } catch {
+            FlasherError.WriteFlowSecurity { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        let writes: Vec<Vec<u8>> = c.transport.writes()
+        assert writes.len() == 1u64
+        assert flow_request_op(writes[0u64].view_of())? == ROM_OP_SYNC
+        assert c.transport.write_approval_token_used(approval.token)
+        assert !c.is_identity_validated()
+    }
+}
+
+test "write flow inconsistent sync header Size stops after one request" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let t: Transport = Transport.fake()
+        for i in 0..ROM_SYNC_RESPONSES {
+            let pkt: Vec<u8> = Vec.new<u8>()
+            pkt.push(ROM_DIR_RESPONSE)
+            pkt.push(ROM_OP_SYNC)
+            // Actual post-header byte count is 4 (the trailer), but Size says 5.
+            // Status positioning remains valid and every value is nonzero.
+            pkt.push_u16_le(5u16)
+            pkt.push_u32_le(0x2000u32 + i.to_u32())
+            pkt.push(0u8)
+            pkt.push(0u8)
+            pkt.push(0u8)
+            pkt.push(0u8)
+            t.queue_read(.Data { bytes: slip_encode(pkt.view_of()) })
+        }
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 5u64, true)
+        let rejected: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 5u64, approval)?
+            false
+        } catch {
+            FlasherError.WriteFlowSecurity { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        let writes: Vec<Vec<u8>> = c.transport.writes()
+        assert writes.len() == 1u64
+        assert flow_request_op(writes[0u64].view_of())? == ROM_OP_SYNC
+        assert c.transport.write_approval_token_used(approval.token)
+        assert !c.is_identity_validated()
+    }
+}
+
+test "write flow anomalous C6 header length stops before register reads" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let t: Transport = Transport.fake()
+        flow_queue_sync(mut t, false)
+        let info: Vec<u8> = flow_security_data(0u32, 0u8, [0u8; 7], 13u32)
+        let pkt: Vec<u8> = Vec.new<u8>()
+        pkt.push(ROM_DIR_RESPONSE)
+        pkt.push(ROM_OP_GET_SECURITY_INFO)
+        pkt.push_u16_le((info.len() + 4u64 + 1u64).to_u16()) // inconsistent Size
+        pkt.push_u32_le(0u32)
+        pkt.push_bytes(info.view_of())
+        pkt.push(0u8)
+        pkt.push(0u8)
+        pkt.push(0u8)
+        pkt.push(0u8)
+        t.queue_read(.Data { bytes: slip_encode(pkt.view_of()) })
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 5u64, true)
+        let rejected: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 5u64, approval)?
+            false
+        } catch {
+            FlasherError.WriteFlowSecurity { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        let writes: Vec<Vec<u8>> = c.transport.writes()
+        assert writes.len() == 2u64
+        flow_assert_no_ops(writes.view_of(), [ROM_OP_READ_REG, ROM_OP_SPI_ATTACH, ROM_OP_FLASH_BEGIN, ROM_OP_FLASH_DATA, ROM_OP_SPI_FLASH_MD5])?
+    }
+}
+
+test "write flow eFuse mismatch and extended flags stop before SPI attach" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let info: Vec<u8> = flow_security_data(0u32, 0u8, [0u8; 7], 13u32)
+        let words: FlowWords = FlowWords {
+            dis_download: 0u32,
+            crypt_revoke_key: 1u32 << 18u32,
+            secure_boot_key: 0u32,
+            revision: flow_revision_word(1u32, 0u32, 2u32),
+            flash_cap: 2u32,
+        }
+        let t: Transport = Transport.fake()
+        flow_queue_identity(mut t, info.view_of(), words)
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 6u64, true)
+        let mismatch: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 6u64, approval)?
+            false
+        } catch {
+            FlasherError.WriteFlowEvidenceMismatch { check } => check == "flash_crypt_cnt",
+            _ => ?,
+        }
+        assert mismatch
+        let writes: Vec<Vec<u8>> = c.transport.writes()
+        assert writes.len() == 7u64
+        flow_assert_no_ops(writes.view_of(), [ROM_OP_SPI_ATTACH, ROM_OP_SPI_SET_PARAMS, ROM_OP_FLASH_BEGIN, ROM_OP_FLASH_DATA, ROM_OP_SPI_FLASH_MD5])?
+        assert !c.is_identity_validated()
+    }
+
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x100u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let info: Vec<u8> = flow_security_data(SEC_FLAG_SECURE_BOOT_AGGRESSIVE_REVOKE, 0u8, [0u8; 7], 13u32)
+        let words: FlowWords = FlowWords {
+            dis_download: 0u32,
+            crypt_revoke_key: 0u32,
+            secure_boot_key: EFUSE_SECURE_BOOT_AGGRESSIVE_REVOKE,
+            revision: flow_revision_word(1u32, 0u32, 2u32),
+            flash_cap: 2u32,
+        }
+        let t: Transport = Transport.fake()
+        flow_queue_identity(mut t, info.view_of(), words)
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 6u64, true)
+        let rejected: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 6u64, approval)?
+            false
+        } catch {
+            FlasherError.WriteFlowSecurity { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        let writes: Vec<Vec<u8>> = c.transport.writes()
+        flow_assert_no_ops(writes.view_of(), [ROM_OP_SPI_ATTACH, ROM_OP_FLASH_BEGIN, ROM_OP_FLASH_DATA, ROM_OP_SPI_FLASH_MD5])?
+        assert !c.is_identity_validated()
+    }
+}
+
+test "write flow disconnect during FLASH_DATA stops without reconnect or MD5" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x601u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let info: Vec<u8> = flow_security_data(0u32, 0u8, [0u8; 7], 13u32)
+        let t: Transport = Transport.fake()
+        flow_queue_identity(mut t, info.view_of(), flow_good_words())
+        t.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_SPI_ATTACH) })
+        t.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_SPI_SET_PARAMS) })
+        t.queue_read(.Data { bytes: ok_frame_rom(ROM_OP_FLASH_BEGIN) })
+        t.queue_read(.Disconnect)
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 10u64, true)
+        let disconnected: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 10u64, approval)?
+            false
+        } catch {
+            FlasherError.TransportDisconnected => true,
+            _ => ?,
+        }
+        assert disconnected
+        let writes: Vec<Vec<u8>> = c.transport.writes()
+        assert writes.len() == 11u64
+        flow_assert_no_ops(writes.view_of(), [ROM_OP_SPI_FLASH_MD5])?
+        let sync_count: u64 = 0u64
+        for write in writes.view_of() {
+            if flow_request_op(write.view_of())? == ROM_OP_SYNC {
+                sync_count = sync_count + 1u64
+            }
+        }
+        assert sync_count == 1u64
+        assert !c.is_identity_validated()
+    }
+}
+
+test "write flow MD5 mismatch stops without retry and all-FF has distinct error" {
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x601u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let info: Vec<u8> = flow_security_data(0u32, 0u8, [0u8; 7], 13u32)
+        let wrong: str = "00000000000000000000000000000000"
+        let t: Transport = Transport.fake()
+        flow_queue_full_success(mut t, plan, info.view_of(), flow_good_words(), wrong)
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 11u64, true)
+        let mismatch: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 11u64, approval)?
+            false
+        } catch {
+            FlasherError.Md5Mismatch { expected, found } =>
+                expected == plan.prepared_md5 && found == wrong,
+            _ => ?,
+        }
+        assert mismatch
+        let writes: Vec<Vec<u8>> = c.transport.writes()
+        let md5_count: u64 = 0u64
+        for write in writes.view_of() {
+            if flow_request_op(write.view_of())? == ROM_OP_SPI_FLASH_MD5 {
+                md5_count = md5_count + 1u64
+            }
+        }
+        assert md5_count == 1u64
+        assert !c.is_identity_validated()
+    }
+
+    provide { std.os.Libc, std.sys.Host } {
+        let plan: blood_esp32_flasher_plan.WritePlan = flow_direct_plan(0x601u64)?
+        let physical: PhysicalFlashEvidence = flow_physical(0x800000u64)
+        let info: Vec<u8> = flow_security_data(0u32, 0u8, [0u8; 7], 13u32)
+        // Independent hashlib oracle for MD5(0xFF * 0x604).
+        let empty: str = "0a58cd08dbc02d356a1355a1700b952b"
+        let t: Transport = Transport.fake()
+        flow_queue_full_success(mut t, plan, info.view_of(), flow_good_words(), empty)
+        let c: RomClient = RomClient.new(move t)
+        let approval: WriteApproval = flow_approval(plan, physical, 11u64, true)
+        let empty_rejected: bool = try {
+            let _ = run_fake_write_flow(mut c, plan, physical, 11u64, approval)?
+            false
+        } catch {
+            FlasherError.WriteFlowMd5RegionEmpty { size } => size == 0x604u64,
+            _ => ?,
+        }
+        assert empty_rejected
+        assert !c.is_identity_validated()
+    }
+}
+
+test "sync report exposes mixed zero values and header consistency" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        for i in 0..ROM_SYNC_RESPONSES {
+            let value: u32 = if i == 0u64 { 0u32 } else { 1u32 }
+            t.queue_read(.Data { bytes: build_response_frame(ROM_OP_SYNC, value, [], 0u8, 0u8, 4u64) })
+        }
+        let c: RomClient = RomClient.new(move t)
+        let report: SyncReport = c.sync_report()?
+        assert report.responses == 8u64
+        assert report.zero_values == 1u64
+        assert report.nonzero_values == 7u64
+        assert !SyncReport.stub_detected(report)
+        assert report.header_consistent
+    }
+}
