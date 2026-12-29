@@ -1,0 +1,426 @@
+namespace blood_esp32_core
+
+/// A structured GPIO transition event for cooperative/animation consumers.
+/// Sequence numbers are monotonically increasing from 0 across the machine lifetime.
+@derive(Copy, Show)
+pub struct GpioEvent {
+    /// Monotonically increasing sequence number (0-based, per Gpio instance).
+    seq: u64,
+    /// Pin number that changed output level.
+    pin: u32,
+    /// New output level: true = high, false = low.
+    high: bool,
+    /// Output-enable state for this pin at the time of the transition.
+    enabled: bool,
+    /// Function-select value for this pin at the time of the transition.
+    func_sel: u32,
+}
+
+/// Snapshot of a single GPIO pin's state.
+@derive(Copy, Show)
+pub struct GpioPinState {
+    /// Current output level: true = high, false = low.
+    output_level: bool,
+    /// Current output-enable state.
+    output_enable: bool,
+    /// Current function-select value.
+    func_sel: u32,
+    /// Current host-injected input level. Invalid/high-Z inputs read low.
+    input_level: bool,
+}
+
+/// GPIO model: tracks output value, output enable, and per-pin function select.
+/// Human-readable transition diagnostics are appended to `diag` (drained to stderr
+/// by the native CLI). Structured `GpioEvent`s are appended to `events` (drained by
+/// cooperative consumers such as a browser animation loop).
+pub struct Gpio {
+    /// Output value register (bit per pin).
+    out: u32,
+    /// Output enable register (bit per pin).
+    enable: u32,
+    /// Per-pin output function select (indexed by pin number).
+    func_out_sel: Map<u32, u32>,
+    /// Diagnostic lines pending drain to stderr.
+    diag: Vec<u8>,
+    /// Structured transition events pending drain.
+    events: Vec<GpioEvent>,
+    /// Next event sequence number.
+    event_seq: u64,
+    /// Number of pins modelled.
+    pin_count: u32,
+    /// Host-injected input levels, independent of output registers.
+    input_level: u32,
+    /// Bits with a deterministic injected level; other inputs read as low.
+    input_valid: u32,
+    /// Implemented pin mask for the GPIO IN register.
+    input_mask: u32,
+}
+
+pub fn Gpio.new(pin_count: u32) -> Gpio {
+    let input_mask: u32 = if pin_count >= 32u32 {
+        0xffff_ffffu32
+    } else {
+        (1u32 << pin_count) - 1u32
+    }
+    Gpio {
+        out: 0u32,
+        enable: 0u32,
+        func_out_sel: Map.new<u32, u32>(),
+        diag: Vec.new<u8>(),
+        events: Vec.new<GpioEvent>(),
+        event_seq: 0u64,
+        pin_count,
+        input_level: 0u32,
+        input_valid: 0u32,
+        input_mask,
+    }
+}
+
+/// Appends a diagnostic line to the buffer.
+priv fn Gpio.log(mut g: Gpio, msg: str) {
+    g.diag.push_str(msg)
+    g.diag.push_byte(0x0au8)
+}
+
+/// Handles a 32-bit MMIO read at `offset` from the GPIO base.
+pub fn Gpio.read(g: Gpio, offset: u32) -> Option<u32> {
+    match offset {
+        GPIO_OUT_OFFSET => .Some(g.out),
+        GPIO_IN_OFFSET => .Some(g.input_level & g.input_valid & g.input_mask),
+        GPIO_ENABLE_OFFSET => .Some(g.enable),
+        _ => {
+            if offset >= GPIO_FUNC_OUT_SEL_BASE {
+                let pin: u32 = (offset - GPIO_FUNC_OUT_SEL_BASE) >> 2u32
+                if pin < g.pin_count && (offset & 3u32) == 0u32 {
+                    .Some(g.func_out_sel.lookup(pin) ?? 0u32)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Handles a 32-bit MMIO write at `offset` from the GPIO base.
+/// Returns `true` if the offset is a writable register.
+pub fn Gpio.write(mut g: Gpio, offset: u32, value: u32) -> bool {
+    match offset {
+        GPIO_OUT_OFFSET => {
+            let old: u32 = g.out
+            g.out = value
+            g.log_transitions(old, value, "OUT")
+            true
+        }
+        GPIO_OUT_W1TS_OFFSET => {
+            let old: u32 = g.out
+            g.out = g.out | value
+            g.log_transitions(old, g.out, "OUT_W1TS")
+            true
+        }
+        GPIO_OUT_W1TC_OFFSET => {
+            let old: u32 = g.out
+            g.out = g.out & ~value
+            g.log_transitions(old, g.out, "OUT_W1TC")
+            true
+        }
+        GPIO_ENABLE_OFFSET => {
+            g.enable = value
+            true
+        }
+        GPIO_ENABLE_W1TS_OFFSET => {
+            g.enable = g.enable | value
+            true
+        }
+        GPIO_ENABLE_W1TC_OFFSET => {
+            g.enable = g.enable & ~value
+            true
+        }
+        _ => {
+            if offset >= GPIO_FUNC_OUT_SEL_BASE {
+                let pin: u32 = (offset - GPIO_FUNC_OUT_SEL_BASE) >> 2u32
+                if pin < g.pin_count && (offset & 3u32) == 0u32 {
+                    g.func_out_sel.insert(pin, value)
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Logs pin transitions for pins that changed between `old` and `new`.
+/// Emits both a human-readable diagnostic line and a structured `GpioEvent`.
+priv fn Gpio.log_transitions(mut g: Gpio, old: u32, new: u32, reg: str) {
+    let changed: u32 = old ^ new
+    if changed == 0u32 { return }
+    let pin: u32 = 0u32
+    while pin < g.pin_count {
+        let mask: u32 = 1u32 << pin
+        if changed & mask != 0u32 {
+            let high: bool = new & mask != 0u32
+            let enabled: bool = g.enable & mask != 0u32
+            let level: str = if high { "high" } else { "low" }
+            let enabled_str: str = if enabled { "enabled" } else { "disabled" }
+            g.log("gpio: pin $pin $level ($reg, output $enabled_str)")
+            let func_sel: u32 = g.func_out_sel.lookup(pin) ?? 0u32
+            g.events.push(GpioEvent {
+                seq: g.event_seq,
+                pin,
+                high,
+                enabled,
+                func_sel,
+            })
+            g.event_seq += 1u64
+        }
+        pin += 1u32
+    }
+}
+
+/// Current output value.
+pub fn Gpio.out_value(g: Gpio) -> u32 {
+    g.out
+}
+
+/// Current output enable.
+pub fn Gpio.enable_value(g: Gpio) -> u32 {
+    g.enable
+}
+
+/// Injects one deterministic input level. Returns false for an invalid pin.
+/// Input changes are deliberately separate from output transition events.
+pub fn Gpio.set_input_level(mut g: Gpio, pin: u32, high: bool) -> bool {
+    if pin >= g.pin_count { return false }
+    let mask: u32 = 1u32 << pin
+    g.input_valid = g.input_valid | mask
+    if high {
+        g.input_level = g.input_level | mask
+    } else {
+        g.input_level = g.input_level & ~mask
+    }
+    true
+}
+
+/// Clears a host-injected level, returning the pin to deterministic high-Z
+/// behavior (GPIO IN reads zero for that bit). Returns false for invalid pins.
+pub fn Gpio.clear_input_level(mut g: Gpio, pin: u32) -> bool {
+    if pin >= g.pin_count { return false }
+    let mask: u32 = 1u32 << pin
+    g.input_valid = g.input_valid & ~mask
+    g.input_level = g.input_level & ~mask
+    true
+}
+
+/// Current deterministic GPIO IN value.
+pub fn Gpio.input_value(g: Gpio) -> u32 {
+    g.input_level & g.input_valid & g.input_mask
+}
+
+/// Function select for `pin`.
+pub fn Gpio.func_sel(g: Gpio, pin: u32) -> u32 {
+    g.func_out_sel.lookup(pin) ?? 0u32
+}
+
+/// Returns a snapshot of `pin`'s current state. Invalid pins return an
+/// inert all-low/high-Z state rather than shifting by an invalid amount.
+pub fn Gpio.pin_state(g: Gpio, pin: u32) -> GpioPinState {
+    if pin >= g.pin_count {
+        return GpioPinState {
+            output_level: false,
+            output_enable: false,
+            func_sel: 0u32,
+            input_level: false,
+        }
+    }
+    let mask: u32 = 1u32 << pin
+    GpioPinState {
+        output_level: g.out & mask != 0u32,
+        output_enable: g.enable & mask != 0u32,
+        func_sel: g.func_out_sel.lookup(pin) ?? 0u32,
+        input_level: g.input_level & g.input_valid & mask != 0u32,
+    }
+}
+
+/// Number of pins modelled.
+pub fn Gpio.pin_count(g: Gpio) -> u32 {
+    g.pin_count
+}
+
+/// Drains pending diagnostics into `out`. Returns bytes drained.
+pub fn Gpio.drain_diag(mut g: Gpio, mut out: Vec<u8>) -> u64 {
+    let taken = std.mem.take(mut g.diag)
+    let n: u64 = taken.len()
+    for b in move taken { out.push(b) }
+    n
+}
+
+/// Drains pending structured events into `out`. Returns events drained.
+pub fn Gpio.drain_events(mut g: Gpio, mut out: Vec<GpioEvent>) -> u64 {
+    let taken = std.mem.take(mut g.events)
+    let n: u64 = taken.len()
+    for e in move taken { out.push(e) }
+    n
+}
+
+/// Number of pending structured events.
+pub fn Gpio.pending_events(g: Gpio) -> u64 {
+    g.events.len()
+}
+
+test "gpio out w1ts w1tc" {
+    let g = Gpio.new(22u32)
+    assert g.write(GPIO_OUT_W1TS_OFFSET, 0x4u32) // pin 2 high
+    assert g.out_value() == 0x4u32
+    assert g.write(GPIO_OUT_W1TC_OFFSET, 0x4u32) // pin 2 low
+    assert g.out_value() == 0u32
+    assert g.write(GPIO_OUT_OFFSET, 0x5u32)
+    assert g.out_value() == 0x5u32
+}
+
+test "gpio enable" {
+    let g = Gpio.new(22u32)
+    assert g.write(GPIO_ENABLE_W1TS_OFFSET, 0x4u32)
+    assert g.enable_value() == 0x4u32
+    assert g.write(GPIO_ENABLE_W1TC_OFFSET, 0x4u32)
+    assert g.enable_value() == 0u32
+    assert g.write(GPIO_ENABLE_OFFSET, 0xffu32)
+    assert g.enable_value() == 0xffu32
+}
+
+test "gpio func out sel" {
+    let g = Gpio.new(22u32)
+    let offset: u32 = GPIO_FUNC_OUT_SEL_BASE + 2u32 * 4u32 // pin 2
+    assert g.write(offset, 0x80u32)
+    assert g.func_sel(2u32) == 0x80u32
+    assert g.read(offset) == .Some(0x80u32)
+    assert g.func_sel(3u32) == 0u32
+}
+
+test "gpio pin2 transition diagnostics" {
+    let g = Gpio.new(22u32)
+    g.write(GPIO_ENABLE_W1TS_OFFSET, 0x4u32)
+    g.write(GPIO_OUT_W1TS_OFFSET, 0x4u32)
+    g.write(GPIO_OUT_W1TC_OFFSET, 0x4u32)
+    let diag = Vec.new<u8>()
+    Gpio.drain_diag(mut g, mut diag)
+    let text = std.text.from_utf8_lossy(diag.view_of())
+    assert text.contains("pin 2 high")
+    assert text.contains("pin 2 low")
+}
+
+test "gpio unknown offset rejected" {
+    let g = Gpio.new(22u32)
+    assert g.read(0x00u32) is .None
+    assert !g.write(0x00u32, 0u32)
+    assert g.read(0x10u32) is .None
+}
+
+test "gpio structured events sequence" {
+    let g = Gpio.new(22u32)
+    // Enable pin 2, set func_sel, then toggle high/low.
+    g.write(GPIO_ENABLE_W1TS_OFFSET, 0x4u32)
+    g.write(GPIO_FUNC_OUT_SEL_BASE + 2u32 * 4u32, 0x80u32)
+    g.write(GPIO_OUT_W1TS_OFFSET, 0x4u32) // pin 2 high
+    g.write(GPIO_OUT_W1TC_OFFSET, 0x4u32) // pin 2 low
+    assert g.pending_events() == 2u64
+    let events = Vec.new<GpioEvent>()
+    Gpio.drain_events(mut g, mut events)
+    assert events.len() == 2u64
+    // First event: pin 2 high, seq 0.
+    let e0: GpioEvent = events[0]
+    assert e0.seq == 0u64
+    assert e0.pin == 2u32
+    assert e0.high
+    assert e0.enabled
+    assert e0.func_sel == 0x80u32
+    // Second event: pin 2 low, seq 1.
+    let e1: GpioEvent = events[1]
+    assert e1.seq == 1u64
+    assert e1.pin == 2u32
+    assert !e1.high
+    assert e1.enabled
+    assert e1.func_sel == 0x80u32
+    // Drained: no more events.
+    assert g.pending_events() == 0u64
+}
+
+test "gpio events disabled pin" {
+    let g = Gpio.new(22u32)
+    // Toggle pin 3 without enabling it.
+    g.write(GPIO_OUT_W1TS_OFFSET, 0x8u32) // pin 3 high (not enabled)
+    let events = Vec.new<GpioEvent>()
+    Gpio.drain_events(mut g, mut events)
+    assert events.len() == 1u64
+    let e: GpioEvent = events[0]
+    assert e.pin == 3u32
+    assert e.high
+    assert !e.enabled // not enabled
+    assert e.func_sel == 0u32
+}
+
+test "gpio pin state snapshot" {
+    let g = Gpio.new(22u32)
+    // Initially all low/disabled/func_sel=0.
+    let s0: GpioPinState = g.pin_state(2u32)
+    assert !s0.output_level
+    assert !s0.output_enable
+    assert s0.func_sel == 0u32
+    // Enable + set func_sel + drive high.
+    g.write(GPIO_ENABLE_W1TS_OFFSET, 0x4u32)
+    g.write(GPIO_FUNC_OUT_SEL_BASE + 2u32 * 4u32, 0x80u32)
+    g.write(GPIO_OUT_W1TS_OFFSET, 0x4u32)
+    let s1: GpioPinState = g.pin_state(2u32)
+    assert s1.output_level
+    assert s1.output_enable
+    assert s1.func_sel == 0x80u32
+    // Drive low: level changes, enable/func_sel persist.
+    g.write(GPIO_OUT_W1TC_OFFSET, 0x4u32)
+    let s2: GpioPinState = g.pin_state(2u32)
+    assert !s2.output_level
+    assert s2.output_enable
+    assert s2.func_sel == 0x80u32
+    // Other pins unaffected.
+    let s3: GpioPinState = g.pin_state(5u32)
+    assert !s3.output_level
+    assert !s3.output_enable
+}
+
+test "gpio event seq monotonically increases across drains" {
+    let g = Gpio.new(22u32)
+    g.write(GPIO_OUT_W1TS_OFFSET, 0x4u32) // seq 0
+    let ev1 = Vec.new<GpioEvent>()
+    Gpio.drain_events(mut g, mut ev1)
+    assert ev1.len() == 1u64
+    assert ev1[0].seq == 0u64
+    g.write(GPIO_OUT_W1TC_OFFSET, 0x4u32) // seq 1
+    g.write(GPIO_OUT_W1TS_OFFSET, 0x4u32) // seq 2
+    let ev2 = Vec.new<GpioEvent>()
+    Gpio.drain_events(mut g, mut ev2)
+    assert ev2.len() == 2u64
+    assert ev2[0].seq == 1u64
+    assert ev2[1].seq == 2u64
+}
+
+test "gpio input injection is independent and bounds checked" {
+    let g = Gpio.new(22u32)
+    assert g.read(GPIO_IN_OFFSET) == .Some(0u32)
+    assert g.set_input_level(2u32, true)
+    assert g.read(GPIO_IN_OFFSET) == .Some(0x4u32)
+    assert g.pin_state(2u32).input_level
+    assert !g.pin_state(2u32).output_level
+    assert g.pending_events() == 0u64
+    assert g.set_input_level(2u32, false)
+    assert g.read(GPIO_IN_OFFSET) == .Some(0u32)
+    assert g.set_input_level(21u32, true)
+    assert g.read(GPIO_IN_OFFSET) == .Some(0x0020_0000u32)
+    assert !g.set_input_level(22u32, true)
+    assert !g.clear_input_level(22u32)
+    assert g.clear_input_level(21u32)
+    assert g.read(GPIO_IN_OFFSET) == .Some(0u32)
+    assert !g.write(GPIO_IN_OFFSET, 0xffff_ffffu32)
+    assert !g.pin_state(22u32).input_level
+}

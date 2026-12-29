@@ -1,0 +1,395 @@
+namespace blood_esp32_target.runtime
+
+// Minimal freestanding runtime for the emulator-first Blood firmware slice.
+// All algorithms are Blood. The builder discards the frontend's generated C
+// wrappers (which contain host TLS/arena frames), records their Blood callees,
+// and emits minimal RV32 tail trampolines under the reserved C/runtime names.
+//
+// C boundary contract (RV32 ILP32): size_t and pointers are u32, C int is i32.
+// Public runtime entry points therefore use only 32-bit scalar arguments and
+// results; their machine register placement matches the corresponding C ABI.
+// Raw loops use volatile byte accesses so LLVM does not recursively lower them
+// back to the same libcalls and so the same helpers are safe for MMIO reporting.
+
+pub const RUNTIME_MAGIC: u32 = 0x4255_4c46u32
+priv const UART_BASE: u64 = 0x6000_0000u64
+priv const UART_FIFO: u64 = UART_BASE
+priv const UART_STATUS: u64 = UART_BASE + 0x1cu64
+priv const UART_STATUS_SHIFT: u32 = 16u32
+
+/// Linker-provided addresses and the small runtime state record.
+pub extern service LinkerSymbols {
+    @c_symbol("_data_load")
+    fn data_load() -> std.ffi.Ptr<u8>;
+    @c_symbol("_data_start")
+    fn data_start() -> std.ffi.MutPtr<u8>;
+    @c_symbol("_data_end")
+    fn data_end() -> std.ffi.Ptr<u8>;
+    @c_symbol("_bss_start")
+    fn bss_start() -> std.ffi.MutPtr<u8>;
+    @c_symbol("_bss_end")
+    fn bss_end() -> std.ffi.Ptr<u8>;
+    @c_symbol("_blood_runtime_magic")
+    fn runtime_magic() -> std.ffi.Ptr<u32>;
+    @c_symbol("_blood_runtime_tx_mask")
+    fn runtime_tx_mask() -> std.ffi.MutPtr<u32>;
+    @c_symbol("_heap_start")
+    fn heap_start() -> std.ffi.MutPtr<u8>;
+}
+
+/// Raw byte load/store helpers keep the inttoptr and access in one function,
+/// allowing the existing Blood volatile transform to mark them reliably.
+priv fn load8(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(addr).read()
+}
+
+priv fn store8(addr: u64, value: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(addr).write(value)
+}
+
+priv fn load32(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+priv fn store32(addr: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(value)
+}
+
+@overflow(wrap)
+priv fn copy_raw(dst: u64, src: u64, n: u64) needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i < n {
+        store8(dst + i, load8(src + i))
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn move_raw(dst: u64, src: u64, n: u64) needs { std.Unsafe } {
+    if dst == src || n == 0u64 { return }
+    if dst < src {
+        copy_raw(dst, src, n)
+        return
+    }
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        store8(dst + i, load8(src + i))
+    }
+}
+
+@overflow(wrap)
+priv fn set_raw(dst: u64, value: u8, n: u64) needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i < n {
+        store8(dst + i, value)
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn compare_raw(lhs: u64, rhs: u64, n: u64) -> i32 needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i < n {
+        let a = load8(lhs + i)
+        let b = load8(rhs + i)
+        if a != b { return a.to_i32() - b.to_i32() }
+        i = i + 1u64
+    }
+    0i32
+}
+
+@overflow(wrap)
+priv fn length_raw(src: u64) -> u32 needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while true {
+        if load8(src + i) == 0u8 { break }
+        i = i + 1u64
+    }
+    i.to_u32()
+}
+
+/// Extract the TX FIFO count with the exact chip-specific field width.
+priv fn uart_tx_count(status: u32, tx_mask: u32) -> u32 {
+    (status >> UART_STATUS_SHIFT) & tx_mask
+}
+
+/// Public C trap entries have no mask argument. Reset installs the exact mask
+/// before application code runs. A zero word means that supported reset path
+/// has not run; retain a conservative ten-bit fallback rather than disabling
+/// polling altogether. Reset's own failures pass their tx_mask directly.
+priv fn normalize_tx_mask(installed: u32) -> u32 {
+    if installed == 0u32 { 0x03ffu32 } else { installed }
+}
+
+priv fn trap_tx_mask() -> u32 needs { std.Unsafe, LinkerSymbols } {
+    normalize_tx_mask(load32(LinkerSymbols.runtime_tx_mask().raw()))
+}
+
+/// Polled UART output used only by reset failures and trap reporters.
+@overflow(wrap)
+priv fn uart_write_byte(tx_mask: u32, value: u8) needs { std.Unsafe } {
+    while true {
+        let status = load32(UART_STATUS)
+        if uart_tx_count(status, tx_mask) == 0u32 { break }
+    }
+    store32(UART_FIFO, value.to_u32())
+}
+
+@overflow(wrap)
+priv fn uart_hex(tx_mask: u32, value: u32) needs { std.Unsafe } {
+    let shift: u32 = 28u32
+    while true {
+        let nibble = (value >> shift) & 0xfu32
+        let digit: u32 = if nibble < 10u32 { 48u32 + nibble } else { 87u32 + nibble }
+        uart_write_byte(tx_mask, digit.to_u8())
+        if shift == 0u32 { break }
+        shift = shift - 4u32
+    }
+}
+
+/// Emits a fixed, allocation-free trap record. No formatted strings, heap,
+/// TLS, host stdio, or Blood runtime services are involved.
+@overflow(wrap)
+priv fn report_trap(tx_mask: u32, kind: u32, a: u32, b: u32) needs { std.Unsafe } {
+    // "Blood trap kind=0x"
+    for c in [66u8, 108u8, 111u8, 111u8, 100u8, 32u8, 116u8, 114u8, 97u8, 112u8, 32u8,
+        107u8, 105u8, 110u8, 100u8, 61u8, 48u8, 120u8] {
+        uart_write_byte(tx_mask, c)
+    }
+    uart_hex(tx_mask, kind)
+    // " a=0x"
+    for c in [32u8, 97u8, 61u8, 48u8, 120u8] { uart_write_byte(tx_mask, c) }
+    uart_hex(tx_mask, a)
+    // " b=0x"
+    for c in [32u8, 98u8, 61u8, 48u8, 120u8] { uart_write_byte(tx_mask, c) }
+    uart_hex(tx_mask, b)
+    uart_write_byte(tx_mask, 10u8)
+}
+
+/// Trap reporters never return. The volatile status read keeps the halt loop
+/// intact under LLVM mustprogress rules without producing more UART bytes.
+@overflow(wrap)
+priv fn trap_halt(tx_mask: u32, kind: u32, a: u32, b: u32) needs { std.Unsafe } {
+    report_trap(tx_mask, kind, a, b)
+    while true {
+        let _ = load32(UART_STATUS)
+    }
+}
+
+@c_fn("blood_esp32_rt_memcpy")
+@overflow(wrap)
+pub fn memcpy(dst: u32, src: u32, n: u32) -> u32 {
+    provide { std.Unsafe } {
+        if n != 0u32 { copy_raw(dst.to_u64(), src.to_u64(), n.to_u64()) }
+        dst
+    }
+}
+
+@c_fn("blood_esp32_rt_memmove")
+@overflow(wrap)
+pub fn memmove(dst: u32, src: u32, n: u32) -> u32 {
+    provide { std.Unsafe } {
+        if n != 0u32 { move_raw(dst.to_u64(), src.to_u64(), n.to_u64()) }
+        dst
+    }
+}
+
+@c_fn("blood_esp32_rt_memset")
+@overflow(wrap)
+pub fn memset(dst: u32, value: i32, n: u32) -> u32 {
+    provide { std.Unsafe } {
+        if n != 0u32 { set_raw(dst.to_u64(), value.to_u8(), n.to_u64()) }
+        dst
+    }
+}
+
+@c_fn("blood_esp32_rt_memcmp")
+@overflow(wrap)
+pub fn memcmp(lhs: u32, rhs: u32, n: u32) -> i32 {
+    provide { std.Unsafe } {
+        if n == 0u32 { return 0i32 }
+        compare_raw(lhs.to_u64(), rhs.to_u64(), n.to_u64())
+    }
+}
+
+@c_fn("blood_esp32_rt_strlen")
+@overflow(wrap)
+pub fn strlen(src: u32) -> u32 {
+    provide { std.Unsafe } { length_raw(src.to_u64()) }
+}
+
+@c_fn("blood_esp32_rt_trap_assertion_failed")
+@overflow(wrap)
+pub fn trap_assertion_failed(site: u32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 1u32, site, 0u32) }
+}
+
+@c_fn("blood_esp32_rt_trap_assertion_failed_id")
+@overflow(wrap)
+pub fn trap_assertion_failed_id(fn_id: i32, expr_id: i32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 2u32, fn_id.to_u32(), expr_id.to_u32()) }
+}
+
+@c_fn("blood_esp32_rt_trap_integer_overflow")
+@overflow(wrap)
+pub fn trap_integer_overflow(site: u32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 3u32, site, 0u32) }
+}
+
+@c_fn("blood_esp32_rt_trap_integer_overflow_id")
+@overflow(wrap)
+pub fn trap_integer_overflow_id(fn_id: i32, expr_id: i32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 4u32, fn_id.to_u32(), expr_id.to_u32()) }
+}
+
+@c_fn("blood_esp32_rt_trap_overflow_among")
+@overflow(wrap)
+pub fn trap_overflow_among(site: u32, value: i32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 5u32, site, value.to_u32()) }
+}
+
+@c_fn("blood_esp32_rt_trap_requires_violation")
+@overflow(wrap)
+pub fn trap_requires_violation(site: u32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 6u32, site, 0u32) }
+}
+
+@c_fn("blood_esp32_rt_trap_requires_violation_id")
+@overflow(wrap)
+pub fn trap_requires_violation_id(fn_id: i32, expr_id: i32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 7u32, fn_id.to_u32(), expr_id.to_u32()) }
+}
+
+@c_fn("blood_esp32_rt_trap_shift_out_of_bounds")
+@overflow(wrap)
+pub fn trap_shift_out_of_bounds(site: u32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 8u32, site, 0u32) }
+}
+
+@c_fn("blood_esp32_rt_trap_shift_out_of_bounds_id")
+@overflow(wrap)
+pub fn trap_shift_out_of_bounds_id(fn_id: i32, expr_id: i32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 9u32, fn_id.to_u32(), expr_id.to_u32()) }
+}
+
+/// __blood_blame returns normally; it is not a noreturn trap reporter.
+@c_fn("blood_esp32_rt_blame")
+@overflow(wrap)
+pub fn blame(caller: u32, callee: u32, site: i32) {
+    provide { std.Unsafe, LinkerSymbols } {
+        let _ = callee
+        report_trap(trap_tx_mask(), 10u32, caller, site.to_u32())
+    }
+}
+
+@c_fn("blood_esp32_rt_exit")
+@overflow(wrap)
+pub fn exit(code: i32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 11u32, code.to_u32(), 0u32) }
+}
+
+@c_fn("blood_esp32_rt_trap_arena_out_of_memory")
+@overflow(wrap)
+pub fn trap_arena_out_of_memory(site: u32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 15u32, site, 0u32) }
+}
+
+@c_fn("blood_esp32_rt_trap_heap_budget_exceeded")
+@overflow(wrap)
+pub fn trap_heap_budget_exceeded(site: u32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 16u32, site, 0u32) }
+}
+
+@c_fn("blood_esp32_rt_trap_utf8_boundary")
+@overflow(wrap)
+pub fn trap_utf8_boundary(site: u32) {
+    provide { std.Unsafe, LinkerSymbols } { trap_halt(trap_tx_mask(), 17u32, site, 0u32) }
+}
+
+/// Fixed scalar ABI probe: eight register arguments and two stack arguments
+/// on RV32 ILP32. Inputs 1..10 produce the independent expected value 385.
+@c_fn("blood_esp32_rt_abi_probe")
+@overflow(wrap)
+pub fn abi_probe(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32,
+    a5: u32, a6: u32, a7: u32, a8: u32, a9: u32) -> u32 {
+    a0 + 2u32 * a1 + 3u32 * a2 + 4u32 * a3 + 5u32 * a4
+        + 6u32 * a5 + 7u32 * a6 + 8u32 * a7 + 9u32 * a8 + 10u32 * a9
+}
+
+/// Roots every freestanding C wrapper from a needs-free export. The builder
+/// strips this export's host wrapper but retains its internal Blood body when
+/// referenced by a firmware entry; linker EXTERN roots retain the trampolines.
+@export("blood_esp32_target_runtime_keepalive")
+pub fn keepalive(runtime_address: u64) {
+    if runtime_address == 0u64 {
+        let _ = memcpy(0u32, 0u32, 0u32)
+        let _ = memmove(0u32, 0u32, 0u32)
+        let _ = memset(0u32, 0i32, 0u32)
+        let _ = memcmp(0u32, 0u32, 0u32)
+        let _ = strlen(0u32)
+        trap_assertion_failed(0u32)
+        trap_assertion_failed_id(0i32, 0i32)
+        trap_integer_overflow(0u32)
+        trap_integer_overflow_id(0i32, 0i32)
+        trap_overflow_among(0u32, 0i32)
+        trap_requires_violation(0u32)
+        trap_requires_violation_id(0i32, 0i32)
+        trap_shift_out_of_bounds(0u32)
+        trap_shift_out_of_bounds_id(0i32, 0i32)
+        blame(0u32, 0u32, 0i32)
+        exit(0i32)
+        trap_arena_out_of_memory(0u32)
+        trap_heap_budget_exceeded(0u32)
+        trap_utf8_boundary(0u32)
+        let _ = abi_probe(0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    }
+}
+
+/// Blood reset body: copy initialized data from its actual LMA, zero BSS,
+/// verify both state words, then install the chip-specific UART FIFO mask.
+/// Returns the runtime-state address for the main-root export keepalive.
+priv fn reset_impl(tx_mask: u32) -> u64 needs { std.Unsafe, LinkerSymbols } {
+    let src = LinkerSymbols.data_load().raw()
+    let dst = LinkerSymbols.data_start().raw()
+    let data_end = LinkerSymbols.data_end().raw()
+    let bss = LinkerSymbols.bss_start().raw()
+    let bss_end = LinkerSymbols.bss_end().raw()
+    if data_end < dst || bss_end < bss {
+        trap_halt(tx_mask, 12u32, dst.to_u32(), data_end.to_u32())
+    }
+    copy_raw(dst, src, data_end - dst)
+    set_raw(bss, 0u8, bss_end - bss)
+
+    let magic = LinkerSymbols.runtime_magic().read()
+    if magic != RUNTIME_MAGIC {
+        trap_halt(tx_mask, 13u32, magic, RUNTIME_MAGIC)
+    }
+    let mask_ptr = LinkerSymbols.runtime_tx_mask()
+    let old_mask = mask_ptr.read()
+    if old_mask != 0u32 {
+        trap_halt(tx_mask, 14u32, old_mask, 0u32)
+    }
+    mask_ptr.write(tx_mask)
+    mask_ptr.raw()
+}
+
+/// Plain Blood reset entry. The package main root provides Unsafe and the
+/// linker-symbol service; keeping this out of the C trampoline set avoids any
+/// generated host export prologue in the freestanding image.
+pub fn reset(tx_mask: u32) -> u64 needs { std.Unsafe, LinkerSymbols } {
+    reset_impl(tx_mask)
+}
+
+test "trap UART uses exact chip masks including a C3 count of 0x100" {
+    // 0x100 in the STATUS count field (bits 16+). The old shared 0xff mask
+    // incorrectly decoded this as zero on C3 and could overwrite a busy FIFO.
+    let status = 0x0100_0000u32
+    assert uart_tx_count(status, blood_esp32_target.chip.Chip.C3.uart_tx_fifo_mask()) == 0x100u32
+    assert uart_tx_count(status, blood_esp32_target.chip.Chip.C6.uart_tx_fifo_mask()) == 0u32
+    assert uart_tx_count(0xe000_c000u32, blood_esp32_target.chip.Chip.C3.uart_tx_fifo_mask()) == 0u32
+    assert uart_tx_count(0xe000_c000u32, blood_esp32_target.chip.Chip.C6.uart_tx_fifo_mask()) == 0u32
+    assert normalize_tx_mask(0u32) == 0x03ffu32
+    assert normalize_tx_mask(0x03ffu32) == 0x03ffu32
+    assert normalize_tx_mask(0x00ffu32) == 0x00ffu32
+}

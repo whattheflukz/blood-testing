@@ -1,0 +1,166 @@
+namespace blood_esp32_web
+
+// Workbench tests: part movement/hit-testing, wire validation, pending-wire
+// flow, and the one-click LED example.
+
+test "part add move hit remove" {
+    let w = Workbench.new(Chip.C3)
+    let id = w.add_part(PartKind.Resistor, Point { x: 300, y: 200 })
+    assert w.parts.len() == 1u64
+    assert w.hit_test_part(Point { x: 300, y: 200 }) == .Some(id)
+    assert w.hit_test_part(Point { x: 100, y: 100 }) == .None
+    // move updates hit-testing
+    assert w.move_part(id, Point { x: 400, y: 260 })
+    assert w.hit_test_part(Point { x: 300, y: 200 }) == .None
+    assert w.hit_test_part(Point { x: 400, y: 260 }) == .Some(id)
+    assert !w.move_part(999u64, Point { x: 0, y: 0 })
+    // remove clears the part
+    assert w.remove_part(id)
+    assert w.parts.len() == 0u64
+    assert w.hit_test_part(Point { x: 400, y: 260 }) == .None
+    assert !w.remove_part(id)
+}
+
+test "terminal hit testing" {
+    let w = Workbench.new(Chip.C3)
+    let id = w.add_part(PartKind.Led, Point { x: 500, y: 300 })
+    let part = Part.new(id, PartKind.Led, Point { x: 500, y: 300 })
+    let anode_pos = terminal_position(part, Terminal.Anode)
+    assert w.hit_test_terminal(anode_pos) == .Some(TerminalRef.Part { part_id: id, terminal: Terminal.Anode })
+    let cathode_pos = terminal_position(part, Terminal.Cathode)
+    assert w.hit_test_terminal(cathode_pos) == .Some(TerminalRef.Part { part_id: id, terminal: Terminal.Cathode })
+    // board pin hit
+    let g2 = pin_position(Chip.C3, BoardPin.Gpio(2u8))
+    assert w.hit_test_terminal(g2) == .Some(TerminalRef.Board(BoardPin.Gpio(2u8)))
+    let gnd = pin_position(Chip.C3, BoardPin.Gnd)
+    assert w.hit_test_terminal(gnd) == .Some(TerminalRef.Board(BoardPin.Gnd))
+    // empty space hits nothing
+    assert w.hit_test_terminal(Point { x: 5, y: 5 }) == .None
+}
+
+test "wire validation" {
+    let w = Workbench.new(Chip.C3)
+    let r = w.add_part(PartKind.Resistor, Point { x: 420, y: 140 })
+    let gpio2 = TerminalRef.Board(BoardPin.Gpio(2u8))
+    let ra = TerminalRef.Part { part_id: r, terminal: Terminal.A }
+    // same terminal both ends
+    assert w.validate_wire(gpio2, gpio2) == .Some(WireError.SameTerminal)
+    // unknown part
+    let ghost = TerminalRef.Part { part_id: 999u64, terminal: Terminal.A }
+    assert w.validate_wire(gpio2, ghost) == .Some(WireError.UnknownPart { part_id: 999u64 })
+    // terminal not valid for the part kind
+    let r_anode = TerminalRef.Part { part_id: r, terminal: Terminal.Anode }
+    assert w.validate_wire(gpio2, r_anode) == .Some(WireError.InvalidTerminal { part_id: r })
+    // GPIO pad not present on C3 (GPIO0-21 only)
+    let bad_pin = TerminalRef.Board(BoardPin.Gpio(30u8))
+    assert w.validate_wire(gpio2, bad_pin) == .Some(WireError.InvalidPin { pin: 30u8 })
+    // ...but valid on C6 (GPIO0-30)
+    let w6 = Workbench.new(Chip.C6)
+    assert w6.validate_terminal(TerminalRef.Board(BoardPin.Gpio(30u8))) == .None
+    // valid wire, then duplicate in both directions
+    assert w.validate_wire(gpio2, ra) == .None
+    let wid = w.add_wire(gpio2, ra)?
+    assert wid == 1u64
+    assert w.validate_wire(gpio2, ra) == .Some(WireError.DuplicateWire)
+    assert w.validate_wire(ra, gpio2) == .Some(WireError.DuplicateWire)
+    assert wire_error_text(WireError.DuplicateWire) == "that wire already exists"
+}
+
+test "pending wire flow" {
+    let w = Workbench.new(Chip.C3)
+    let r = w.add_part(PartKind.Resistor, Point { x: 420, y: 140 })
+    let gpio2 = TerminalRef.Board(BoardPin.Gpio(2u8))
+    let ra = TerminalRef.Part { part_id: r, terminal: Terminal.A }
+    // completing with no pending wire fails
+    let res = try w.complete_wire(ra)
+    assert res.is_err()
+    w.begin_wire(gpio2)?
+    assert w.pending_from == .Some(gpio2)
+    let wid = w.complete_wire(ra)?
+    assert wid == 1u64
+    assert w.pending_from == .None
+    assert w.wires.len() == 1u64
+    // a failed complete keeps the pending wire for retry/cancel
+    w.begin_wire(gpio2)?
+    let res2 = try w.complete_wire(ra)
+    assert res2.is_err()
+    assert w.pending_from == .Some(gpio2)
+    w.cancel_wire()
+    assert w.pending_from == .None
+    // beginning on an invalid terminal fails
+    let bad = TerminalRef.Part { part_id: r, terminal: Terminal.Anode }
+    let res3 = try w.begin_wire(bad)
+    assert res3.is_err()
+    assert w.pending_from == .None
+}
+
+test "remove part removes its wires and clears selection" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_led_example()?
+    assert w.parts.len() == 2u64
+    assert w.wires.len() == 3u64
+    w.select(.Some(ex.led_id))
+    w.begin_wire(TerminalRef.Part { part_id: ex.led_id, terminal: Terminal.Anode })?
+    assert w.remove_part(ex.led_id)
+    assert w.parts.len() == 1u64
+    // only the GPIO2 -> resistor wire survives
+    assert w.wires.len() == 1u64
+    assert w.wires[0].from == TerminalRef.Board(BoardPin.Gpio(2u8))
+    assert w.selected == .None
+    assert w.pending_from == .None
+}
+
+test "remove wire" {
+    let w = Workbench.new(Chip.C3)
+    let _ = w.load_led_example()?
+    assert w.wires.len() == 3u64
+    assert w.remove_wire(2u64)
+    assert w.wires.len() == 2u64
+    assert !w.remove_wire(2u64)
+    assert w.wires.len() == 2u64
+}
+
+test "led example wiring" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_led_example()?
+    assert w.parts.len() == 2u64
+    assert w.wires.len() == 3u64
+    // GPIO2 -> resistor A
+    assert w.wires[0].from == TerminalRef.Board(BoardPin.Gpio(2u8))
+    assert w.wires[0].to == TerminalRef.Part { part_id: ex.resistor_id, terminal: Terminal.A }
+    // resistor B -> LED anode
+    assert w.wires[1].from == TerminalRef.Part { part_id: ex.resistor_id, terminal: Terminal.B }
+    assert w.wires[1].to == TerminalRef.Part { part_id: ex.led_id, terminal: Terminal.Anode }
+    // LED cathode -> GND
+    assert w.wires[2].from == TerminalRef.Part { part_id: ex.led_id, terminal: Terminal.Cathode }
+    assert w.wires[2].to == TerminalRef.Board(BoardPin.Gnd)
+    // resistor default value
+    let .Some(r) = w.find_part(ex.resistor_id) else { assert false }
+    assert r.ohms == 220u64
+    // re-loading replaces the scene and restarts ids deterministically
+    let extra = w.add_part(PartKind.Led, Point { x: 100, y: 100 })
+    assert extra == 3u64
+    let ex2 = w.load_led_example()?
+    assert ex2.resistor_id == ex.resistor_id
+    assert ex2.led_id == ex.led_id
+    assert w.parts.len() == 2u64
+    assert w.wires.len() == 3u64
+}
+
+test "set resistance" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_led_example()?
+    assert w.set_resistance(ex.resistor_id, 470u64)
+    let .Some(r) = w.find_part(ex.resistor_id) else { assert false }
+    assert r.ohms == 470u64
+    // not a resistor / unknown id
+    assert !w.set_resistance(ex.led_id, 100u64)
+    assert !w.set_resistance(999u64, 100u64)
+    // The setter enforces the same bounds as diagram import and export.
+    assert !w.set_resistance(ex.resistor_id, 0u64)
+    assert !w.set_resistance(ex.resistor_id, MAX_RESISTOR_OHMS + 1u64)
+    let .Some(unchanged) = w.find_part(ex.resistor_id) else { assert false }
+    assert unchanged.ohms == 470u64
+    assert w.set_resistance(ex.resistor_id, MIN_RESISTOR_OHMS)
+    assert w.set_resistance(ex.resistor_id, MAX_RESISTOR_OHMS)
+}

@@ -1,0 +1,244 @@
+namespace blood_esp32_target.phase3
+
+// Firmware-only Phase 3 acceptance fixtures. Entries are selected explicitly
+// with builder --entry; the default blinky never references them.
+
+pub const LED_PIN: u64 = 2u64
+pub const BUTTON_PIN: u64 = 4u64
+
+/// Polled UART echo plus an active-low button driving the LED. Released HIGH
+/// turns GPIO2 off; pressed LOW turns it on. No allocator or interrupts.
+priv fn run_input(chip: blood_esp32_target.chip.Chip) needs { std.Unsafe } {
+    let uart = blood_esp32_target.hal.uart.Uart0.new(
+        chip.uart0_base(),
+        chip.uart_rx_fifo_mask(),
+        chip.uart_tx_fifo_mask(),
+    )
+    let gpio = blood_esp32_target.hal.gpio.Gpio.new(chip.gpio_base())
+    let greeting: [u8; 13] = b"PHASE3 INPUT\n"
+    uart.write_bytes(greeting[0..])
+    gpio.enable_output(LED_PIN)
+    gpio.route_output(LED_PIN, blood_esp32_target.pac.GPIO_SIGNAL_OUT)
+
+    while true {
+        while uart.read_ready() {
+            let value = uart.read_byte()
+            uart.write_byte(value)
+        }
+        if gpio.input_level(BUTTON_PIN) {
+            gpio.set_low(LED_PIN)
+        } else {
+            gpio.set_high(LED_PIN)
+        }
+    }
+}
+
+@export("blood_esp32_target_phase3_c3_input")
+pub fn c3_input() -> u8 {
+    provide { std.Unsafe, blood_esp32_target.runtime.LinkerSymbols } {
+        let runtime_address = blood_esp32_target.runtime.reset(blood_esp32_target.chip.Chip.C3.uart_tx_fifo_mask())
+        blood_esp32_target.runtime.keepalive(runtime_address)
+        run_input(blood_esp32_target.chip.Chip.C3)
+        0u8
+    }
+}
+
+@export("blood_esp32_target_phase3_c6_input")
+pub fn c6_input() -> u8 {
+    provide { std.Unsafe, blood_esp32_target.runtime.LinkerSymbols } {
+        let runtime_address = blood_esp32_target.runtime.reset(blood_esp32_target.chip.Chip.C6.uart_tx_fifo_mask())
+        blood_esp32_target.runtime.keepalive(runtime_address)
+        run_input(blood_esp32_target.chip.Chip.C6)
+        0u8
+    }
+}
+
+/// Fixed one-scalar C ABI shared by the fixture's assembly helpers. Unused
+/// arguments keep every indirect call on the same already-tested CFn shape.
+pub extern service Phase3Glue {
+    @c_symbol("_blood_phase3_install")
+    fn install_addr() -> std.ffi.CFn<fn(u32) -> u32>;
+    @indirect fn install_call(fp: u64, arg: u32) -> u32;
+
+    @c_symbol("_blood_phase3_illegal")
+    fn illegal_addr() -> std.ffi.CFn<fn(u32) -> u32>;
+    @indirect fn illegal_call(fp: u64, arg: u32) -> u32;
+
+    @c_symbol("_blood_phase3_read_mepc")
+    fn read_mepc_addr() -> std.ffi.CFn<fn(u32) -> u32>;
+    @indirect fn read_mepc_call(fp: u64, arg: u32) -> u32;
+
+    @c_symbol("_blood_phase3_write_mepc")
+    fn write_mepc_addr() -> std.ffi.CFn<fn(u32) -> u32>;
+    @indirect fn write_mepc_call(fp: u64, arg: u32) -> u32;
+
+    @c_symbol("_blood_phase3_read_mcause")
+    fn read_mcause_addr() -> std.ffi.CFn<fn(u32) -> u32>;
+    @indirect fn read_mcause_call(fp: u64, arg: u32) -> u32;
+
+    @c_symbol("_blood_phase3_read_mtval")
+    fn read_mtval_addr() -> std.ffi.CFn<fn(u32) -> u32>;
+    @indirect fn read_mtval_call(fp: u64, arg: u32) -> u32;
+
+    @c_symbol("_blood_phase3_read_mstatus")
+    fn read_mstatus_addr() -> std.ffi.CFn<fn(u32) -> u32>;
+    @indirect fn read_mstatus_call(fp: u64, arg: u32) -> u32;
+}
+
+priv const STATE_ENTERED: u64 = 0u64
+priv const STATE_CAUSE: u64 = 4u64
+priv const STATE_MEPC: u64 = 8u64
+priv const STATE_MTVAL: u64 = 12u64
+priv const STATE_MSTATUS: u64 = 16u64
+priv const STATE_RESUME: u64 = 20u64
+priv const CANARY_BASE: u64 = 32u64
+priv const CANARY_COUNT: u64 = 12u64
+priv const RESUME_MAGIC: u32 = 0x5033_4f4bu32
+priv const MSTATUS_MIE: u32 = 1u32 << 3u32
+priv const MSTATUS_MPP_MASK: u32 = 3u32 << 11u32
+priv const MSTATUS_MPP_M: u32 = 3u32 << 11u32
+
+priv fn load32(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+priv fn store32(addr: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(value)
+}
+
+/// Machine-mode trap policy is Blood. The assembly frame only preserves the
+/// interrupted registers and calls this body; it records the architectural
+/// state, explicitly skips the four-byte illegal instruction, and returns so
+/// the frame can restore context and execute mret.
+@c_fn("blood_esp32_rt_phase3_handler")
+@overflow(wrap)
+pub fn trap_handler(unused: u32) -> u32 {
+    provide { std.Unsafe } {
+        provide { Phase3Glue, blood_esp32_target.runtime.LinkerSymbols } {
+        let _ = unused
+        let base = blood_esp32_target.runtime.LinkerSymbols.heap_start().raw()
+        let old_mepc = Phase3Glue.read_mepc_call(std.ffi.CFn.raw(Phase3Glue.read_mepc_addr()), 0u32)
+        let cause = Phase3Glue.read_mcause_call(std.ffi.CFn.raw(Phase3Glue.read_mcause_addr()), 0u32)
+        let mtval = Phase3Glue.read_mtval_call(std.ffi.CFn.raw(Phase3Glue.read_mtval_addr()), 0u32)
+        let mstatus = Phase3Glue.read_mstatus_call(std.ffi.CFn.raw(Phase3Glue.read_mstatus_addr()), 0u32)
+        store32(base + STATE_CAUSE, cause)
+        store32(base + STATE_MEPC, old_mepc)
+        store32(base + STATE_MTVAL, mtval)
+        store32(base + STATE_MSTATUS, mstatus)
+        let write_result = Phase3Glue.write_mepc_call(
+            std.ffi.CFn.raw(Phase3Glue.write_mepc_addr()),
+            old_mepc + 4u32,
+        )
+        if write_result != 0u32 { return 2u32 }
+        store32(base + STATE_ENTERED, 1u32)
+        1u32
+        }
+    }
+}
+
+/// Carries twelve distinct volatile-loaded values live across the indirect
+/// illegal-instruction call. The post-call comparisons force a non-leaf
+/// compiler activation to preserve every value in its register/stack frame;
+/// rematerializing or merging the volatile loads is not legal. All canary
+/// policy and validation stays in Blood, not in the assembly trap frame.
+@overflow(wrap)
+priv fn trap_register_canary(base: u64, illegal_fp: u64) -> u8
+    needs { std.Unsafe, Phase3Glue }
+{
+    let c0 = load32(base + CANARY_BASE + 0u64)
+    let c1 = load32(base + CANARY_BASE + 4u64)
+    let c2 = load32(base + CANARY_BASE + 8u64)
+    let c3 = load32(base + CANARY_BASE + 12u64)
+    let c4 = load32(base + CANARY_BASE + 16u64)
+    let c5 = load32(base + CANARY_BASE + 20u64)
+    let c6 = load32(base + CANARY_BASE + 24u64)
+    let c7 = load32(base + CANARY_BASE + 28u64)
+    let c8 = load32(base + CANARY_BASE + 32u64)
+    let c9 = load32(base + CANARY_BASE + 36u64)
+    let c10 = load32(base + CANARY_BASE + 40u64)
+    let c11 = load32(base + CANARY_BASE + 44u64)
+
+    let illegal_result = Phase3Glue.illegal_call(illegal_fp, c0)
+    if illegal_result != 0u32 { return 11u8 }
+    if c0 != load32(base + CANARY_BASE + 0u64) { return 30u8 }
+    if c1 != load32(base + CANARY_BASE + 4u64) { return 31u8 }
+    if c2 != load32(base + CANARY_BASE + 8u64) { return 32u8 }
+    if c3 != load32(base + CANARY_BASE + 12u64) { return 33u8 }
+    if c4 != load32(base + CANARY_BASE + 16u64) { return 34u8 }
+    if c5 != load32(base + CANARY_BASE + 20u64) { return 35u8 }
+    if c6 != load32(base + CANARY_BASE + 24u64) { return 36u8 }
+    if c7 != load32(base + CANARY_BASE + 28u64) { return 37u8 }
+    if c8 != load32(base + CANARY_BASE + 32u64) { return 38u8 }
+    if c9 != load32(base + CANARY_BASE + 36u64) { return 39u8 }
+    if c10 != load32(base + CANARY_BASE + 40u64) { return 40u8 }
+    if c11 != load32(base + CANARY_BASE + 44u64) { return 41u8 }
+    0u8
+}
+
+/// Executes one deliberate illegal instruction and validates the complete
+/// synchronous-trap round trip. Distinct return codes make failures visible to
+/// the host acceptance test; success is reported only by this Blood firmware.
+@overflow(wrap)
+priv fn run_trap(chip: blood_esp32_target.chip.Chip) -> u8
+    needs { std.Unsafe, Phase3Glue, blood_esp32_target.runtime.LinkerSymbols }
+{
+    let base = blood_esp32_target.runtime.LinkerSymbols.heap_start().raw()
+    for i in 0..6u64 {
+        store32(base + i * 4u64, 0u32)
+    }
+    for i in 0..CANARY_COUNT {
+        let value = 0x9e37_0000u32 + i.to_u32() * 0x0001_0101u32
+        store32(base + CANARY_BASE + i * 4u64, value)
+    }
+
+    let install_result = Phase3Glue.install_call(std.ffi.CFn.raw(Phase3Glue.install_addr()), 0u32)
+    if install_result != 0u32 { return 10u8 }
+    let illegal_fp = std.ffi.CFn.raw(Phase3Glue.illegal_addr())
+    let canary_result = trap_register_canary(base, illegal_fp)
+    if canary_result != 0u8 { return canary_result }
+    store32(base + STATE_RESUME, RESUME_MAGIC)
+
+    if load32(base + STATE_ENTERED) != 1u32 { return 20u8 }
+    if load32(base + STATE_CAUSE) != 2u32 { return 21u8 }
+    if load32(base + STATE_MEPC).to_u64() != illegal_fp { return 22u8 }
+    if load32(base + STATE_MTVAL) != 0xffff_ffffu32 { return 23u8 }
+    let saved_status = load32(base + STATE_MSTATUS)
+    if saved_status & MSTATUS_MPP_MASK != MSTATUS_MPP_M { return 24u8 }
+    if saved_status & MSTATUS_MIE != 0u32 { return 25u8 }
+    if load32(base + STATE_RESUME) != RESUME_MAGIC { return 26u8 }
+    let resumed_mepc = Phase3Glue.read_mepc_call(std.ffi.CFn.raw(Phase3Glue.read_mepc_addr()), 0u32)
+    if resumed_mepc.to_u64() != illegal_fp + 4u64 { return 27u8 }
+
+    let uart = blood_esp32_target.hal.uart.Uart0.new(
+        chip.uart0_base(),
+        chip.uart_rx_fifo_mask(),
+        chip.uart_tx_fifo_mask(),
+    )
+    let message: [u8; 10] = b"PHASE3 OK\n"
+    uart.write_bytes(message[0..])
+    42u8
+}
+
+@export("blood_esp32_target_phase3_c3_main")
+pub fn c3_main() -> u8 {
+    provide { std.Unsafe } {
+        provide { blood_esp32_target.runtime.LinkerSymbols } {
+            let runtime_address = blood_esp32_target.runtime.reset(blood_esp32_target.chip.Chip.C3.uart_tx_fifo_mask())
+            blood_esp32_target.runtime.keepalive(runtime_address)
+            if runtime_address == 0u64 { let _ = trap_handler(0u32) }
+            provide { Phase3Glue } { run_trap(blood_esp32_target.chip.Chip.C3) }
+        }
+    }
+}
+
+@export("blood_esp32_target_phase3_c6_main")
+pub fn c6_main() -> u8 {
+    provide { std.Unsafe } {
+        provide { blood_esp32_target.runtime.LinkerSymbols } {
+            let runtime_address = blood_esp32_target.runtime.reset(blood_esp32_target.chip.Chip.C6.uart_tx_fifo_mask())
+            blood_esp32_target.runtime.keepalive(runtime_address)
+            if runtime_address == 0u64 { let _ = trap_handler(0u32) }
+            provide { Phase3Glue } { run_trap(blood_esp32_target.chip.Chip.C6) }
+        }
+    }
+}

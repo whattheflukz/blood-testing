@@ -1,0 +1,35 @@
+namespace blood_esp32_target.chip
+
+/// Chip variant: ESP32-C3 (RV32IMC) or ESP32-C6 (RV32IMAC).
+@derive(Copy, Eq, Show)
+pub enum Chip { C3, C6 }
+
+/// UART0 base address (same on both chips).
+pub fn Chip.uart0_base(c: Chip) -> u64 {
+    match c {
+        .C3 => 0x6000_0000u64,
+        .C6 => 0x6000_0000u64,
+    }
+}
+
+/// GPIO base address (differs between chips).
+pub fn Chip.gpio_base(c: Chip) -> u64 {
+    match c {
+        .C3 => 0x6000_4000u64,
+        .C6 => 0x6009_1000u64,
+    }
+}
+
+/// Mask for the UART RX FIFO count field (STATUS bits 0+).
+/// C3 has a 10-bit count, C6 has an 8-bit count.
+pub fn Chip.uart_rx_fifo_mask(c: Chip) -> u32 {
+    match c {
+        .C3 => 0x03ffu32,
+        .C6 => 0x00ffu32,
+    }
+}
+
+/// Mask for the UART TX FIFO count field (STATUS bits 16+).
+pub fn Chip.uart_tx_fifo_mask(c: Chip) -> u32 {
+    c.uart_rx_fifo_mask()
+}

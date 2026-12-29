@@ -1,0 +1,1137 @@
+namespace blood_esp32_core
+
+// CPU tests with hand-encoded instructions derived from the RISC-V spec.
+// Encodings use the shared enc_* helpers from isa.blood, constructed from
+// the spec's immediate/field layouts, not from the decoder under test.
+
+// --- Test machine setup ---
+
+/// Builds a C3 machine with `code` loaded at the IRAM base, entry at IRAM base.
+priv fn setup_c3(code: [u32]) -> (Cpu, Mmu, ChipProfile) fails { AccessFault } {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let base: u32 = profile.iram_base
+    load_code(mut mmu, base, code)?
+    let cpu: Cpu = Cpu.new(base, profile.stack_top)
+    (cpu, mmu, profile)
+}
+
+/// Builds a C6 machine with `code` loaded at the RAM base.
+priv fn setup_c6(code: [u32]) -> (Cpu, Mmu, ChipProfile) fails { AccessFault } {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let mmu: Mmu = Mmu.new(profile)
+    let base: u32 = profile.ram_base
+    load_code(mut mmu, base, code)?
+    let cpu: Cpu = Cpu.new(base, profile.stack_top)
+    (cpu, mmu, profile)
+}
+
+priv fn load_code(mut mmu: Mmu, base: u32, code: [u32]) fails { AccessFault } {
+    for i in 0..code.len() {
+        let word: u32 = code[i]
+        let addr: u32 = base.wrapping_add((i * 4u64).to_u32())
+        let bytes: [u8; 4] = [
+            word.to_u8(),
+            (word >> 8u32).to_u8(),
+            (word >> 16u32).to_u8(),
+            (word >> 24u32).to_u8(),
+        ]
+        mmu.load_bytes(addr, bytes)?
+    }
+}
+
+/// Steps the CPU `n` times, asserting each step continues.
+priv fn step_n(mut cpu: Cpu, mut mmu: Mmu, profile: ChipProfile, n: u64) fails { AccessFault, CpuError } {
+    for _ in 0..n {
+        let r: StepResult = cpu.step(mut mmu, profile)?
+        assert r is .Continue
+    }
+}
+
+/// Expects a synchronous exception followed by the explicit fatal zero-vector
+/// policy, and checks the architectural state recorded before that failure.
+priv fn expect_zero_vector_trap(mut cpu: Cpu, mut mmu: Mmu, profile: ChipProfile, cause: u32, tval: u32) {
+    let fault_pc: u32 = cpu.pc()
+    let caught: bool = try {
+        let _ = cpu.step(mut mmu, profile)?
+        false
+    } catch {
+        CpuError.TrapVector { pc } => pc == 0u32,
+        _ => false,
+    }
+    assert caught
+    assert cpu.in_trap()
+    let csrs = cpu.csrs()
+    assert csrs.read(CSR_MEPC) == .Some(fault_pc & ~1u32)
+    assert csrs.read(CSR_MCAUSE) == .Some(cause)
+    assert csrs.read(CSR_MTVAL) == .Some(tval)
+}
+
+// --- RV32I: LUI/AUIPC ---
+
+test "cpu lui" {
+    // lui x5, 0x12345
+    let (cpu, mmu, profile) = setup_c3([enc_u(0x1234_5000u32, 5u32, 0x37u32)])?
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    assert cpu.reg(5u32) == 0x1234_5000u32
+}
+
+test "cpu auipc" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    // auipc x5, 0x1000 -> x5 = pc + 0x1000
+    let (cpu, mmu, profile) = setup_c3([enc_u(0x0000_1000u32, 5u32, 0x17u32)])?
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    assert cpu.reg(5u32) == base.wrapping_add(0x1000u32)
+}
+
+// --- RV32I: OP-IMM ---
+
+test "cpu addi" {
+    // addi x5, x0, 42
+    let (cpu, mmu, profile) = setup_c3([enc_i(42u32, 0u32, 0u32, 5u32, 0x13u32)])?
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    assert cpu.reg(5u32) == 42u32
+    // addi x6, x5, -1
+    let (cpu2, mmu2, profile2) = setup_c3([
+        enc_i(42u32, 0u32, 0u32, 5u32, 0x13u32),
+        enc_i(0xffff_ffffu32, 5u32, 0u32, 6u32, 0x13u32),
+    ])?
+    step_n(mut cpu2, mut mmu2, profile2, 2u64)?
+    assert cpu2.reg(6u32) == 41u32
+}
+
+test "cpu slti signed comparison" {
+    // addi x5, x0, -1 ; slti x6, x5, 0 -> x6 = 1 (since -1 < 0 signed)
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0xffff_ffffu32, 0u32, 0u32, 5u32, 0x13u32),
+        enc_i(0u32, 5u32, 2u32, 6u32, 0x13u32),
+    ])?
+    step_n(mut cpu, mut mmu, profile, 2u64)?
+    assert cpu.reg(6u32) == 1u32
+    // sltiu x7, x5, 0 -> x7 = 0 (since 0xffffffff > 0 unsigned)
+    let (cpu2, mmu2, profile2) = setup_c3([
+        enc_i(0xffff_ffffu32, 0u32, 0u32, 5u32, 0x13u32),
+        enc_i(0u32, 5u32, 3u32, 7u32, 0x13u32),
+    ])?
+    step_n(mut cpu2, mut mmu2, profile2, 2u64)?
+    assert cpu2.reg(7u32) == 0u32
+}
+
+test "cpu xori ori andi" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0x0f0u32, 0u32, 0u32, 5u32, 0x13u32), // addi x5, x0, 0x0f0
+        enc_i(0x0ffu32, 5u32, 4u32, 6u32, 0x13u32),  // xori x6, x5, 0x0ff
+        enc_i(0x0f0u32, 5u32, 6u32, 7u32, 0x13u32),  // ori x7, x5, 0x0f0
+        enc_i(0x03cu32, 5u32, 7u32, 8u32, 0x13u32),  // andi x8, x5, 0x03c
+    ])?
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    assert cpu.reg(5u32) == 0x0f0u32
+    assert cpu.reg(6u32) == 0x0f0u32 ^ 0x0ffu32
+    assert cpu.reg(7u32) == 0x0f0u32 | 0x0f0u32
+    assert cpu.reg(8u32) == 0x0f0u32 & 0x03cu32
+}
+
+test "cpu slli srli srai" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(1u32, 0u32, 0u32, 5u32, 0x13u32),       // addi x5, x0, 1
+        enc_i(4u32, 5u32, 1u32, 6u32, 0x13u32),        // slli x6, x5, 4
+        enc_u(0x8000_0000u32, 7u32, 0x37u32),           // lui x7, 0x80000
+        // srli x8, x7, 4 -> funct7=0x00, shamt=4
+        enc_r(0x00u32, 4u32, 7u32, 5u32, 8u32, 0x13u32),
+        // srai x9, x7, 4 -> funct7=0x20, shamt=4
+        enc_r(0x20u32, 4u32, 7u32, 5u32, 9u32, 0x13u32),
+    ])?
+    step_n(mut cpu, mut mmu, profile, 5u64)?
+    assert cpu.reg(6u32) == 16u32
+    assert cpu.reg(8u32) == 0x0800_0000u32 // logical shift
+    assert cpu.reg(9u32) == 0xf800_0000u32 // arithmetic shift (sign preserved)
+}
+
+// --- RV32I: OP (register-register) ---
+
+test "cpu add sub" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(10u32, 0u32, 0u32, 5u32, 0x13u32),  // addi x5, x0, 10
+        enc_i(3u32, 0u32, 0u32, 6u32, 0x13u32),   // addi x6, x0, 3
+        enc_r(0x00u32, 6u32, 5u32, 0u32, 7u32, 0x33u32), // add x7, x5, x6
+        enc_r(0x20u32, 6u32, 5u32, 0u32, 8u32, 0x33u32), // sub x8, x5, x6
+    ])?
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    assert cpu.reg(7u32) == 13u32
+    assert cpu.reg(8u32) == 7u32
+}
+
+test "cpu slt sltu" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0xffff_ffffu32, 0u32, 0u32, 5u32, 0x13u32), // addi x5, x0, -1
+        enc_i(1u32, 0u32, 0u32, 6u32, 0x13u32),            // addi x6, x0, 1
+        enc_r(0x00u32, 6u32, 5u32, 2u32, 7u32, 0x33u32),   // slt x7, x5, x6 (signed: -1 < 1)
+        enc_r(0x00u32, 6u32, 5u32, 3u32, 8u32, 0x33u32),   // sltu x8, x5, x6 (unsigned: 0xffffffff > 1)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    assert cpu.reg(7u32) == 1u32
+    assert cpu.reg(8u32) == 0u32
+}
+
+test "cpu sll srl sra" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(1u32, 0u32, 0u32, 5u32, 0x13u32),       // addi x5, x0, 1
+        enc_i(4u32, 0u32, 0u32, 6u32, 0x13u32),       // addi x6, x0, 4
+        enc_r(0x00u32, 6u32, 5u32, 1u32, 7u32, 0x33u32), // sll x7, x5, x6
+        enc_u(0x8000_0000u32, 8u32, 0x37u32),           // lui x8, 0x80000
+        enc_r(0x00u32, 6u32, 8u32, 5u32, 9u32, 0x33u32), // srl x9, x8, x6
+        enc_r(0x20u32, 6u32, 8u32, 5u32, 10u32, 0x33u32), // sra x10, x8, x6
+    ])?
+    step_n(mut cpu, mut mmu, profile, 6u64)?
+    assert cpu.reg(7u32) == 16u32
+    assert cpu.reg(9u32) == 0x0800_0000u32
+    assert cpu.reg(10u32) == 0xf800_0000u32
+}
+
+test "cpu xor or and" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0x0f0u32, 0u32, 0u32, 5u32, 0x13u32),
+        enc_i(0x3cu32, 0u32, 0u32, 6u32, 0x13u32),
+        enc_r(0x00u32, 6u32, 5u32, 4u32, 7u32, 0x33u32), // xor
+        enc_r(0x00u32, 6u32, 5u32, 6u32, 8u32, 0x33u32), // or
+        enc_r(0x00u32, 6u32, 5u32, 7u32, 9u32, 0x33u32), // and
+    ])?
+    step_n(mut cpu, mut mmu, profile, 5u64)?
+    assert cpu.reg(7u32) == 0x0f0u32 ^ 0x3cu32
+    assert cpu.reg(8u32) == 0x0f0u32 | 0x3cu32
+    assert cpu.reg(9u32) == 0x0f0u32 & 0x3cu32
+}
+
+// --- RV32I: branches ---
+
+test "cpu beq bne" {
+    // x5 = 5; x6 = 5; beq x5, x6, +8 (skip next); addi x7, x0, 1 (skipped); addi x7, x0, 2
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(5u32, 0u32, 0u32, 5u32, 0x13u32),
+        enc_i(5u32, 0u32, 0u32, 6u32, 0x13u32),
+        enc_b(8u32, 6u32, 5u32, 0u32, 0x63u32), // beq x5, x6, +8
+        enc_i(1u32, 0u32, 0u32, 7u32, 0x13u32),  // skipped
+        enc_i(2u32, 0u32, 0u32, 7u32, 0x13u32),  // executed
+    ])?
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    assert cpu.reg(7u32) == 2u32
+}
+
+test "cpu blt bge bltu bgeu" {
+    // x5 = -1 (0xffffffff), x6 = 1
+    // blt x5, x6 -> taken (signed -1 < 1)
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0xffff_ffffu32, 0u32, 0u32, 5u32, 0x13u32),
+        enc_i(1u32, 0u32, 0u32, 6u32, 0x13u32),
+        enc_b(8u32, 6u32, 5u32, 4u32, 0x63u32), // blt x5, x6, +8
+        enc_i(1u32, 0u32, 0u32, 7u32, 0x13u32),  // skipped
+        enc_i(2u32, 0u32, 0u32, 7u32, 0x13u32),
+    ])?
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    assert cpu.reg(7u32) == 2u32
+    // bltu x5, x6 -> not taken (unsigned 0xffffffff > 1)
+    let (cpu2, mmu2, profile2) = setup_c3([
+        enc_i(0xffff_ffffu32, 0u32, 0u32, 5u32, 0x13u32),
+        enc_i(1u32, 0u32, 0u32, 6u32, 0x13u32),
+        enc_b(8u32, 6u32, 5u32, 6u32, 0x63u32), // bltu x5, x6, +8 (not taken)
+        enc_i(1u32, 0u32, 0u32, 7u32, 0x13u32),  // executed
+        enc_i(2u32, 0u32, 0u32, 7u32, 0x13u32),  // executed (overwrites)
+    ])?
+    step_n(mut cpu2, mut mmu2, profile2, 5u64)?
+    assert cpu2.reg(7u32) == 2u32
+}
+
+// --- RV32I: jumps ---
+
+test "cpu jal" {
+    // jal x1, +8 ; addi x5, x0, 1 (skipped) ; addi x5, x0, 2
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let (cpu, mmu, profile) = setup_c3([
+        enc_j(8u32, 1u32, 0x6fu32),
+        enc_i(1u32, 0u32, 0u32, 5u32, 0x13u32),
+        enc_i(2u32, 0u32, 0u32, 5u32, 0x13u32),
+    ])?
+    step_n(mut cpu, mut mmu, profile, 2u64)?
+    assert cpu.reg(5u32) == 2u32
+    assert cpu.reg(1u32) == base.wrapping_add(4u32) // ra = pc + 4
+}
+
+test "cpu jalr" {
+    // addi x5, x0, 16 ; jalr x1, x5, 0 -> jumps to 16 (absolute address in IRAM? no, x5=16)
+    // Actually jalr target = (rs1 + imm) & ~1. Let's set x5 to a code address.
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    // x5 = base + 12 (address of third instruction)
+    // We need to load base+12 into x5. Use auipc + addi.
+    // auipc x5, 0 -> x5 = pc = base
+    // addi x5, x5, 12 -> x5 = base + 12
+    // jalr x1, x5, 0 -> jump to base+12, ra = base+8
+    // At base+12: addi x6, x0, 42
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0u32, 5u32, 0x17u32),           // auipc x5, 0 (x5 = base)
+        enc_i(12u32, 5u32, 0u32, 5u32, 0x13u32), // addi x5, x5, 12
+        enc_i(0u32, 5u32, 0u32, 1u32, 0x67u32),  // jalr x1, x5, 0
+        enc_i(1u32, 0u32, 0u32, 6u32, 0x13u32),  // base+12: addi x6, x0, 1 (skipped? no, this is the target)
+    ])?
+    // After auipc+addi: pc=base+8, x5=base+12
+    // jalr: target = base+12, ra = base+12 (pc+4 where pc=base+8)
+    // Then executes at base+12: addi x6, x0, 1
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    assert cpu.reg(6u32) == 1u32
+    assert cpu.reg(1u32) == base.wrapping_add(12u32)
+}
+
+test "cpu jalr clears bit0" {
+    // jalr with odd target: bit 0 is cleared
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0u32, 5u32, 0x17u32),              // auipc x5, 0
+        enc_i(13u32, 5u32, 0u32, 5u32, 0x13u32), // addi x5, x5, 13 (odd!)
+        enc_i(0u32, 5u32, 0u32, 1u32, 0x67u32),  // jalr x1, x5, 0 -> target = (base+13) & ~1 = base+12
+        enc_i(42u32, 0u32, 0u32, 6u32, 0x13u32), // base+12
+    ])?
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    assert cpu.reg(6u32) == 42u32
+}
+
+// --- RV32I: loads and stores ---
+
+test "cpu sw lw" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let dram: u32 = profile.ram_base
+    // addi x5, x0, dram (need lui+addi for large address)
+    // Use auipc to get close, then addi. Actually dram = 0x3fc80000.
+    // lui x5, 0x3fc80 -> x5 = 0x3fc80000
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0x3fc8_0000u32, 5u32, 0x37u32),     // lui x5, 0x3fc80
+        enc_i(0x78u32, 0u32, 0u32, 6u32, 0x13u32), // addi x6, x0, 0x78
+        enc_s(0u32, 6u32, 5u32, 2u32, 0x23u32),    // sw x6, 0(x5)
+        enc_i(0u32, 5u32, 2u32, 7u32, 0x03u32),    // lw x7, 0(x5)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    assert cpu.reg(7u32) == 0x78u32
+    // Verify memory content via DRAM view.
+    assert mmu.read(dram, 4u32)? == 0x78u32
+}
+
+test "cpu lb lh lw lbu lhu sign extension" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let dram: u32 = profile.ram_base
+    // Store 0x80ff_7001 at dram, then load with various sizes.
+    // Little-endian bytes: [0]=0x01, [1]=0x70, [2]=0xff, [3]=0x80
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0x3fc8_0000u32, 5u32, 0x37u32),      // lui x5, 0x3fc80
+        enc_u(0x80ff_7000u32, 6u32, 0x37u32),      // lui x6, 0x80ff7
+        enc_i(0x001u32, 6u32, 0u32, 6u32, 0x13u32), // addi x6, x6, 1 -> 0x80ff7001
+        enc_s(0u32, 6u32, 5u32, 2u32, 0x23u32),     // sw x6, 0(x5)
+        enc_i(0u32, 5u32, 0u32, 7u32, 0x03u32),     // lb x7, 0(x5)  -> 0x01
+        enc_i(1u32, 5u32, 0u32, 8u32, 0x03u32),     // lb x8, 1(x5)  -> 0x70 (positive)
+        enc_i(2u32, 5u32, 0u32, 9u32, 0x03u32),     // lb x9, 2(x5)  -> 0xffffffff (0xff)
+        enc_i(0u32, 5u32, 4u32, 10u32, 0x03u32),    // lbu x10, 0(x5) -> 0x01
+        enc_i(2u32, 5u32, 4u32, 11u32, 0x03u32),    // lbu x11, 2(x5) -> 0xff
+        enc_i(0u32, 5u32, 1u32, 12u32, 0x03u32),    // lh x12, 0(x5) -> 0x00007001
+        enc_i(2u32, 5u32, 1u32, 13u32, 0x03u32),    // lh x13, 2(x5) -> 0xffff80ff
+        enc_i(2u32, 5u32, 5u32, 14u32, 0x03u32),    // lhu x14, 2(x5) -> 0x000080ff
+    ])?
+    step_n(mut cpu, mut mmu, profile, 12u64)?
+    assert cpu.reg(7u32) == 0x01u32
+    assert cpu.reg(8u32) == 0x0000_0070u32
+    assert cpu.reg(9u32) == 0xffff_ffffu32 // 0xff sign-extended
+    assert cpu.reg(10u32) == 0x01u32
+    assert cpu.reg(11u32) == 0xffu32
+    assert cpu.reg(12u32) == 0x0000_7001u32
+    assert cpu.reg(13u32) == 0xffff_80ffu32
+    assert cpu.reg(14u32) == 0x0000_80ffu32
+}
+
+test "cpu sb sh" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0x3fc8_0000u32, 5u32, 0x37u32),
+        enc_i(0xaau32, 0u32, 0u32, 6u32, 0x13u32),
+        enc_i(0xbbu32, 0u32, 0u32, 7u32, 0x13u32),
+        enc_s(0u32, 6u32, 5u32, 0u32, 0x23u32),  // sb x6, 0(x5) -> mem[0] = 0xaa
+        enc_s(2u32, 7u32, 5u32, 1u32, 0x23u32),  // sh x7, 2(x5) -> mem[2..4] = 0x00bb
+        enc_i(0u32, 5u32, 4u32, 8u32, 0x03u32),  // lbu x8, 0(x5) -> 0xaa
+        enc_i(2u32, 5u32, 5u32, 9u32, 0x03u32),  // lhu x9, 2(x5) -> 0xbb
+    ])?
+    step_n(mut cpu, mut mmu, profile, 7u64)?
+    assert cpu.reg(8u32) == 0xaau32
+    assert cpu.reg(9u32) == 0xbbu32
+}
+
+// --- x0 immutability ---
+
+test "cpu x0 immutable" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(42u32, 0u32, 0u32, 0u32, 0x13u32), // addi x0, x0, 42 (ignored)
+        enc_r(0x00u32, 0u32, 0u32, 0u32, 0u32, 0x33u32), // add x0, x0, x0 (ignored)
+        enc_i(1u32, 0u32, 0u32, 5u32, 0x13u32),  // addi x5, x0, 1 (x0 still reads 0)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 3u64)?
+    assert cpu.reg(0u32) == 0u32
+    assert cpu.reg(5u32) == 1u32
+}
+
+// --- M extension ---
+
+test "cpu mul" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(6u32, 0u32, 0u32, 5u32, 0x13u32),
+        enc_i(7u32, 0u32, 0u32, 6u32, 0x13u32),
+        enc_r(0x01u32, 6u32, 5u32, 0u32, 7u32, 0x33u32), // mul x7, x5, x6
+    ])?
+    step_n(mut cpu, mut mmu, profile, 3u64)?
+    assert cpu.reg(7u32) == 42u32
+}
+
+test "cpu mulh mulhsu mulhu" {
+    // MULH: signed x signed upper 32 bits
+    // 0x80000000 * 0x80000000 = 0x4000000000000000 (as signed: -2^31 * -2^31 = 2^62)
+    // upper 32 bits = 0x40000000
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0x8000_0000u32, 5u32, 0x37u32), // lui x5, 0x80000
+        enc_u(0x8000_0000u32, 6u32, 0x37u32), // lui x6, 0x80000
+        enc_r(0x01u32, 6u32, 5u32, 1u32, 7u32, 0x33u32), // mulh x7, x5, x6
+        enc_r(0x01u32, 6u32, 5u32, 2u32, 8u32, 0x33u32), // mulhsu x8, x5, x6
+        enc_r(0x01u32, 6u32, 5u32, 3u32, 9u32, 0x33u32), // mulhu x9, x5, x6
+    ])?
+    step_n(mut cpu, mut mmu, profile, 5u64)?
+    // MULH: (-2^31) * (-2^31) = 2^62 = 0x4000000000000000, upper = 0x40000000
+    assert cpu.reg(7u32) == 0x4000_0000u32
+    // MULHSU: (-2^31) * (2^31 as unsigned) = -2^62 = 0xC000000000000000, upper = 0xC0000000
+    assert cpu.reg(8u32) == 0xc000_0000u32
+    // MULHU: (2^31) * (2^31) = 2^62 = 0x4000000000000000, upper = 0x40000000
+    assert cpu.reg(9u32) == 0x4000_0000u32
+}
+
+test "cpu mulh corner cases" {
+    // MULH: -1 * -1 = 1, upper 32 bits = 0
+    // MULH: -1 * 1 = -1 = 0xffffffffffffffff, upper = 0xffffffff
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0xffff_ffffu32, 0u32, 0u32, 5u32, 0x13u32), // addi x5, x0, -1
+        enc_i(0xffff_ffffu32, 0u32, 0u32, 6u32, 0x13u32), // addi x6, x0, -1
+        enc_i(1u32, 0u32, 0u32, 7u32, 0x13u32),            // addi x7, x0, 1
+        enc_r(0x01u32, 6u32, 5u32, 1u32, 8u32, 0x33u32),   // mulh x8, x5, x6 (-1 * -1)
+        enc_r(0x01u32, 7u32, 5u32, 1u32, 9u32, 0x33u32),   // mulh x9, x5, x7 (-1 * 1)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 5u64)?
+    assert cpu.reg(8u32) == 0u32
+    assert cpu.reg(9u32) == 0xffff_ffffu32
+}
+
+test "cpu div divu corner cases" {
+    // DIV by zero = -1
+    // DIVU by zero = 0xffffffff
+    // DIV overflow: MIN / -1 = MIN
+    // DIVU: normal division
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(10u32, 0u32, 0u32, 5u32, 0x13u32),            // addi x5, x0, 10
+        enc_i(0u32, 0u32, 0u32, 6u32, 0x13u32),              // addi x6, x0, 0
+        enc_i(3u32, 0u32, 0u32, 7u32, 0x13u32),              // addi x7, x0, 3
+        enc_u(0x8000_0000u32, 8u32, 0x37u32),                 // lui x8, 0x80000 (MIN)
+        enc_i(0xffff_ffffu32, 0u32, 0u32, 9u32, 0x13u32),    // addi x9, x0, -1
+        enc_r(0x01u32, 6u32, 5u32, 4u32, 10u32, 0x33u32),    // div x10, x5, x6 (div by zero)
+        enc_r(0x01u32, 6u32, 5u32, 5u32, 11u32, 0x33u32),    // divu x11, x5, x6 (divu by zero)
+        enc_r(0x01u32, 7u32, 5u32, 4u32, 12u32, 0x33u32),    // div x12, x5, x7 (10/3 = 3)
+        enc_r(0x01u32, 7u32, 5u32, 5u32, 13u32, 0x33u32),    // divu x13, x5, x7 (10/3 = 3)
+        enc_r(0x01u32, 9u32, 8u32, 4u32, 14u32, 0x33u32),    // div x14, x8, x9 (MIN/-1 = MIN)
+        // div negative: -10 / 3 = -3 (truncation toward zero)
+        enc_i(0xffff_fff6u32, 0u32, 0u32, 15u32, 0x13u32),   // addi x15, x0, -10
+        enc_r(0x01u32, 7u32, 15u32, 4u32, 16u32, 0x33u32),   // div x16, x15, x7 (-10/3 = -3)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 12u64)?
+    assert cpu.reg(10u32) == 0xffff_ffffu32 // div by zero
+    assert cpu.reg(11u32) == 0xffff_ffffu32 // divu by zero
+    assert cpu.reg(12u32) == 3u32
+    assert cpu.reg(13u32) == 3u32
+    assert cpu.reg(14u32) == 0x8000_0000u32 // MIN / -1 = MIN
+    assert cpu.reg(16u32) == 0xffff_fffdu32 // -10 / 3 = -3
+}
+
+test "cpu rem remu corner cases" {
+    // REM by zero = dividend
+    // REMU by zero = dividend
+    // REM overflow: MIN % -1 = 0
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(10u32, 0u32, 0u32, 5u32, 0x13u32),
+        enc_i(0u32, 0u32, 0u32, 6u32, 0x13u32),
+        enc_i(3u32, 0u32, 0u32, 7u32, 0x13u32),
+        enc_u(0x8000_0000u32, 8u32, 0x37u32),
+        enc_i(0xffff_ffffu32, 0u32, 0u32, 9u32, 0x13u32),
+        enc_r(0x01u32, 6u32, 5u32, 6u32, 10u32, 0x33u32), // rem x10, x5, x6 (rem by zero = 10)
+        enc_r(0x01u32, 6u32, 5u32, 7u32, 11u32, 0x33u32), // remu x11, x5, x6 (remu by zero = 10)
+        enc_r(0x01u32, 7u32, 5u32, 6u32, 12u32, 0x33u32), // rem x12, x5, x7 (10%3 = 1)
+        enc_r(0x01u32, 7u32, 5u32, 7u32, 13u32, 0x33u32), // remu x13, x5, x7 (10%3 = 1)
+        enc_r(0x01u32, 9u32, 8u32, 6u32, 14u32, 0x33u32), // rem x14, x8, x9 (MIN%-1 = 0)
+        enc_i(0xffff_fff6u32, 0u32, 0u32, 15u32, 0x13u32), // addi x15, x0, -10
+        enc_r(0x01u32, 7u32, 15u32, 6u32, 16u32, 0x33u32), // rem x16, x15, x7 (-10%3 = -1)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 12u64)?
+    assert cpu.reg(10u32) == 10u32
+    assert cpu.reg(11u32) == 10u32
+    assert cpu.reg(12u32) == 1u32
+    assert cpu.reg(13u32) == 1u32
+    assert cpu.reg(14u32) == 0u32
+    assert cpu.reg(16u32) == 0xffff_ffffu32 // -10 % 3 = -1
+}
+
+// --- A extension (C6 only) ---
+
+test "cpu atomic on c3 records illegal trap before fatal zero vector" {
+    let atomic: u32 = (0x02u32 << 27u32) | (0u32 << 20u32) | (6u32 << 15u32)
+        | (2u32 << 12u32) | (5u32 << 7u32) | 0x2fu32 // lr.w x5, (x6)
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0x3fc8_0000u32, 6u32, 0x37u32),
+        atomic,
+    ])?
+    step_n(mut cpu, mut mmu, profile, 1u64)? // lui
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 2u32, atomic)
+}
+
+test "cpu lr sc on c6" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let ram: u32 = profile.ram_base
+    let (cpu, mmu, profile) = setup_c6([
+        enc_u(0x4080_0000u32, 6u32, 0x37u32), // lui x6, 0x40800 (ram base)
+        enc_i(42u32, 0u32, 0u32, 7u32, 0x13u32), // addi x7, x0, 42
+        enc_s(0u32, 7u32, 6u32, 2u32, 0x23u32),  // sw x7, 0(x6)
+        // lr.w x5, (x6)
+        (0x02u32 << 27u32) | (0u32 << 20u32) | (6u32 << 15u32) | (2u32 << 12u32) | (5u32 << 7u32) | 0x2fu32,
+        enc_i(100u32, 0u32, 0u32, 8u32, 0x13u32), // addi x8, x0, 100
+        // sc.w x9, x8, (x6): funct5=0x03, rs2=8, rs1=6, funct3=2, rd=9
+        (0x03u32 << 27u32) | (8u32 << 20u32) | (6u32 << 15u32) | (2u32 << 12u32) | (9u32 << 7u32) | 0x2fu32,
+        // lr.w x10, (x6) again
+        (0x02u32 << 27u32) | (0u32 << 20u32) | (6u32 << 15u32) | (2u32 << 12u32) | (10u32 << 7u32) | 0x2fu32,
+    ])?
+    step_n(mut cpu, mut mmu, profile, 7u64)?
+    assert cpu.reg(5u32) == 42u32 // lr loaded 42
+    assert cpu.reg(9u32) == 0u32  // sc succeeded
+    assert cpu.reg(10u32) == 100u32 // lr loaded the new value
+    assert mmu.read(ram, 4u32)? == 100u32
+}
+
+test "cpu sc fails without lr" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let (cpu, mmu, profile) = setup_c6([
+        enc_u(0x4080_0000u32, 6u32, 0x37u32),
+        enc_i(42u32, 0u32, 0u32, 8u32, 0x13u32),
+        // sc.w x9, x8, (x6) without prior lr.w
+        (0x03u32 << 27u32) | (8u32 << 20u32) | (6u32 << 15u32) | (2u32 << 12u32) | (9u32 << 7u32) | 0x2fu32,
+    ])?
+    step_n(mut cpu, mut mmu, profile, 3u64)?
+    assert cpu.reg(9u32) == 1u32 // sc failed
+}
+
+test "cpu amoadd on c6" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let ram: u32 = profile.ram_base
+    let (cpu, mmu, profile) = setup_c6([
+        enc_u(0x4080_0000u32, 6u32, 0x37u32),
+        enc_i(10u32, 0u32, 0u32, 7u32, 0x13u32),
+        enc_s(0u32, 7u32, 6u32, 2u32, 0x23u32), // sw x7, 0(x6) -> mem = 10
+        enc_i(5u32, 0u32, 0u32, 8u32, 0x13u32),  // addi x8, x0, 5
+        // amoadd.w x9, x8, (x6): funct5=0x00
+        (0x00u32 << 27u32) | (8u32 << 20u32) | (6u32 << 15u32) | (2u32 << 12u32) | (9u32 << 7u32) | 0x2fu32,
+    ])?
+    step_n(mut cpu, mut mmu, profile, 5u64)?
+    assert cpu.reg(9u32) == 10u32 // old value
+    assert mmu.read(ram, 4u32)? == 15u32 // 10 + 5
+}
+
+test "cpu amoswap on c6" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let ram: u32 = profile.ram_base
+    let (cpu, mmu, profile) = setup_c6([
+        enc_u(0x4080_0000u32, 6u32, 0x37u32),
+        enc_i(10u32, 0u32, 0u32, 7u32, 0x13u32),
+        enc_s(0u32, 7u32, 6u32, 2u32, 0x23u32),
+        enc_i(99u32, 0u32, 0u32, 8u32, 0x13u32),
+        // amoswap.w x9, x8, (x6): funct5=0x01
+        (0x01u32 << 27u32) | (8u32 << 20u32) | (6u32 << 15u32) | (2u32 << 12u32) | (9u32 << 7u32) | 0x2fu32,
+    ])?
+    step_n(mut cpu, mut mmu, profile, 5u64)?
+    assert cpu.reg(9u32) == 10u32
+    assert mmu.read(ram, 4u32)? == 99u32
+}
+
+// --- Illegal instructions ---
+
+test "cpu illegal opcode records cause and mtval before fatal zero vector" {
+    let (cpu, mmu, profile) = setup_c3([0xffff_ffffu32])?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 2u32, 0xffff_ffffu32)
+}
+
+test "cpu ecall records m-mode environment call" {
+    let (cpu, mmu, profile) = setup_c3([0x0000_0073u32])?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 11u32, 0u32)
+}
+
+test "cpu ebreak records breakpoint and faulting pc" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let (cpu, mmu, profile) = setup_c3([0x0010_0073u32])?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 3u32, base)
+}
+
+// --- Zicsr: CSR instruction tests ---
+
+/// Encodes a CSR instruction: csr[11:0] | rs1/zimm[4:0] | funct3[2:0] | rd[4:0] | 0x73.
+/// Hand encoding from the RISC-V spec SYSTEM format (opcode 0x73).
+priv fn enc_csr(csr: u32, rs1_zimm: u32, funct3: u32, rd: u32) -> u32 {
+    ((csr & 0xfffu32) << 20u32) | ((rs1_zimm & 0x1fu32) << 15u32) | ((funct3 & 0x7u32) << 12u32) | ((rd & 0x1fu32) << 7u32) | 0x73u32
+}
+
+test "csr csrrw reads old value and writes new" {
+    // csrrw x5, mcycle, x6  =>  rd=x5, rs1=x6, funct3=001, csr=0xB00
+    // Explicit write takes precedence over the auto-increment (Spike semantics):
+    // the tick at the end of the CSRRW skips mcycle's increment.
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(42u32, 0u32, 0u32, 6u32, 0x13u32),       // addi x6, x0, 42
+        enc_csr(CSR_MCYCLE, 6u32, 1u32, 5u32),          // csrrw x5, mcycle, x6
+    ])?
+    step_n(mut cpu, mut mmu, profile, 2u64)?
+    // insn1 (addi): tick -> mcycle=1, minstret=1.
+    // insn2 (csrrw): reads old=1 into x5, writes mcycle=42 (sets mcycle_written),
+    //   tick skips mcycle (stays 42), minstret=2.
+    assert cpu.reg(5u32) == 1u32 // old mcycle (after 1 prior instruction)
+    assert cpu.csrs().mcycle() == 42u64 // written value stands; no +1
+    assert cpu.csrs().minstret() == 2u64 // minstret still advances
+}
+
+test "csr csrrw with rs1=x0 writes zero" {
+    // CSRRW always writes, even when rs1=x0 (writes 0).
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(99u32, 0u32, 0u32, 6u32, 0x13u32),       // addi x6, x0, 99
+        enc_csr(CSR_MCYCLE, 6u32, 1u32, 0u32),          // csrrw x0, mcycle, x6 (mcycle=99)
+        enc_csr(CSR_MCYCLE, 0u32, 1u32, 5u32),          // csrrw x5, mcycle, x0 (mcycle=0, x5=old)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 3u64)?
+    // insn1 (addi): tick -> mcycle=1, minstret=1.
+    // insn2 (csrrw x0, mcycle, x6): writes mcycle=99, tick skips mcycle (stays 99), minstret=2.
+    // insn3 (csrrw x5, mcycle, x0): reads old=99 into x5, writes mcycle=0,
+    //   tick skips mcycle (stays 0), minstret=3.
+    assert cpu.reg(5u32) == 99u32
+    assert cpu.csrs().mcycle() == 0u64 // 0 written; no +1
+    assert cpu.csrs().minstret() == 3u64
+}
+
+test "csr csrrs sets bits, x0 does not write" {
+    // csrrs x5, mcycle, x6  =>  funct3=010
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0x10u32, 0u32, 0u32, 6u32, 0x13u32),     // addi x6, x0, 0x10
+        enc_csr(CSR_MCYCLE, 6u32, 1u32, 0u32),          // csrrw x0, mcycle, x6 (mcycle=0x10)
+        enc_i(0x05u32, 0u32, 0u32, 7u32, 0x13u32),     // addi x7, x0, 0x05
+        enc_csr(CSR_MCYCLE, 7u32, 2u32, 5u32),          // csrrs x5, mcycle, x7 (mcycle |= 0x05)
+        enc_csr(CSR_MCYCLE, 0u32, 2u32, 8u32),          // csrrs x8, mcycle, x0 (no write)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 5u64)?
+    // insn1 (addi): tick -> mcycle=1, minstret=1.
+    // insn2 (csrrw): writes mcycle=0x10, tick skips mcycle (stays 0x10), minstret=2.
+    // insn3 (addi): tick -> mcycle=0x11, minstret=3.
+    // insn4 (csrrs): reads old=0x11 into x5, writes mcycle=0x11|0x05=0x15,
+    //   tick skips mcycle (stays 0x15), minstret=4.
+    // insn5 (csrrs x0): reads old=0x15 into x8, no write (rs1=x0),
+    //   tick -> mcycle=0x16, minstret=5.
+    assert cpu.reg(5u32) == 0x11u32 // old value before the OR
+    assert cpu.reg(8u32) == 0x15u32 // old value, no write occurred
+    assert cpu.csrs().mcycle() == 0x16u64
+    assert cpu.csrs().minstret() == 5u64
+}
+
+test "csr csrrc clears bits, x0 does not write" {
+    // csrrc x5, mcycle, x6  =>  funct3=011
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0xffu32, 0u32, 0u32, 6u32, 0x13u32),     // addi x6, x0, 0xff
+        enc_csr(CSR_MCYCLE, 6u32, 1u32, 0u32),          // csrrw x0, mcycle, x6 (mcycle=0xff)
+        enc_i(0x0fu32, 0u32, 0u32, 7u32, 0x13u32),     // addi x7, x0, 0x0f
+        enc_csr(CSR_MCYCLE, 7u32, 3u32, 5u32),          // csrrc x5, mcycle, x7 (mcycle &= ~0x0f)
+        enc_csr(CSR_MCYCLE, 0u32, 3u32, 8u32),          // csrrc x8, mcycle, x0 (no write)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 5u64)?
+    // insn1 (addi): tick -> mcycle=1, minstret=1.
+    // insn2 (csrrw): writes mcycle=0xff, tick skips (stays 0xff), minstret=2.
+    // insn3 (addi): tick -> mcycle=0x100, minstret=3.
+    // insn4 (csrrc): reads old=0x100 into x5, writes mcycle=0x100&~0x0f=0x100,
+    //   tick skips (stays 0x100), minstret=4.
+    // insn5 (csrrc x0): reads old=0x100 into x8, no write, tick -> mcycle=0x101, minstret=5.
+    assert cpu.reg(5u32) == 0x100u32
+    assert cpu.reg(8u32) == 0x100u32
+    assert cpu.csrs().mcycle() == 0x101u64
+    assert cpu.csrs().minstret() == 5u64
+}
+
+test "csr csrrwi writes immediate, zimm=0 still writes" {
+    // csrrwi x5, mcycle, 17  =>  funct3=101, zimm=17
+    // CSRRWI always writes, even zimm=0. Written value takes precedence over tick.
+    let (cpu, mmu, profile) = setup_c3([
+        enc_csr(CSR_MCYCLE, 17u32, 5u32, 5u32),         // csrrwi x5, mcycle, 17
+        enc_csr(CSR_MCYCLE, 0u32, 5u32, 6u32),          // csrrwi x6, mcycle, 0 (writes 0!)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 2u64)?
+    // insn1 (csrrwi): reads old=0 into x5, writes mcycle=17, tick skips (stays 17), minstret=1.
+    // insn2 (csrrwi): reads old=17 into x6, writes mcycle=0, tick skips (stays 0), minstret=2.
+    assert cpu.reg(5u32) == 0u32
+    assert cpu.reg(6u32) == 17u32
+    assert cpu.csrs().mcycle() == 0u64 // 0 written; no +1
+    assert cpu.csrs().minstret() == 2u64
+}
+
+test "csr csrrsi sets immediate bits, zimm=0 does not write" {
+    // csrrsi x5, mcycle, 6  =>  funct3=110, zimm=6
+    let (cpu, mmu, profile) = setup_c3([
+        enc_csr(CSR_MCYCLE, 16u32, 5u32, 0u32),         // csrrwi x0, mcycle, 16 (mcycle=16)
+        enc_csr(CSR_MCYCLE, 6u32, 6u32, 5u32),          // csrrsi x5, mcycle, 6 (mcycle |= 6)
+        enc_csr(CSR_MCYCLE, 0u32, 6u32, 7u32),          // csrrsi x7, mcycle, 0 (no write)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 3u64)?
+    // insn1 (csrrwi): writes mcycle=16, tick skips (stays 16), minstret=1.
+    // insn2 (csrrsi): reads old=16 into x5, writes mcycle=16|6=22,
+    //   tick skips (stays 22), minstret=2.
+    // insn3 (csrrsi zimm=0): reads old=22 into x7, no write, tick -> mcycle=23, minstret=3.
+    assert cpu.reg(5u32) == 16u32
+    assert cpu.reg(7u32) == 22u32
+    assert cpu.csrs().mcycle() == 23u64
+    assert cpu.csrs().minstret() == 3u64
+}
+
+test "csr csrrci clears immediate bits, zimm=0 does not write" {
+    // csrrci x5, mcycle, 3  =>  funct3=111, zimm=3
+    // zimm is only 5 bits (0-31).
+    let (cpu, mmu, profile) = setup_c3([
+        enc_csr(CSR_MCYCLE, 31u32, 5u32, 0u32),         // csrrwi x0, mcycle, 31 (mcycle=31)
+        enc_csr(CSR_MCYCLE, 3u32, 7u32, 5u32),          // csrrci x5, mcycle, 3 (mcycle &= ~3)
+        enc_csr(CSR_MCYCLE, 0u32, 7u32, 6u32),          // csrrci x6, mcycle, 0 (no write)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 3u64)?
+    // insn1 (csrrwi): writes mcycle=31, tick skips (stays 31), minstret=1.
+    // insn2 (csrrci): reads old=31 into x5, writes mcycle=31&~3=28,
+    //   tick skips (stays 28), minstret=2.
+    // insn3 (csrrci zimm=0): reads old=28 into x6, no write, tick -> mcycle=29, minstret=3.
+    assert cpu.reg(5u32) == 31u32
+    assert cpu.reg(6u32) == 28u32
+    assert cpu.csrs().mcycle() == 29u64
+    assert cpu.csrs().minstret() == 3u64
+}
+
+test "csr minstret tracks retired instructions" {
+    // Execute 5 nops, then read minstret. The read sees the prior count (5).
+    // No writes to minstret, so it advances normally on every instruction.
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop (addi x0, x0, 0)
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop
+        enc_csr(CSR_MINSTRET, 0u32, 2u32, 5u32),        // csrrs x5, minstret, x0 (read only)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 6u64)?
+    // After 5 nops: minstret=5. The csrrs (insn 6) reads old=5 into x5.
+    // No write (rs1=x0), so tick advances minstret to 6.
+    assert cpu.reg(5u32) == 5u32
+    assert cpu.csrs().minstret() == 6u64
+}
+
+test "csr mcycle and minstret advance together" {
+    // No writes to either counter; both advance on every instruction.
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop
+        enc_csr(CSR_MCYCLE, 0u32, 2u32, 5u32),          // csrrs x5, mcycle, x0
+        enc_csr(CSR_MINSTRET, 0u32, 2u32, 6u32),        // csrrs x6, minstret, x0
+    ])?
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    // After 2 nops: both=2. insn3 reads mcycle=2 into x5, tick->3.
+    // insn4 reads minstret=3 into x6, tick->4.
+    assert cpu.reg(5u32) == 2u32
+    assert cpu.reg(6u32) == 3u32
+    assert cpu.csrs().mcycle() == 4u64
+    assert cpu.csrs().minstret() == 4u64
+}
+
+test "csr high half read after low half write" {
+    // Write a known value to mcycle low, then read mcycleh (should be 0).
+    // Then write mcycleh and read it back. Written-pending applies to high-half
+    // writes too.
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0x100u32, 0u32, 0u32, 6u32, 0x13u32),    // addi x6, x0, 0x100
+        enc_csr(CSR_MCYCLE, 6u32, 1u32, 0u32),          // csrrw x0, mcycle, x6
+        enc_csr(CSR_MCYCLEH, 0u32, 2u32, 5u32),         // csrrs x5, mcycleh, x0 (read)
+        enc_i(1u32, 0u32, 0u32, 7u32, 0x13u32),        // addi x7, x0, 1
+        enc_csr(CSR_MCYCLEH, 7u32, 1u32, 0u32),         // csrrw x0, mcycleh, x7
+        enc_csr(CSR_MCYCLEH, 0u32, 2u32, 8u32),         // csrrs x8, mcycleh, x0 (read)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 6u64)?
+    // insn1 (addi): tick -> mcycle=1, minstret=1.
+    // insn2 (csrrw mcycle): writes mcycle=0x100, tick skips (stays 0x100), minstret=2.
+    // insn3 (csrrs mcycleh): reads mcycleh=0 into x5, no write, tick -> mcycle=0x101, minstret=3.
+    // insn4 (addi): tick -> mcycle=0x102, minstret=4.
+    // insn5 (csrrw mcycleh): writes mcycleh=1 (mcycle=0x1_0000_0102),
+    //   tick skips mcycle (stays 0x1_0000_0102), minstret=5.
+    // insn6 (csrrs mcycleh): reads mcycleh=1 into x8, no write,
+    //   tick -> mcycle=0x1_0000_0103, minstret=6.
+    assert cpu.reg(5u32) == 0u32
+    assert cpu.reg(8u32) == 1u32
+    assert cpu.csrs().mcycle() == 0x1_0000_0103u64
+}
+
+test "csr mhartid reads zero on both chips" {
+    // csrrs x5, mhartid, x0  =>  read-only, always 0
+    let (cpu3, mmu3, profile3) = setup_c3([
+        enc_csr(CSR_MHARTID, 0u32, 2u32, 5u32),
+    ])?
+    step_n(mut cpu3, mut mmu3, profile3, 1u64)?
+    assert cpu3.reg(5u32) == 0u32
+
+    let (cpu6, mmu6, profile6) = setup_c6([
+        enc_csr(CSR_MHARTID, 0u32, 2u32, 5u32),
+    ])?
+    step_n(mut cpu6, mut mmu6, profile6, 1u64)?
+    assert cpu6.reg(5u32) == 0u32
+}
+
+test "csr write to mhartid records illegal instruction" {
+    let write = enc_csr(CSR_MHARTID, 5u32, 1u32, 0u32)
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(1u32, 0u32, 0u32, 5u32, 0x13u32),
+        write,
+    ])?
+    step_n(mut cpu, mut mmu, profile, 1u64)? // addi succeeds
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 2u32, write)
+}
+
+test "csr csrrs with rs1=x0 on mhartid is legal (no write)" {
+    // csrrs x5, mhartid, x0  =>  read-only access, no write, legal.
+    let (cpu, mmu, profile) = setup_c3([
+        enc_csr(CSR_MHARTID, 0u32, 2u32, 5u32),
+    ])?
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    assert cpu.reg(5u32) == 0u32
+}
+
+test "csr unsupported misa records illegal instruction" {
+    let insn = enc_csr(0x301u32, 0u32, 2u32, 5u32)
+    let (cpu, mmu, profile) = setup_c3([insn])?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 2u32, insn)
+}
+
+test "csr unsupported mie records illegal instruction" {
+    let insn = enc_csr(0x304u32, 5u32, 1u32, 0u32)
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(1u32, 0u32, 0u32, 5u32, 0x13u32),
+        insn,
+    ])?
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 2u32, insn)
+}
+
+test "csr funct3=4 records reserved illegal instruction" {
+    let insn = enc_csr(CSR_MCYCLE, 0u32, 4u32, 5u32)
+    let (cpu, mmu, profile) = setup_c3([insn])?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 2u32, insn)
+}
+
+test "csr write read-back edge: write then clear" {
+    // Write a known value to mcycle, read it back (sees written value, not +1),
+    // then clear to 0 via csrrw x0, read again.
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0x7ffu32, 0u32, 0u32, 6u32, 0x13u32),     // addi x6, x0, 0x7ff (2047)
+        enc_csr(CSR_MCYCLE, 6u32, 1u32, 0u32),           // csrrw x0, mcycle, x6 (mcycle=0x7ff)
+        enc_csr(CSR_MCYCLE, 0u32, 2u32, 5u32),           // csrrs x5, mcycle, x0 (read)
+        enc_csr(CSR_MCYCLE, 0u32, 1u32, 0u32),           // csrrw x0, mcycle, x0 (clear to 0)
+        enc_csr(CSR_MCYCLE, 0u32, 2u32, 7u32),           // csrrs x7, mcycle, x0 (read)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 5u64)?
+    // insn1 (addi): tick -> mcycle=1, minstret=1.
+    // insn2 (csrrw): writes mcycle=0x7ff, tick skips (stays 0x7ff), minstret=2.
+    // insn3 (csrrs x0): reads old=0x7ff into x5, no write, tick -> mcycle=0x800, minstret=3.
+    // insn4 (csrrw x0): writes mcycle=0, tick skips (stays 0), minstret=4.
+    // insn5 (csrrs x0): reads old=0 into x7, no write, tick -> mcycle=1, minstret=5.
+    assert cpu.reg(5u32) == 0x7ffu32 // sees written value, not 0x800
+    assert cpu.reg(7u32) == 0u32     // sees cleared value, not 1
+    assert cpu.csrs().mcycle() == 1u64
+    assert cpu.csrs().minstret() == 5u64
+}
+
+test "csr counters work on c6 profile" {
+    let (cpu, mmu, profile) = setup_c6([
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop
+        enc_csr(CSR_MCYCLE, 0u32, 2u32, 5u32),          // csrrs x5, mcycle, x0
+        enc_csr(CSR_MINSTRET, 0u32, 2u32, 6u32),        // csrrs x6, minstret, x0
+    ])?
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    assert cpu.reg(5u32) == 2u32
+    assert cpu.reg(6u32) == 3u32
+    assert cpu.csrs().mcycle() == 4u64
+    assert cpu.csrs().minstret() == 4u64
+}
+
+test "csr reset via new cpu clears counters" {
+    // Execute some instructions, then create a fresh CPU — counters reset.
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),
+    ])?
+    step_n(mut cpu, mut mmu, profile, 3u64)?
+    assert cpu.csrs().mcycle() == 3u64
+    // Fresh CPU has zeroed counters.
+    let fresh: Cpu = Cpu.new(0x1000u32, 0x2000u32)
+    assert fresh.csrs().mcycle() == 0u64
+    assert fresh.csrs().minstret() == 0u64
+}
+
+test "csr regression: write X to mcycle, next read sees X not X+1, minstret advances" {
+    // Focused regression for the Spike write-precedence semantics.
+    // Program:
+    //   1: addi x6, x0, 100       — set up write value
+    //   2: csrrw x0, mcycle, x6   — write mcycle=100 (written-pending set)
+    //   3: csrrs x5, mcycle, x0   — read mcycle (must see 100, not 101)
+    //   4: csrrs x7, minstret, x0 — read minstret (must have advanced normally)
+    //   5: nop                    — subsequent non-write instruction
+    //   6: csrrs x8, mcycle, x0   — read mcycle again (must see 103 now)
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(100u32, 0u32, 0u32, 6u32, 0x13u32),      // addi x6, x0, 100
+        enc_csr(CSR_MCYCLE, 6u32, 1u32, 0u32),          // csrrw x0, mcycle, x6
+        enc_csr(CSR_MCYCLE, 0u32, 2u32, 5u32),          // csrrs x5, mcycle, x0
+        enc_csr(CSR_MINSTRET, 0u32, 2u32, 7u32),        // csrrs x7, minstret, x0
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop
+        enc_csr(CSR_MCYCLE, 0u32, 2u32, 8u32),          // csrrs x8, mcycle, x0
+    ])?
+    step_n(mut cpu, mut mmu, profile, 6u64)?
+    // insn1 (addi): tick -> mcycle=1, minstret=1.
+    // insn2 (csrrw): writes mcycle=100, tick skips mcycle (stays 100), minstret=2.
+    // insn3 (csrrs): reads old=100 into x5 (NOT 101), no write, tick -> mcycle=101, minstret=3.
+    // insn4 (csrrs): reads old=3 into x7, no write, tick -> mcycle=102, minstret=4.
+    // insn5 (nop): tick -> mcycle=103, minstret=5.
+    // insn6 (csrrs): reads old=103 into x8, no write, tick -> mcycle=104, minstret=6.
+    assert cpu.reg(5u32) == 100u32 // sees X, not X+1
+    assert cpu.reg(7u32) == 3u32   // minstret advanced normally throughout
+    assert cpu.reg(8u32) == 103u32 // subsequent non-write instructions increment normally
+    assert cpu.csrs().mcycle() == 104u64
+    assert cpu.csrs().minstret() == 6u64
+}
+
+test "csr regression: write Y to minstret, next read sees Y, mcycle advances" {
+    // Mirror of the mcycle regression: writing minstret skips only minstret's
+    // tick; mcycle continues advancing normally.
+    let (cpu, mmu, profile) = setup_c3([
+        enc_i(200u32, 0u32, 0u32, 6u32, 0x13u32),      // addi x6, x0, 200
+        enc_csr(CSR_MINSTRET, 6u32, 1u32, 0u32),        // csrrw x0, minstret, x6
+        enc_csr(CSR_MINSTRET, 0u32, 2u32, 5u32),        // csrrs x5, minstret, x0
+        enc_csr(CSR_MCYCLE, 0u32, 2u32, 7u32),          // csrrs x7, mcycle, x0
+        enc_i(0u32, 0u32, 0u32, 0u32, 0x13u32),         // nop
+        enc_csr(CSR_MINSTRET, 0u32, 2u32, 8u32),        // csrrs x8, minstret, x0
+    ])?
+    step_n(mut cpu, mut mmu, profile, 6u64)?
+    // insn1 (addi): tick -> mcycle=1, minstret=1.
+    // insn2 (csrrw minstret): writes minstret=200, tick skips minstret (stays 200), mcycle=2.
+    // insn3 (csrrs minstret): reads old=200 into x5 (NOT 201), no write,
+    //   tick -> minstret=201, mcycle=3.
+    // insn4 (csrrs mcycle): reads old=3 into x7, no write, tick -> mcycle=4, minstret=202.
+    // insn5 (nop): tick -> mcycle=5, minstret=203.
+    // insn6 (csrrs minstret): reads old=203 into x8, no write, tick -> mcycle=6, minstret=204.
+    assert cpu.reg(5u32) == 200u32 // sees Y, not Y+1
+    assert cpu.reg(7u32) == 3u32   // mcycle advanced normally throughout
+    assert cpu.reg(8u32) == 203u32 // subsequent non-write instructions increment normally
+    assert cpu.csrs().mcycle() == 6u64
+    assert cpu.csrs().minstret() == 204u64
+}
+
+// --- Compressed instructions ---
+
+test "cpu c.nop and c.addi" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let mmu: Mmu = Mmu.new(profile)
+    // c.nop = 0x0001, c.addi x8, 1 = 0x0405 (from isa.blood test)
+    let code: [u8; 4] = [0x01u8, 0x00u8, 0x05u8, 0x04u8]
+    mmu.load_bytes(base, code)?
+    let cpu: Cpu = Cpu.new(base, profile.stack_top)
+    step_n(mut cpu, mut mmu, profile, 1u64)? // c.nop
+    assert cpu.pc() == base.wrapping_add(2u32)
+    step_n(mut cpu, mut mmu, profile, 1u64)? // c.addi x8, 1
+    assert cpu.reg(8u32) == 1u32
+    assert cpu.pc() == base.wrapping_add(4u32)
+}
+
+test "cpu c.li" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let mmu: Mmu = Mmu.new(profile)
+    // c.li x10, 5: quadrant=01, funct3=010, imm[5]=0, rd=10, imm[4:0]=5
+    // parcel = 010_0_01010_00101_01 = (2<<13) | (10<<7) | (5<<2) | 1 = 0x4000 | 0x500 | 0x14 | 1 = 0x4515
+    let parcel: u32 = (2u32 << 13u32) | (10u32 << 7u32) | (5u32 << 2u32) | 1u32
+    let code: [u8; 2] = [parcel.to_u8(), (parcel >> 8u32).to_u8()]
+    mmu.load_bytes(base, code)?
+    let cpu: Cpu = Cpu.new(base, profile.stack_top)
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    assert cpu.reg(10u32) == 5u32
+}
+
+test "cpu c.j" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let mmu: Mmu = Mmu.new(profile)
+    // c.j +4: funct3=101, offset=4
+    // CJ imm for offset 4: imm[2]=1 (since imm = 4 = 0b100, imm[3:1]=0b010, so imm[2]=1)
+    // Actually let me use the encoder. c_imm_cj decodes from parcel bits.
+    // For offset=4: imm = 4. In CJ format: imm[11|4|9:8|10|6|7|3:1|5]
+    // imm=4 = 0b100: imm[2]=1. But CJ immediate doesn't have imm[2] directly...
+    // Let me just use c.j 0 (0xa001) which is a known encoding for infinite loop,
+    // and c.j +2 which should skip one compressed instruction.
+    // c.j +2: imm=2, imm[1]=1. CJ: imm[3:1] = parcel[5:3]. imm[1] = parcel[3].
+    // parcel = funct3(101)<<13 | imm[11](0)<<12 | imm[4](0)<<11 | imm[9:8](0)<<9 | imm[10](0)<<8 | imm[6](0)<<7 | imm[7](0)<<6 | imm[3:1](001)<<3 | imm[5](0)<<2 | 01
+    // = 0xa000 | (1<<3) | 1 = 0xa009
+    let parcel: u32 = 0xa009u32
+    // Layout: c.j +2 at base, c.nop at base+2, c.addi x8, 1 at base+4
+    let code: [u8; 6] = [
+        parcel.to_u8(), (parcel >> 8u32).to_u8(),
+        0x01u8, 0x00u8, // c.nop (skipped)
+        0x05u8, 0x04u8, // c.addi x8, 1
+    ]
+    mmu.load_bytes(base, code)?
+    let cpu: Cpu = Cpu.new(base, profile.stack_top)
+    step_n(mut cpu, mut mmu, profile, 1u64)? // c.j +2 -> pc = base+2... wait, +2 from base = base+2
+    // Hmm, c.j +2 means jump 2 bytes forward, landing on the c.nop. Let me use +4.
+    // c.j +4: imm=4, imm[2]=1. CJ: imm[3:1] = parcel[5:3], so imm[2] = parcel[4].
+    // Actually imm[3:1] maps to parcel[5:3]: imm[3]=parcel[5], imm[2]=parcel[4], imm[1]=parcel[3].
+    // For imm=4=0b100: imm[2]=1, so parcel[4]=1.
+    // parcel = 0xa000 | (1<<4) | 1 = 0xa011
+    let parcel2: u32 = 0xa011u32
+    let mmu2: Mmu = Mmu.new(profile)
+    let code2: [u8; 6] = [
+        parcel2.to_u8(), (parcel2 >> 8u32).to_u8(),
+        0x01u8, 0x00u8, // c.nop (skipped)
+        0x05u8, 0x04u8, // c.addi x8, 1 (target)
+    ]
+    mmu2.load_bytes(base, code2)?
+    let cpu2: Cpu = Cpu.new(base, profile.stack_top)
+    step_n(mut cpu2, mut mmu2, profile, 1u64)? // c.j +4 -> pc = base+4
+    assert cpu2.pc() == base.wrapping_add(4u32)
+    step_n(mut cpu2, mut mmu2, profile, 1u64)? // c.addi x8, 1
+    assert cpu2.reg(8u32) == 1u32
+}
+
+test "cpu c.swsp c.lwsp" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let mmu: Mmu = Mmu.new(profile)
+    // addi sp, sp, -16 (32-bit): allocate stack space
+    // addi x10, x0, 42 (32-bit): set value (c.li imm is only 6 bits, max 31)
+    // c.swsp x10, 0(sp): funct3=110, imm=0, rs2=10
+    //   parcel = (6<<13) | (0<<9) | (0<<7) | (10<<2) | 2 = 0xc02a
+    // c.lwsp x11, 0(sp): funct3=010, imm=0, rd=11
+    //   parcel = (2<<13) | (0<<12) | (11<<7) | (0<<4) | (0<<2) | 2 = 0x4582
+    let addi_sp: u32 = enc_i(0xff0u32, 2u32, 0u32, 2u32, 0x13u32) // addi sp, sp, -16
+    let addi_x10: u32 = enc_i(42u32, 0u32, 0u32, 10u32, 0x13u32) // addi x10, x0, 42
+    let c_swsp: u32 = (6u32 << 13u32) | (10u32 << 2u32) | 2u32
+    let c_lwsp: u32 = (2u32 << 13u32) | (11u32 << 7u32) | 2u32
+    let code: [u8; 12] = [
+        addi_sp.to_u8(), (addi_sp >> 8u32).to_u8(), (addi_sp >> 16u32).to_u8(), (addi_sp >> 24u32).to_u8(),
+        addi_x10.to_u8(), (addi_x10 >> 8u32).to_u8(), (addi_x10 >> 16u32).to_u8(), (addi_x10 >> 24u32).to_u8(),
+        c_swsp.to_u8(), (c_swsp >> 8u32).to_u8(),
+        c_lwsp.to_u8(), (c_lwsp >> 8u32).to_u8(),
+    ]
+    mmu.load_bytes(base, code)?
+    let cpu: Cpu = Cpu.new(base, profile.stack_top)
+    step_n(mut cpu, mut mmu, profile, 4u64)?
+    assert cpu.reg(10u32) == 42u32
+    assert cpu.reg(11u32) == 42u32
+}
+
+test "cpu c.beqz c.bnez" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let mmu: Mmu = Mmu.new(profile)
+    // c.li x8, 0: funct3=010, rd=8, imm=0 -> parcel = (2<<13)|(8<<7)|(0<<2)|1 = 0x4000|0x400|1 = 0x4401
+    // c.beqz x8, +4: funct3=110, rs1'=0 (x8), offset=4
+    //   CB imm for offset 4: imm=4=0b100, imm[2]=1. CB: imm[8|4:3|7:6|2:1|5]
+    //   imm[2:1] = parcel[4:3], imm[2]=parcel[4]. For imm=4: imm[2]=1, imm[1]=0.
+    //   parcel[4:3] = 0b10 = 2. So parcel = (6<<13)|(0<<10)|(0<<7)|(2<<3)|(0<<2)|1
+    //   Wait, CB format: funct3=parcel[15:13], imm[8]=parcel[12], imm[4:3]=parcel[11:10],
+    //   rs1'=parcel[9:7], imm[7:6]=parcel[6:5], imm[2:1]=parcel[4:3], imm[5]=parcel[2], op=parcel[1:0]
+    //   For offset=4: imm=4. imm[8]=0, imm[7:6]=0, imm[5]=0, imm[4:3]=0, imm[2:1]=0b10 (imm[2]=1,imm[1]=0)
+    //   parcel[4:3] = imm[2:1] = 0b10 = 2
+    //   parcel = (6<<13) | (0<<12) | (0<<10) | (0<<7) | (0<<5) | (2<<3) | (0<<2) | 1 = 0xc000 | 0x10 | 1 = 0xc011
+    let c_li0: u32 = (2u32 << 13u32) | (8u32 << 7u32) | 1u32
+    let c_beqz: u32 = (6u32 << 13u32) | (2u32 << 3u32) | 1u32
+    // At target: c.li x9, 7: funct3=010, rd=9, imm=7
+    let c_li7: u32 = (2u32 << 13u32) | (9u32 << 7u32) | (7u32 << 2u32) | 1u32
+    let code: [u8; 8] = [
+        c_li0.to_u8(), (c_li0 >> 8u32).to_u8(),
+        c_beqz.to_u8(), (c_beqz >> 8u32).to_u8(),
+        0x01u8, 0x00u8, // c.nop (skipped by beqz +4)
+        c_li7.to_u8(), (c_li7 >> 8u32).to_u8(),
+    ]
+    mmu.load_bytes(base, code)?
+    let cpu: Cpu = Cpu.new(base, profile.stack_top)
+    step_n(mut cpu, mut mmu, profile, 3u64)?
+    assert cpu.reg(8u32) == 0u32
+    assert cpu.reg(9u32) == 7u32 // beqz taken, skipped the nop
+}
+
+// --- Misaligned access faults ---
+
+test "cpu misaligned load records load-address-misaligned trap" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0x3fc8_0000u32, 5u32, 0x37u32),
+        enc_i(1u32, 5u32, 0u32, 5u32, 0x13u32),
+        enc_i(0u32, 5u32, 2u32, 6u32, 0x03u32),
+    ])?
+    step_n(mut cpu, mut mmu, profile, 2u64)?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 4u32, 0x3fc8_0001u32)
+}
+
+// --- Reserve ---
+
+test "cpu reservation cleared by store" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let (cpu, mmu, profile) = setup_c6([
+        enc_u(0x4080_0000u32, 6u32, 0x37u32),
+        // lr.w x5, (x6)
+        (0x02u32 << 27u32) | (0u32 << 20u32) | (6u32 << 15u32) | (2u32 << 12u32) | (5u32 << 7u32) | 0x2fu32,
+        enc_i(1u32, 0u32, 0u32, 7u32, 0x13u32),
+        enc_s(0u32, 7u32, 6u32, 2u32, 0x23u32), // sw clears reservation
+        enc_i(2u32, 0u32, 0u32, 8u32, 0x13u32),
+        // sc.w x9, x8, (x6) -> should fail (reservation cleared)
+        (0x03u32 << 27u32) | (8u32 << 20u32) | (6u32 << 15u32) | (2u32 << 12u32) | (9u32 << 7u32) | 0x2fu32,
+    ])?
+    step_n(mut cpu, mut mmu, profile, 6u64)?
+    assert cpu.reg(9u32) == 1u32 // sc failed
+}
+
+test "cpu c.addi4spn uses the CIW destination and immediate" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let mmu: Mmu = Mmu.new(profile)
+    // llvm-objdump: 0074  addi a3, sp, 12 (C.ADDI4SPN).
+    // CIW rd' is parcel[4:2], not the CL/CB rs1' field at parcel[9:7].
+    let parcel: u32 = 0x0074u32
+    let code: [u8; 2] = [parcel.to_u8(), (parcel >> 8u32).to_u8()]
+    mmu.load_bytes(base, code)?
+    let cpu: Cpu = Cpu.new(base, profile.stack_top)
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    assert cpu.reg(13u32) == profile.stack_top.wrapping_add(12u32)
+    assert cpu.reg(8u32) == 0u32
+    assert cpu.pc() == base.wrapping_add(2u32)
+}
+
+test "cpu c.addi4spn decodes imm bit 2 from parcel bit 6" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let mmu: Mmu = Mmu.new(profile)
+    // Real LLVM parcel from the Phase 2 firmware: 0854 = a3 = sp + 20.
+    // The former decoder swapped imm[2] and imm[3], producing sp + 24.
+    let parcel: u32 = 0x0854u32
+    let code: [u8; 2] = [parcel.to_u8(), (parcel >> 8u32).to_u8()]
+    mmu.load_bytes(base, code)?
+    let cpu: Cpu = Cpu.new(base, profile.stack_top)
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    assert cpu.reg(13u32) == profile.stack_top.wrapping_add(20u32)
+    assert cpu.pc() == base.wrapping_add(2u32)
+}

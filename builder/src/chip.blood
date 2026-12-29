@@ -1,0 +1,50 @@
+namespace blood_esp32_builder.chip
+
+/// Chip variant for the build: ESP32-C3 (RV32IMC) or ESP32-C6 (RV32IMAC).
+@derive(Copy, Eq, Show)
+pub enum Chip { C3, C6 }
+
+pub fn Chip.from_str(s: str) -> Option<Chip> {
+    if s == "c3" { .Some(.C3) } else if s == "c6" { .Some(.C6) } else { .None }
+}
+
+/// Target package entry symbol path for this chip.
+pub fn Chip.entry(chip: Chip) -> str {
+    match chip {
+        .C3 => "blood_esp32_target.c3.main",
+        .C6 => "blood_esp32_target.c6.main",
+    }
+}
+
+/// LLVM target features string written into the retargeted IR.
+/// Zicsr is explicit because current LLVM splits it from the base ISA.
+pub fn Chip.target_features(chip: Chip) -> str {
+    match chip {
+        .C3 => "+m,+c,+zicsr",
+        .C6 => "+m,+a,+c,+zicsr",
+    }
+}
+
+/// Clang -march value for the compile step.
+pub fn Chip.march(chip: Chip) -> str {
+    match chip {
+        .C3 => "rv32imc_zicsr",
+        .C6 => "rv32imac_zicsr",
+    }
+}
+
+/// Linker script file name (relative to builder/linker/).
+pub fn Chip.linker_script(chip: Chip) -> str {
+    match chip {
+        .C3 => "c3.ld",
+        .C6 => "c6.ld",
+    }
+}
+
+/// Short name used in diagnostics.
+pub fn Chip.name(chip: Chip) -> str {
+    match chip {
+        .C3 => "c3",
+        .C6 => "c6",
+    }
+}

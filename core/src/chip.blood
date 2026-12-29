@@ -1,0 +1,248 @@
+namespace blood_esp32_core
+
+/// Chip model identifier.
+@derive(Copy, Eq, Show)
+pub enum Chip {
+    C3,
+    C6,
+}
+
+/// Linker-visible partition of the physical SRAM window.
+///
+/// All addresses are CPU virtual addresses. On C3, `text_base` is an IRAM
+/// address while the remaining regions use DRAM addresses; physical-offset
+/// helpers normalize both views before checking overlap.
+@derive(Copy)
+pub struct MemoryRegions {
+    pub text_base: u32,
+    pub text_size: u64,
+    pub data_base: u32,
+    pub data_size: u64,
+    pub data_lma_base: u32,
+    pub data_lma_size: u64,
+    pub heap_base: u32,
+    pub heap_size: u64,
+    pub stack_base: u32,
+    pub stack_size: u64,
+}
+
+/// Static hardware profile for a supported chip.
+@derive(Copy)
+pub struct ChipProfile {
+    pub chip: Chip,
+    /// RV32A (atomics) available. C3 is RV32IMC, C6 is RV32IMAC.
+    pub has_atomic: bool,
+    pub uart_base: u32,
+    pub gpio_base: u32,
+    /// DRAM-view RAM base (C3) or unified RAM base (C6).
+    pub ram_base: u32,
+    /// IRAM base for the C3 alias window; 0 when there is no alias.
+    pub iram_base: u32,
+    /// Usable RAM capacity in bytes.
+    pub ram_size: u64,
+    /// Initial stack pointer (top of usable RAM, DRAM view).
+    pub stack_top: u32,
+    /// Offset between IRAM and DRAM views of the same SRAM (C3: 0x0070_0000).
+    pub iram_dram_offset: u32,
+    /// Disjoint linker regions within the physical RAM window.
+    pub regions: MemoryRegions,
+}
+
+pub const UART_FIFO_OFFSET: u32 = 0x00u32
+pub const UART_STATUS_OFFSET: u32 = 0x1cu32
+/// Reset value of UART STATUS with TX FIFO count zero.
+pub const UART_STATUS_RESET: u32 = 0xe000_c000u32
+
+pub const GPIO_OUT_OFFSET: u32 = 0x04u32
+/// GPIO input register, read-only on both supported chips.
+pub const GPIO_IN_OFFSET: u32 = 0x3cu32
+pub const GPIO_OUT_W1TS_OFFSET: u32 = 0x08u32
+pub const GPIO_OUT_W1TC_OFFSET: u32 = 0x0cu32
+pub const GPIO_ENABLE_OFFSET: u32 = 0x20u32
+pub const GPIO_ENABLE_W1TS_OFFSET: u32 = 0x24u32
+pub const GPIO_ENABLE_W1TC_OFFSET: u32 = 0x28u32
+pub const GPIO_FUNC_OUT_SEL_BASE: u32 = 0x554u32
+
+/// C3 direct-boot DRAM end (exclusive) per esp direct-boot memory endpoints.
+pub const C3_RAM_END: u32 = 0x3fcd_e710u32
+/// C6 direct-boot RAM end (exclusive).
+pub const C6_RAM_END: u32 = 0x4087_e610u32
+
+pub const C3_DRAM_BASE: u32 = 0x3fc8_0000u32
+pub const C3_IRAM_BASE: u32 = 0x4038_0000u32
+pub const C3_IRAM_DRAM_OFFSET: u32 = C3_IRAM_BASE - C3_DRAM_BASE // 0x0070_0000
+pub const C6_RAM_BASE: u32 = 0x4080_0000u32
+
+pub const C3_UART_BASE: u32 = 0x6000_0000u32
+pub const C3_GPIO_BASE: u32 = 0x6000_4000u32
+pub const C6_UART_BASE: u32 = 0x6000_0000u32
+pub const C6_GPIO_BASE: u32 = 0x6009_1000u32
+
+/// Fixed region sizes shared by the linker renderer and ELF validator.
+/// The variable-sized data/BSS region consumes the remaining RAM after these
+/// reservations. Every reservation is 16-byte aligned.
+pub const TEXT_REGION_SIZE: u64 = 0x2_0000u64 // 128 KiB
+pub const DATA_LMA_REGION_SIZE: u64 = 0x1_0000u64 // 64 KiB
+pub const HEAP_REGION_SIZE: u64 = 0x4000u64 // 16 KiB
+pub const STACK_REGION_SIZE: u64 = 0x4000u64 // 16 KiB
+
+/// Computes contiguous physical partitions, expressed in each chip's CPU
+/// address views. `text_base` is IRAM on C3 and unified RAM on C6; `ram_base`
+/// is always the DRAM/unified view used by data, heap, and stack.
+priv fn memory_regions(ram_base: u32, text_base: u32, ram_size: u64) -> MemoryRegions {
+    let data_size: u64 = ram_size - TEXT_REGION_SIZE - DATA_LMA_REGION_SIZE
+        - HEAP_REGION_SIZE - STACK_REGION_SIZE
+    let data_base: u32 = ram_base + TEXT_REGION_SIZE.to_u32()
+    let data_lma_base: u32 = data_base + data_size.to_u32()
+    let heap_base: u32 = data_lma_base + DATA_LMA_REGION_SIZE.to_u32()
+    let stack_base: u32 = heap_base + HEAP_REGION_SIZE.to_u32()
+    MemoryRegions {
+        text_base: text_base,
+        text_size: TEXT_REGION_SIZE,
+        data_base: data_base,
+        data_size: data_size,
+        data_lma_base: data_lma_base,
+        data_lma_size: DATA_LMA_REGION_SIZE,
+        heap_base: heap_base,
+        heap_size: HEAP_REGION_SIZE,
+        stack_base: stack_base,
+        stack_size: STACK_REGION_SIZE,
+    }
+}
+
+/// Returns the hardware profile for `chip`.
+pub fn ChipProfile.for_chip(chip: Chip) -> ChipProfile {
+    match chip {
+        Chip.C3 => {
+            let ram_size: u64 = (C3_RAM_END - C3_DRAM_BASE).to_u64()
+            let regions = memory_regions(C3_DRAM_BASE, C3_IRAM_BASE, ram_size)
+            let stack_top: u32 = regions.stack_base + regions.stack_size.to_u32()
+            ChipProfile {
+                chip: Chip.C3,
+                has_atomic: false,
+                uart_base: C3_UART_BASE,
+                gpio_base: C3_GPIO_BASE,
+                ram_base: C3_DRAM_BASE,
+                iram_base: C3_IRAM_BASE,
+                ram_size: ram_size,
+                stack_top: stack_top,
+                iram_dram_offset: C3_IRAM_DRAM_OFFSET,
+                regions: regions,
+            }
+        }
+        Chip.C6 => {
+            let ram_size: u64 = (C6_RAM_END - C6_RAM_BASE).to_u64()
+            let regions = memory_regions(C6_RAM_BASE, C6_RAM_BASE, ram_size)
+            let stack_top: u32 = regions.stack_base + regions.stack_size.to_u32()
+            ChipProfile {
+                chip: Chip.C6,
+                has_atomic: true,
+                uart_base: C6_UART_BASE,
+                gpio_base: C6_GPIO_BASE,
+                ram_base: C6_RAM_BASE,
+                iram_base: 0u32,
+                ram_size: ram_size,
+                stack_top: stack_top,
+                iram_dram_offset: 0u32,
+                regions: regions,
+            }
+        }
+    }
+}
+
+/// Normalizes a CPU address to a physical SRAM offset. C3 IRAM and DRAM
+/// addresses with the same offset intentionally denote the same bytes.
+pub fn ChipProfile.physical_offset(p: ChipProfile, addr: u32) -> Option<u64> {
+    if addr >= p.ram_base {
+        let off: u64 = (addr - p.ram_base).to_u64()
+        if off < p.ram_size { return .Some(off) }
+    }
+    if p.iram_base != 0u32 && addr >= p.iram_base {
+        let off: u64 = (addr - p.iram_base).to_u64()
+        if off < p.ram_size { return .Some(off) }
+    }
+    .None
+}
+
+/// Returns the physical half-open range `[start, end)` for `size` bytes at
+/// `addr`, or `.None` when any part lies outside the profile's SRAM window.
+pub fn ChipProfile.physical_range(p: ChipProfile, addr: u32, size: u64) -> Option<(u64, u64)> {
+    let .Some(start) = p.physical_offset(addr) else { return .None }
+    if size > p.ram_size - start { return .None }
+    .Some((start, start + size))
+}
+
+/// Parses a `--chip` value.
+pub fn Chip.parse(s: str) -> Option<Chip> {
+    if s == "c3" { .Some(Chip.C3) } else if s == "c6" { .Some(Chip.C6) } else { .None }
+}
+
+test "c3 profile" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    assert !p.has_atomic
+    assert p.uart_base == 0x6000_0000u32
+    assert p.gpio_base == 0x6000_4000u32
+    assert p.ram_base == 0x3fc8_0000u32
+    assert p.iram_base == 0x4038_0000u32
+    assert p.iram_dram_offset == 0x70_0000u32
+    assert p.stack_top == 0x3fcd_e710u32
+    assert p.ram_size == (0x3fcd_e710u32 - 0x3fc8_0000u32).to_u64()
+    assert p.regions.text_base == 0x4038_0000u32
+    assert p.regions.data_base == 0x3fca_0000u32
+    assert p.regions.data_size == 0x2_6710u64
+    assert p.regions.data_lma_base == 0x3fcc_6710u32
+    assert p.regions.heap_base == 0x3fcd_6710u32
+    assert p.regions.stack_base == 0x3fcd_a710u32
+}
+
+test "c6 profile" {
+    let p = ChipProfile.for_chip(Chip.C6)
+    assert p.has_atomic
+    assert p.uart_base == 0x6000_0000u32
+    assert p.gpio_base == 0x6009_1000u32
+    assert p.ram_base == 0x4080_0000u32
+    assert p.iram_base == 0u32
+    assert p.stack_top == 0x4087_e610u32
+    assert p.regions.text_base == 0x4080_0000u32
+    assert p.regions.data_base == 0x4082_0000u32
+    assert p.regions.data_size == 0x4_6610u64
+    assert p.regions.data_lma_base == 0x4086_6610u32
+    assert p.regions.heap_base == 0x4087_6610u32
+    assert p.regions.stack_base == 0x4087_a610u32
+}
+
+test "memory regions are contiguous in physical RAM" {
+    for chip in [Chip.C3, Chip.C6] {
+        let p = ChipProfile.for_chip(chip)
+        let r = p.regions
+        let text = p.physical_offset(r.text_base) ?? 0xffff_ffffu64
+        let data = p.physical_offset(r.data_base) ?? 0xffff_ffffu64
+        let lma = p.physical_offset(r.data_lma_base) ?? 0xffff_ffffu64
+        let heap = p.physical_offset(r.heap_base) ?? 0xffff_ffffu64
+        let stack = p.physical_offset(r.stack_base) ?? 0xffff_ffffu64
+        assert text == 0u64
+        assert data == TEXT_REGION_SIZE
+        assert data + r.data_size == lma
+        assert lma + r.data_lma_size == heap
+        assert heap + r.heap_size == stack
+        assert stack + r.stack_size == p.ram_size
+        assert p.stack_top == p.ram_base + p.ram_size.to_u32()
+    }
+}
+
+test "c3 physical alias uses window-relative offsets" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    assert C3_IRAM_DRAM_OFFSET == 0x70_0000u32
+    assert p.physical_offset(0x4038_0000u32) == .Some(0u64)
+    assert p.physical_offset(0x3fc8_0000u32) == .Some(0u64)
+    assert p.physical_offset(0x403a_0000u32) == .Some(TEXT_REGION_SIZE)
+    assert p.physical_offset(0x3fca_0000u32) == .Some(TEXT_REGION_SIZE)
+    assert p.physical_range(0x403a_0000u32, 4u64) == .Some((TEXT_REGION_SIZE, TEXT_REGION_SIZE + 4u64))
+    assert p.physical_range(0x3fcd_e70cu32, 8u64) is .None
+}
+
+test "chip parse" {
+    assert Chip.parse("c3") == .Some(Chip.C3)
+    assert Chip.parse("c6") == .Some(Chip.C6)
+    assert Chip.parse("c5") is .None
+}

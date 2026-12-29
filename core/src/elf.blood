@@ -1,0 +1,511 @@
+namespace blood_esp32_core
+
+/// ELF32 little-endian RISC-V loader errors.
+@derive(Copy, Show)
+pub enum ElfError {
+    /// File too small to contain an ELF header.
+    TooSmall,
+    /// Bad magic number (not 0x7f 'E' 'L' 'F').
+    BadMagic,
+    /// Not ELFCLASS32 (1).
+    BadClass { found: u8 },
+    /// Not ELFDATA2LSB (1).
+    BadEndian { found: u8 },
+    /// Not EM_RISCV (243).
+    BadMachine { found: u16 },
+    /// Not ET_EXEC (2) or ET_DYN (3).
+    BadType { found: u16 },
+    /// Program header table is out of bounds.
+    BadPhdrs,
+    /// A PT_LOAD segment is out of bounds or overlaps invalid memory.
+    BadSegment { index: u64 },
+    /// Two file-backed/runtime footprints overlap after alias normalization.
+    OverlappingSegments { first: u64, second: u64 },
+    /// The entry point is not contained in an executable PT_LOAD segment.
+    BadEntry { entry: u32 },
+    /// No PT_LOAD segments found.
+    NoLoadSegments,
+}
+
+/// Result of loading an ELF: entry point and number of loaded segments.
+@derive(Copy)
+pub struct ElfLoadResult {
+    entry: u32,
+    segments_loaded: u64,
+}
+
+pub const ELF_MAGIC: u32 = 0x464c_457fu32 // \x7f 'E' 'L' 'F' little-endian
+pub const ELF_CLASS_32: u8 = 1u8
+pub const ELF_DATA_LSB: u8 = 1u8
+pub const ELF_TYPE_EXEC: u16 = 2u16
+pub const ELF_TYPE_DYN: u16 = 3u16
+pub const ELF_MACHINE_RISCV: u16 = 243u16
+pub const ELF_PT_LOAD: u32 = 1u32
+
+/// ELF32 header size and program header entry size.
+pub const ELF32_EHDR_SIZE: u64 = 52u64
+pub const ELF32_PHDR_SIZE: u64 = 32u64
+
+/// Parses and validates an ELF32 header, returning (entry, phoff, phentsize, phnum).
+priv fn parse_header(data: [u8]) -> (u32, u32, u16, u16) fails { ElfError } {
+    if data.len() < ELF32_EHDR_SIZE { fail .TooSmall }
+    let reader = std.bytes.Reader.new(data)
+    // e_ident[0..4]: magic
+    let magic: u32 = reader.u32_le() ?? 0u32
+    if magic != ELF_MAGIC { fail .BadMagic }
+    // e_ident[4]: EI_CLASS
+    let class: u8 = reader.u8() ?? 0u8
+    if class != ELF_CLASS_32 { fail .BadClass { found: class } }
+    // e_ident[5]: EI_DATA
+    let endian: u8 = reader.u8() ?? 0u8
+    if endian != ELF_DATA_LSB { fail .BadEndian { found: endian } }
+    // e_ident[6]: EI_VERSION (must be 1, skip check for brevity)
+    let _version: u8 = reader.u8() ?? 0u8
+    // e_ident[7..16]: padding
+    let _ = reader.skip(9u64)
+    // e_type (u16)
+    let e_type: u16 = reader.u16_le() ?? 0u16
+    if e_type != ELF_TYPE_EXEC && e_type != ELF_TYPE_DYN {
+        fail .BadType { found: e_type }
+    }
+    // e_machine (u16)
+    let e_machine: u16 = reader.u16_le() ?? 0u16
+    if e_machine != ELF_MACHINE_RISCV { fail .BadMachine { found: e_machine } }
+    // e_version (u32)
+    let _ = reader.u32_le()
+    // e_entry (u32)
+    let entry: u32 = reader.u32_le() ?? 0u32
+    // e_phoff (u32)
+    let phoff: u32 = reader.u32_le() ?? 0u32
+    // e_shoff (u32)
+    let _ = reader.u32_le()
+    // e_flags (u32)
+    let _ = reader.u32_le()
+    // e_ehsize (u16)
+    let _ = reader.u16_le()
+    // e_phentsize (u16)
+    let phentsize: u16 = reader.u16_le() ?? 0u16
+    // e_phnum (u16)
+    let phnum: u16 = reader.u16_le() ?? 0u16
+    (entry, phoff, phentsize, phnum)
+}
+
+/// Parsed PT_LOAD metadata retained for a mutation-free preflight pass.
+@derive(Copy)
+priv struct LoadSegment {
+    index: u64,
+    offset: u32,
+    vaddr: u32,
+    paddr: u32,
+    filesz: u32,
+    memsz: u32,
+    flags: u32,
+}
+
+/// A physical footprint after C3 IRAM/DRAM alias normalization.
+@derive(Copy)
+priv struct PhysicalFootprint {
+    segment: u64,
+    start: u64,
+    end: u64,
+}
+
+/// Loads an ELF32 little-endian RISC-V executable into the MMU.
+/// Validates magic, class, endianness, machine type, and segment bounds.
+/// Returns the entry point and number of loaded segments.
+pub fn elf_load(mut mmu: Mmu, data: [u8]) -> ElfLoadResult fails { ElfError, AccessFault } {
+    let (entry, phoff, phentsize, phnum) = parse_header(data)?
+    if phnum == 0u16 { fail .NoLoadSegments }
+    if phentsize.to_u64() < ELF32_PHDR_SIZE { fail .BadPhdrs }
+    let phoff_u64: u64 = phoff.to_u64()
+    let phnum_u64: u64 = phnum.to_u64()
+    let phentsize_u64: u64 = phentsize.to_u64()
+    if phoff_u64 + phnum_u64 * phentsize_u64 > data.len() { fail .BadPhdrs }
+
+    // Pass 1 parses every segment and establishes all file/address bounds.
+    // No target memory is mutated until every segment and the entry point have
+    // passed the complete preflight below.
+    let segments: Vec<LoadSegment> = Vec.new()
+    let address_space_end: u64 = 0x1_0000_0000u64
+    for i in 0..phnum_u64 {
+        let ph_off: u64 = phoff_u64 + i * phentsize_u64
+        let ph = std.bytes.Reader.new(data[ph_off..ph_off + ELF32_PHDR_SIZE])
+        let p_type: u32 = ph.u32_le() ?? 0u32
+        if p_type != ELF_PT_LOAD { continue }
+        let p_offset: u32 = ph.u32_le() ?? 0u32
+        let p_vaddr: u32 = ph.u32_le() ?? 0u32
+        let p_paddr: u32 = ph.u32_le() ?? 0u32
+        let p_filesz: u32 = ph.u32_le() ?? 0u32
+        let p_memsz: u32 = ph.u32_le() ?? 0u32
+        let p_flags: u32 = ph.u32_le() ?? 0u32
+        let _p_align: u32 = ph.u32_le() ?? 0u32
+        if p_filesz > p_memsz { fail .BadSegment { index: i } }
+        if p_memsz == 0u32 { continue }
+        let file_end: u64 = p_offset.to_u64() + p_filesz.to_u64()
+        if file_end > data.len() { fail .BadSegment { index: i } }
+        if p_vaddr.to_u64() + p_memsz.to_u64() > address_space_end {
+            fail .BadSegment { index: i }
+        }
+        if p_paddr.to_u64() + p_filesz.to_u64() > address_space_end {
+            fail .BadSegment { index: i }
+        }
+        segments.push(LoadSegment {
+            index: i,
+            offset: p_offset,
+            vaddr: p_vaddr,
+            paddr: p_paddr,
+            filesz: p_filesz,
+            memsz: p_memsz,
+            flags: p_flags,
+        })
+    }
+    if segments.is_empty() { fail .NoLoadSegments }
+
+    // Pass 2 normalizes runtime VMA and file-backed LMA footprints separately.
+    // A split data segment therefore checks p_paddr + p_filesz, never
+    // p_paddr + p_memsz, while its BSS tail remains in VMA space.
+    let footprints: Vec<PhysicalFootprint> = Vec.new()
+    for s in segments {
+        let .Some(virtual_range) = mmu.physical_range(s.vaddr, s.memsz.to_u64()) else {
+            fail .BadSegment { index: s.index }
+        }
+        footprints.push(PhysicalFootprint {
+            segment: s.index,
+            start: virtual_range.0,
+            end: virtual_range.1,
+        })
+        if s.paddr != s.vaddr && s.filesz > 0u32 {
+            let .Some(load_range) = mmu.physical_range(s.paddr, s.filesz.to_u64()) else {
+                fail .BadSegment { index: s.index }
+            }
+            footprints.push(PhysicalFootprint {
+                segment: s.index,
+                start: load_range.0,
+                end: load_range.1,
+            })
+        }
+    }
+
+    // Pairwise checks include ranges from the same segment: a split copy whose
+    // source and destination alias would otherwise look like a successful init.
+    for i in 0..footprints.len() {
+        for j in i + 1u64..footprints.len() {
+            let a = footprints[i]
+            let b = footprints[j]
+            if a.start < b.end && b.start < a.end {
+                fail .OverlappingSegments { first: a.segment, second: b.segment }
+            }
+        }
+    }
+
+    let entry_u64: u64 = entry.to_u64()
+    let entry_ok: bool = false
+    for s in segments {
+        let start: u64 = s.vaddr.to_u64()
+        let end: u64 = start + s.memsz.to_u64()
+        if s.flags & 1u32 != 0u32 && entry_u64 >= start && entry_u64 < end {
+            entry_ok = true
+        }
+    }
+    if !entry_ok { fail .BadEntry { entry: entry } }
+
+    // Pass 3 performs the already-validated loads. File bytes go to p_paddr;
+    // the optional loader-side BSS fallback is always zeroed at the VMA tail.
+    for s in segments {
+        if s.filesz > 0u32 {
+            let file_end: u64 = s.offset.to_u64() + s.filesz.to_u64()
+            let seg_data: [u8] = data[s.offset.to_u64()..file_end]
+            mmu.load_bytes(s.paddr, seg_data)?
+        }
+        if s.memsz > s.filesz {
+            let bss_start: u32 = s.vaddr.wrapping_add(s.filesz)
+            let bss_size: u32 = s.memsz - s.filesz
+            let zeros: Vec<u8> = Vec.filled<u8>(bss_size.to_u64(), 0u8)
+            mmu.load_bytes(bss_start, zeros.view_of())?
+        }
+    }
+    ElfLoadResult { entry, segments_loaded: segments.len() }
+}
+
+// --- Tests with in-memory ELF fixtures ---
+
+/// Builds a minimal valid ELF32 RISC-V executable with one PT_LOAD segment.
+priv fn build_test_elf(entry: u32, vaddr: u32, code: [u8]) -> Vec<u8> {
+    let ehdr_size: u64 = ELF32_EHDR_SIZE
+    let phdr_size: u64 = ELF32_PHDR_SIZE
+    let code_offset: u64 = ehdr_size + phdr_size
+    let total_size: u64 = code_offset + code.len()
+    let out = Vec.with_capacity<u8>(total_size)
+    // e_ident
+    out.push_u32_le(ELF_MAGIC)
+    out.push(ELF_CLASS_32) // EI_CLASS = ELFCLASS32
+    out.push(ELF_DATA_LSB) // EI_DATA = ELFDATA2LSB
+    out.push(1u8) // EI_VERSION
+    out.push(0u8) // EI_OSABI
+    out.push(0u8) // EI_ABIVERSION
+    for _ in 0..7u64 { out.push(0u8) } // padding
+    // e_type, e_machine, e_version
+    out.push_u16_le(ELF_TYPE_EXEC)
+    out.push_u16_le(ELF_MACHINE_RISCV)
+    out.push_u32_le(1u32)
+    // e_entry, e_phoff, e_shoff
+    out.push_u32_le(entry)
+    out.push_u32_le(ehdr_size.to_u32()) // e_phoff
+    out.push_u32_le(0u32) // e_shoff
+    // e_flags, e_ehsize, e_phentsize, e_phnum
+    out.push_u32_le(0u32)
+    out.push_u16_le(ELF32_EHDR_SIZE.to_u16())
+    out.push_u16_le(ELF32_PHDR_SIZE.to_u16())
+    out.push_u16_le(1u16) // e_phnum
+    // e_shentsize, e_shnum, e_shstrndx
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    // Program header: PT_LOAD
+    out.push_u32_le(ELF_PT_LOAD) // p_type
+    out.push_u32_le(code_offset.to_u32()) // p_offset
+    out.push_u32_le(vaddr) // p_vaddr
+    out.push_u32_le(vaddr) // p_paddr
+    out.push_u32_le(code.len().to_u32()) // p_filesz
+    out.push_u32_le(code.len().to_u32()) // p_memsz
+    out.push_u32_le(5u32) // p_flags (R+X)
+    out.push_u32_le(0x1000u32) // p_align
+    // Segment data
+    out.push_bytes(code)
+    out
+}
+
+/// Patches one little-endian u32 in an in-memory ELF fixture.
+priv fn patch_u32(mut data: Vec<u8>, offset: u64, value: u32) {
+    data[offset] = value.to_u8()
+    data[offset + 1u64] = (value >> 8u32).to_u8()
+    data[offset + 2u64] = (value >> 16u32).to_u8()
+    data[offset + 3u64] = (value >> 24u32).to_u8()
+}
+
+/// Builds a one-segment fixture with independent p_paddr/p_vaddr and an
+/// optional BSS tail. The segment remains executable so entry validation is
+/// exercised independently of the split-load checks.
+priv fn build_split_test_elf(entry: u32, vaddr: u32, paddr: u32, code: [u8], memsz: u32) -> Vec<u8> {
+    let elf = build_test_elf(entry, vaddr, code)
+    patch_u32(mut elf, ELF32_EHDR_SIZE + 12u64, paddr)
+    patch_u32(mut elf, ELF32_EHDR_SIZE + 20u64, memsz)
+    elf
+}
+
+test "elf load valid" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    // nop = 0x00000013, ret = 0x00008067
+    let code: [u8; 8] = [0x13u8, 0x00u8, 0x00u8, 0x00u8, 0x67u8, 0x80u8, 0x00u8, 0x00u8]
+    let entry: u32 = profile.iram_base
+    let elf: Vec<u8> = build_test_elf(entry, entry, code)
+    let result: ElfLoadResult = elf_load(mut mmu, elf.view_of())?
+    assert result.entry == entry
+    assert result.segments_loaded == 1u64
+    // Verify code was loaded.
+    assert mmu.read(entry, 4u32)? == 0x0000_0013u32
+    assert mmu.read(entry + 4u32, 4u32)? == 0x0000_8067u32
+}
+
+test "elf reject bad magic" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let data: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let is_bad_magic: bool = try {
+        let _ = elf_load(mut mmu, data.view_of())?
+        false
+    } catch {
+        ElfError.BadMagic => true,
+        _ => false,
+    }
+    assert is_bad_magic
+}
+
+test "elf reject wrong class (ELF64)" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let code: [u8; 4] = [0x13u8, 0x00u8, 0x00u8, 0x00u8]
+    let elf: Vec<u8> = build_test_elf(0x4038_0000u32, 0x4038_0000u32, code)
+    // Corrupt EI_CLASS to ELFCLASS64 (2).
+    elf[4] = 2u8
+    let is_bad_class: bool = try {
+        let _ = elf_load(mut mmu, elf.view_of())?
+        false
+    } catch {
+        ElfError.BadClass { found: 2u8 } => true,
+        _ => false,
+    }
+    assert is_bad_class
+}
+
+test "elf reject wrong machine" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let code: [u8; 4] = [0x13u8, 0x00u8, 0x00u8, 0x00u8]
+    let elf: Vec<u8> = build_test_elf(0x4038_0000u32, 0x4038_0000u32, code)
+    // Corrupt e_machine to EM_X86_64 (62). e_machine is at offset 18.
+    elf[18] = 62u8
+    elf[19] = 0u8
+    let is_bad_machine: bool = try {
+        let _ = elf_load(mut mmu, elf.view_of())?
+        false
+    } catch {
+        ElfError.BadMachine { .. } => true,
+        _ => false,
+    }
+    assert is_bad_machine
+}
+
+test "elf reject big endian" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let code: [u8; 4] = [0x13u8, 0x00u8, 0x00u8, 0x00u8]
+    let elf: Vec<u8> = build_test_elf(0x4038_0000u32, 0x4038_0000u32, code)
+    // Corrupt EI_DATA to ELFDATA2MSB (2).
+    elf[5] = 2u8
+    let is_bad_endian: bool = try {
+        let _ = elf_load(mut mmu, elf.view_of())?
+        false
+    } catch {
+        ElfError.BadEndian { .. } => true,
+        _ => false,
+    }
+    assert is_bad_endian
+}
+
+test "elf reject too small" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let data: [u8; 10] = [0x7fu8, 0x45u8, 0x4cu8, 0x46u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8]
+    let is_too_small: bool = try {
+        let _ = elf_load(mut mmu, data)?
+        false
+    } catch {
+        ElfError.TooSmall => true,
+        _ => false,
+    }
+    assert is_too_small
+}
+
+test "elf reject segment out of bounds" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let code: [u8; 4] = [0x13u8, 0x00u8, 0x00u8, 0x00u8]
+    let elf: Vec<u8> = build_test_elf(0x4038_0000u32, 0x4038_0000u32, code)
+    // Corrupt p_filesz to a huge value. p_filesz is at phdr offset + 16.
+    // phdr starts at ELF32_EHDR_SIZE = 52. p_filesz field is at offset 16 within phdr.
+    let filesz_off: u64 = ELF32_EHDR_SIZE + 16u64
+    elf[filesz_off] = 0xffu8
+    elf[filesz_off + 1u64] = 0xffu8
+    elf[filesz_off + 2u64] = 0xffu8
+    elf[filesz_off + 3u64] = 0xffu8
+    let is_bad_segment: bool = try {
+        let _ = elf_load(mut mmu, elf.view_of())?
+        false
+    } catch {
+        ElfError.BadSegment { .. } => true,
+        _ => false,
+    }
+    assert is_bad_segment
+}
+
+test "elf load on c6" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let mmu: Mmu = Mmu.new(profile)
+    let code: [u8; 4] = [0x13u8, 0x00u8, 0x00u8, 0x00u8]
+    let entry: u32 = profile.ram_base
+    let elf: Vec<u8> = build_test_elf(entry, entry, code)
+    let result: ElfLoadResult = elf_load(mut mmu, elf.view_of())?
+    assert result.entry == entry
+    assert mmu.read(entry, 4u32)? == 0x0000_0013u32
+}
+
+test "elf c3 iram alias load" {
+    // Loading at IRAM address should be visible via DRAM alias.
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let code: [u8; 4] = [0x13u8, 0x00u8, 0x00u8, 0x00u8]
+    let iram: u32 = profile.iram_base
+    let dram: u32 = profile.ram_base
+    let elf: Vec<u8> = build_test_elf(iram, iram, code)
+    let _ = elf_load(mut mmu, elf.view_of())?
+    // Same bytes visible via DRAM.
+    assert mmu.read(dram, 4u32)? == 0x0000_0013u32
+}
+
+test "elf bss zeroed" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let code: [u8; 4] = [0x13u8, 0x00u8, 0x00u8, 0x00u8]
+    let entry: u32 = profile.iram_base
+    let elf: Vec<u8> = build_test_elf(entry, entry, code)
+    // Corrupt p_memsz to be larger than p_filesz (BSS).
+    // p_memsz is at phdr offset + 20.
+    let memsz_off: u64 = ELF32_EHDR_SIZE + 20u64
+    elf[memsz_off] = 0x10u8 // memsz = 16 (filesz = 4, bss = 12)
+    elf[memsz_off + 1u64] = 0u8
+    elf[memsz_off + 2u64] = 0u8
+    elf[memsz_off + 3u64] = 0u8
+    // First fill the target BSS area with non-zero to verify zeroing.
+    let bss_addr: u32 = entry + 4u32
+    mmu.load_bytes(bss_addr, [0xaau8, 0xaau8, 0xaau8, 0xaau8])?
+    let _ = elf_load(mut mmu, elf.view_of())?
+    // BSS should be zeroed.
+    assert mmu.read(bss_addr, 4u32)? == 0u32
+}
+
+test "elf split load uses paddr for file bytes and vaddr for bss" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let vaddr: u32 = profile.regions.data_base
+    let paddr: u32 = profile.regions.data_lma_base
+    let code: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let elf = build_split_test_elf(vaddr, vaddr, paddr, code, 8u32)
+    mmu.load_bytes(vaddr, [0xaau8, 0xaau8, 0xaau8, 0xaau8])?
+    mmu.load_bytes(vaddr + 4u32, [0xbbu8, 0xbbu8, 0xbbu8, 0xbbu8])?
+    let result = elf_load(mut mmu, elf.view_of())?
+    assert result.segments_loaded == 1u64
+    assert mmu.read(paddr, 4u32)? == 0x0403_0201u32
+    // The runtime VMA is not implicitly initialized from its separate LMA.
+    assert mmu.read(vaddr, 4u32)? == 0xaaaa_aaaau32
+    // The loader's legacy BSS fallback still zeroes only the VMA tail.
+    assert mmu.read(vaddr + 4u32, 4u32)? == 0u32
+}
+
+test "elf rejects alias-equivalent split source and destination without mutation" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let vaddr: u32 = profile.regions.data_base
+    let alias_paddr: u32 = profile.iram_base + TEXT_REGION_SIZE.to_u32()
+    let code: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let elf = build_split_test_elf(vaddr, vaddr, alias_paddr, code, 4u32)
+    mmu.load_bytes(vaddr, [0x88u8, 0x77u8, 0x66u8, 0x55u8])?
+    let rejected = try {
+        let _ = elf_load(mut mmu, elf.view_of())?
+        false
+    } catch {
+        ElfError.OverlappingSegments { first: 0u64, second: 0u64 } => true,
+        _ => false,
+    }
+    assert rejected
+    assert mmu.read(vaddr, 4u32)? == 0x5566_7788u32
+}
+
+test "elf rejects non-executable entry before loading any bytes" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let code: [u8; 4] = [0x13u8, 0u8, 0u8, 0u8]
+    let segment: u32 = profile.iram_base
+    let elf = build_test_elf(segment + 4u32, segment, code)
+    mmu.load_bytes(segment, [0xefu8, 0xbeu8, 0xadu8, 0xdeu8])?
+    let rejected = try {
+        let _ = elf_load(mut mmu, elf.view_of())?
+        false
+    } catch {
+        ElfError.BadEntry { .. } => true,
+        _ => false,
+    }
+    assert rejected
+    assert mmu.read(segment, 4u32)? == 0xdead_beefu32
+}

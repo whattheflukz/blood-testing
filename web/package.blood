@@ -1,0 +1,41 @@
+Package {
+    name: "blood_esp32_web"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "blood_esp32_core", source: .Path { path: "../core" } }
+    ]
+    ffi: Ffi { symbols: [
+        "wb_new",
+        "wb_free",
+        "wb_load_firmware",
+        "wb_step",
+        "wb_snapshot_json",
+        "wb_add_part",
+        "wb_move_part",
+        "wb_remove_part",
+        "wb_set_resistance",
+        "wb_select",
+        "wb_begin_wire",
+        "wb_complete_wire",
+        "wb_cancel_wire",
+        "wb_load_led_example",
+        "wb_load_input_example",
+        "wb_load_input_demo",
+        "wb_set_button_pressed",
+        "wb_set_button_source",
+        "wb_set_selected_button_pressed",
+        "wb_set_selected_button_source",
+        "wb_reset",
+        "wb_set_running",
+        "wb_set_budget",
+        "wb_set_gpio_input",
+        "wb_uart_rx",
+        "wb_hit_part",
+        "wb_hit_button",
+        "wb_hit_terminal",
+        "wb_import_diagram",
+        "wb_export_diagram",
+    ] }
+}

@@ -1,0 +1,413 @@
+namespace blood_esp32_core
+
+/// CSR addresses for the supported Phase 1 Zicsr subset.
+pub const CSR_MCYCLE: u32 = 0xB00u32
+pub const CSR_MINSTRET: u32 = 0xB02u32
+pub const CSR_MCYCLEH: u32 = 0xB80u32
+pub const CSR_MINSTRETH: u32 = 0xB82u32
+pub const CSR_MHARTID: u32 = 0xF14u32
+
+/// Machine trap CSRs (Phase 3 synchronous M-mode subset).
+pub const CSR_MSTATUS: u32 = 0x300u32
+pub const CSR_MTVEC: u32 = 0x305u32
+pub const CSR_MSCRATCH: u32 = 0x340u32
+pub const CSR_MEPC: u32 = 0x341u32
+pub const CSR_MCAUSE: u32 = 0x342u32
+pub const CSR_MTVAL: u32 = 0x343u32
+
+/// Implemented mstatus fields: MIE, MPIE, and MPP fixed to machine mode.
+pub const MSTATUS_MIE: u32 = 1u32 << 3u32
+pub const MSTATUS_MPIE: u32 = 1u32 << 7u32
+pub const MSTATUS_MPP_M: u32 = 3u32 << 11u32
+
+/// Minimal machine CSR file for the Phase 1 Zicsr counter milestone.
+///
+/// Supported CSRs (all others raise IllegalInstruction on access):
+/// - `mcycle`    (0xB00): low  32 bits of the cycle counter, read/write
+/// - `mcycleh`   (0xB80): high 32 bits of the cycle counter, read/write
+/// - `minstret`  (0xB02): low  32 bits of the retired-instruction counter, read/write
+/// - `minstreth` (0xB82): high 32 bits of the retired-instruction counter, read/write
+/// - `mhartid`   (0xF14): hardware thread ID, read-only, always reads zero
+///
+/// Counter timing (precise semantics):
+/// - Both counters start at 0 after reset (`CsrFile.new`).
+/// - Each successful emulated instruction calls `CsrFile.tick` at the end of
+///   `Cpu.step` after the instruction has completed without faulting.
+/// - A CSR read executed as part of instruction N observes the count of
+///   instructions 0..N-1 (the "prior count"); the increment for instruction N
+///   is applied only after it completes.
+/// - **Explicit CSR writes take precedence over the counter increment**
+///   (matching Spike `wide_counter_csr_t::bump` in riscv-isa-sim
+///   `riscv/csrs.cc`): when an instruction explicitly writes `mcycle` or
+///   `mcycleh`, the tick at the end of that same instruction skips mcycle's
+///   increment (the written value stands). The same applies independently to
+///   `minstret`/`minstreth`. The other counter still advances normally.
+///   Written-pending flags are set by `CsrFile.write` (low or high half) and
+///   cleared by the very next `CsrFile.tick`.
+/// - Non-write instructions tick both counters normally. Faulting instructions
+///   do not tick either counter in Phase 1; trap-aware cycle accounting is
+///   deferred to the machine-trap milestone.
+/// - In this single-hart interpreter every successful non-write instruction
+///   takes exactly one cycle, so `mcycle` and `minstret` advance together and
+///   remain equal **only when software has not written either counter**.
+///   After an explicit write, the two counters can diverge, and `minstret`
+///   can diverge from `Machine.instruction_count` (which counts every
+///   successful instruction independently).
+///
+/// Write semantics:
+/// - `mcycle`/`minstret` and their high halves are machine read/write counters.
+///   Writing the low half replaces bits [31:0]; writing the high half replaces
+///   bits [63:32]. The counters continue incrementing from the written value
+///   on subsequent non-write instructions.
+/// - `mhartid` is read-only; any write attempt raises IllegalInstruction.
+pub struct CsrFile {
+    mcycle: u64,
+    minstret: u64,
+    /// M-mode trap state. MPP is WARL-fixed to M in this M-only subset.
+    mstatus: u32,
+    mtvec: u32,
+    mscratch: u32,
+    mepc: u32,
+    mcause: u32,
+    mtval: u32,
+    /// Set when mcycle/mcycleh is explicitly written; cleared by the next tick
+    /// (which skips mcycle's increment for that one tick).
+    mcycle_written: bool,
+    /// Set when minstret/minstreth is explicitly written; cleared by the next
+    /// tick (which skips minstret's increment for that one tick).
+    minstret_written: bool,
+}
+
+pub fn CsrFile.new() -> CsrFile {
+    CsrFile {
+        mcycle: 0u64,
+        minstret: 0u64,
+        mstatus: MSTATUS_MPP_M,
+        mtvec: 0u32,
+        mscratch: 0u32,
+        mepc: 0u32,
+        mcause: 0u32,
+        mtval: 0u32,
+        mcycle_written: false,
+        minstret_written: false,
+    }
+}
+
+/// Returns true if `addr` is a supported CSR address.
+pub fn CsrFile.is_supported(addr: u32) -> bool {
+    addr == CSR_MCYCLE || addr == CSR_MCYCLEH || addr == CSR_MINSTRET
+        || addr == CSR_MINSTRETH || addr == CSR_MHARTID
+        || addr == CSR_MSTATUS || addr == CSR_MTVEC || addr == CSR_MSCRATCH
+        || addr == CSR_MEPC || addr == CSR_MCAUSE || addr == CSR_MTVAL
+}
+
+/// Returns true if the CSR at `addr` is read-only.
+pub fn CsrFile.is_read_only(addr: u32) -> bool {
+    addr == CSR_MHARTID
+}
+
+/// Reads a CSR. Returns `.None` for unsupported addresses (caller must have
+/// checked `is_supported` first, or treats `.None` as IllegalInstruction).
+pub fn CsrFile.read(c: CsrFile, addr: u32) -> Option<u32> {
+    match addr {
+        CSR_MCYCLE => .Some(c.mcycle.to_u32()),
+        CSR_MCYCLEH => .Some((c.mcycle >> 32u64).to_u32()),
+        CSR_MINSTRET => .Some(c.minstret.to_u32()),
+        CSR_MINSTRETH => .Some((c.minstret >> 32u64).to_u32()),
+        CSR_MSTATUS => .Some(c.mstatus),
+        CSR_MTVEC => .Some(c.mtvec),
+        CSR_MSCRATCH => .Some(c.mscratch),
+        CSR_MEPC => .Some(c.mepc),
+        CSR_MCAUSE => .Some(c.mcause),
+        CSR_MTVAL => .Some(c.mtval),
+        CSR_MHARTID => .Some(0u32),
+        _ => .None,
+    }
+}
+
+/// Writes a CSR. Returns `false` for unsupported addresses or read-only CSRs.
+/// For `mcycle`/`minstret`, writing the low half replaces bits [31:0] and
+/// writing the high half replaces bits [63:32]; the other half is preserved.
+///
+/// An explicit write sets the corresponding written-pending flag so that the
+/// tick at the end of the writing instruction skips that counter's increment
+/// (the written value takes precedence over the auto-increment, matching
+/// Spike's `wide_counter_csr_t::bump`).
+pub fn CsrFile.write(mut c: CsrFile, addr: u32, value: u32) -> bool {
+    match addr {
+        CSR_MCYCLE => {
+            c.mcycle = (c.mcycle & 0xffff_ffff_0000_0000u64) | value.to_u64()
+            c.mcycle_written = true
+            true
+        }
+        CSR_MCYCLEH => {
+            c.mcycle = (c.mcycle & 0x0000_0000_ffff_ffffu64) | (value.to_u64() << 32u64)
+            c.mcycle_written = true
+            true
+        }
+        CSR_MINSTRET => {
+            c.minstret = (c.minstret & 0xffff_ffff_0000_0000u64) | value.to_u64()
+            c.minstret_written = true
+            true
+        }
+        CSR_MINSTRETH => {
+            c.minstret = (c.minstret & 0x0000_0000_ffff_ffffu64) | (value.to_u64() << 32u64)
+            c.minstret_written = true
+            true
+        }
+        CSR_MSTATUS => {
+            // M-only WARL: MPP reads as M, MPRV and all other bits read zero.
+            c.mstatus = MSTATUS_MPP_M | (value & (MSTATUS_MIE | MSTATUS_MPIE))
+            true
+        }
+        CSR_MTVEC => {
+            // Direct (0) and vectored (1) modes are representable. Reserved
+            // bit 1 is cleared; bit 0 is retained as MODE (Spike-style WARL).
+            c.mtvec = value & ~2u32
+            true
+        }
+        CSR_MSCRATCH => {
+            c.mscratch = value
+            true
+        }
+        CSR_MEPC => {
+            // C is implemented on both chips: bit 0 is clear, bit 1 is kept.
+            c.mepc = value & ~1u32
+            true
+        }
+        CSR_MCAUSE => {
+            c.mcause = value
+            true
+        }
+        CSR_MTVAL => {
+            c.mtval = value
+            true
+        }
+        _ => false, // mhartid is read-only; all other addresses unsupported
+    }
+}
+
+/// Advances counters by one, respecting written-pending flags. Called at the
+/// end of `Cpu.step` after a successful instruction.
+///
+/// If the just-completed instruction explicitly wrote `mcycle`/`mcycleh`,
+/// mcycle's increment is skipped this tick (the written value stands) and the
+/// flag is cleared. The same applies independently to `minstret`/`minstreth`.
+/// The other counter always advances normally.
+pub fn CsrFile.tick(mut c: CsrFile) {
+    if c.mcycle_written {
+        c.mcycle_written = false
+    } else {
+        c.mcycle = c.mcycle.wrapping_add(1u64)
+    }
+    if c.minstret_written {
+        c.minstret_written = false
+    } else {
+        c.minstret = c.minstret.wrapping_add(1u64)
+    }
+}
+
+/// Records a synchronous M-mode exception and returns the synchronous entry
+/// vector (BASE for both direct and vectored modes; interrupts are Phase 5).
+pub fn CsrFile.trap_entry(mut c: CsrFile, pc: u32, cause: u32, tval: u32, current_privilege: u32) -> u32 {
+    c.mepc = pc & ~1u32
+    c.mcause = cause & ~(1u32 << 31u32)
+    c.mtval = tval
+    let mpie: u32 = if c.mstatus & MSTATUS_MIE != 0u32 { MSTATUS_MPIE } else { 0u32 }
+    c.mstatus = ((current_privilege & 3u32) << 11u32) | mpie // MIE = 0
+    c.mtvec & ~3u32
+}
+
+/// Restores status on MRET and returns `(return_pc, return_privilege)`.
+/// MPP returns to M, the least-privileged mode in this M-only subset.
+pub fn CsrFile.mret(mut c: CsrFile) -> (u32, u32) {
+    let privilege: u32 = (c.mstatus >> 11u32) & 3u32
+    let mie: u32 = if c.mstatus & MSTATUS_MPIE != 0u32 { MSTATUS_MIE } else { 0u32 }
+    c.mstatus = MSTATUS_MPP_M | MSTATUS_MPIE | mie
+    (c.mepc & ~1u32, privilege)
+}
+
+/// Current synchronous trap vector base.
+pub fn CsrFile.mtvec_base(c: CsrFile) -> u32 {
+    c.mtvec & ~3u32
+}
+
+/// Current mcycle value (for tests/inspection).
+pub fn CsrFile.mcycle(c: CsrFile) -> u64 {
+    c.mcycle
+}
+
+/// Current minstret value (for tests/inspection).
+pub fn CsrFile.minstret(c: CsrFile) -> u64 {
+    c.minstret
+}
+
+// --- Tests ---
+
+test "csr reset clears counters" {
+    let c = CsrFile.new()
+    assert c.mcycle() == 0u64
+    assert c.minstret() == 0u64
+    assert c.read(CSR_MCYCLE) == .Some(0u32)
+    assert c.read(CSR_MINSTRET) == .Some(0u32)
+    assert c.read(CSR_MHARTID) == .Some(0u32)
+}
+
+test "csr tick advances both counters" {
+    let c = CsrFile.new()
+    c.tick()
+    assert c.mcycle() == 1u64
+    assert c.minstret() == 1u64
+    c.tick()
+    c.tick()
+    assert c.mcycle() == 3u64
+    assert c.minstret() == 3u64
+    assert c.read(CSR_MCYCLE) == .Some(3u32)
+    assert c.read(CSR_MINSTRET) == .Some(3u32)
+}
+
+test "csr high half read write" {
+    let c = CsrFile.new()
+    // Write low half of mcycle.
+    assert c.write(CSR_MCYCLE, 0xdead_beefu32)
+    assert c.read(CSR_MCYCLE) == .Some(0xdead_beefu32)
+    assert c.read(CSR_MCYCLEH) == .Some(0u32)
+    // Write high half.
+    assert c.write(CSR_MCYCLEH, 0x1234_5678u32)
+    assert c.read(CSR_MCYCLE) == .Some(0xdead_beefu32)
+    assert c.read(CSR_MCYCLEH) == .Some(0x1234_5678u32)
+    assert c.mcycle() == 0x1234_5678_dead_beefu64
+    // Writing low half preserves high half.
+    assert c.write(CSR_MCYCLE, 0u32)
+    assert c.read(CSR_MCYCLEH) == .Some(0x1234_5678u32)
+    assert c.mcycle() == 0x1234_5678_0000_0000u64
+}
+
+test "csr minstret high half read write" {
+    let c = CsrFile.new()
+    assert c.write(CSR_MINSTRETH, 0xabcu32)
+    assert c.write(CSR_MINSTRET, 0xdefu32)
+    assert c.minstret() == 0x0000_0abc_0000_0defu64
+    assert c.read(CSR_MINSTRET) == .Some(0xdefu32)
+    assert c.read(CSR_MINSTRETH) == .Some(0xabcu32)
+}
+
+test "csr mhartid read only" {
+    let c = CsrFile.new()
+    assert CsrFile.is_read_only(CSR_MHARTID)
+    assert c.read(CSR_MHARTID) == .Some(0u32)
+    // Write to mhartid fails.
+    assert !c.write(CSR_MHARTID, 0u32)
+    assert !c.write(CSR_MHARTID, 0xffff_ffffu32)
+    // Counters are NOT read-only.
+    assert !CsrFile.is_read_only(CSR_MCYCLE)
+    assert !CsrFile.is_read_only(CSR_MINSTRET)
+}
+
+test "csr unsupported addresses" {
+    let c = CsrFile.new()
+    assert !CsrFile.is_supported(0x301u32) // misa - not in subset
+    assert !CsrFile.is_supported(0x304u32) // mie - interrupts are Phase 5
+    assert !CsrFile.is_supported(0xffff_ffffu32)
+    assert c.read(0x301u32) is .None
+    assert c.read(0x304u32) is .None
+    assert !c.write(0x301u32, 0u32)
+    assert !c.write(0x304u32, 0u32)
+}
+
+test "csr write skips next tick for that counter only" {
+    // Explicit write takes precedence over the auto-increment (Spike semantics).
+    let c = CsrFile.new()
+    c.tick() // mcycle=1, minstret=1
+    c.write(CSR_MCYCLE, 100u32) // sets mcycle_written
+    c.tick() // mcycle stays 100 (skip), minstret=2
+    assert c.mcycle() == 100u64
+    assert c.minstret() == 2u64
+    c.tick() // mcycle=101, minstret=3 (flag cleared, normal increment)
+    assert c.mcycle() == 101u64
+    assert c.minstret() == 3u64
+}
+
+test "csr write to minstret skips only minstret tick" {
+    let c = CsrFile.new()
+    c.tick() // mcycle=1, minstret=1
+    c.write(CSR_MINSTRET, 500u32) // sets minstret_written
+    c.tick() // mcycle=2 (normal), minstret stays 500 (skip)
+    assert c.mcycle() == 2u64
+    assert c.minstret() == 500u64
+    c.tick() // mcycle=3, minstret=501 (flag cleared)
+    assert c.mcycle() == 3u64
+    assert c.minstret() == 501u64
+}
+
+test "csr high half write also sets pending flag" {
+    let c = CsrFile.new()
+    c.write(CSR_MCYCLEH, 1u32) // sets mcycle_written
+    c.tick() // mcycle stays 0x1_0000_0000 (skip), minstret=1
+    assert c.mcycle() == 0x1_0000_0000u64
+    assert c.minstret() == 1u64
+    c.tick() // mcycle=0x1_0000_0001, minstret=2
+    assert c.mcycle() == 0x1_0000_0001u64
+    assert c.minstret() == 2u64
+}
+
+test "csr both counters written same instruction" {
+    // Not possible with a single CSR instruction (one CSR address per insn),
+    // but verify independent flags work if both are set.
+    let c = CsrFile.new()
+    c.write(CSR_MCYCLE, 10u32)
+    c.write(CSR_MINSTRET, 20u32)
+    c.tick() // both skip
+    assert c.mcycle() == 10u64
+    assert c.minstret() == 20u64
+    c.tick() // both advance
+    assert c.mcycle() == 11u64
+    assert c.minstret() == 21u64
+}
+
+test "csr supported addresses" {
+    assert CsrFile.is_supported(CSR_MCYCLE)
+    assert CsrFile.is_supported(CSR_MCYCLEH)
+    assert CsrFile.is_supported(CSR_MINSTRET)
+    assert CsrFile.is_supported(CSR_MINSTRETH)
+    assert CsrFile.is_supported(CSR_MHARTID)
+    assert CsrFile.is_supported(CSR_MSTATUS)
+    assert CsrFile.is_supported(CSR_MTVEC)
+    assert CsrFile.is_supported(CSR_MSCRATCH)
+    assert CsrFile.is_supported(CSR_MEPC)
+    assert CsrFile.is_supported(CSR_MCAUSE)
+    assert CsrFile.is_supported(CSR_MTVAL)
+}
+
+test "csr machine trap WARL write rules" {
+    let c = CsrFile.new()
+    assert c.read(CSR_MSTATUS) == .Some(MSTATUS_MPP_M)
+    assert c.write(CSR_MTVEC, 0x1003u32)
+    assert c.read(CSR_MTVEC) == .Some(0x1001u32)
+    assert c.mtvec_base() == 0x1000u32
+    assert c.write(CSR_MTVEC, 0x1002u32)
+    assert c.read(CSR_MTVEC) == .Some(0x1000u32)
+    assert c.write(CSR_MEPC, 0x1003u32)
+    assert c.read(CSR_MEPC) == .Some(0x1002u32)
+    assert c.write(CSR_MSTATUS, 0xffff_ffffu32)
+    assert c.read(CSR_MSTATUS) == .Some(MSTATUS_MPP_M | MSTATUS_MIE | MSTATUS_MPIE)
+    assert c.write(CSR_MSCRATCH, 0xdead_beefu32)
+    assert c.read(CSR_MSCRATCH) == .Some(0xdead_beefu32)
+}
+
+test "csr synchronous trap entry and mret restore status" {
+    let c = CsrFile.new()
+    assert c.write(CSR_MTVEC, 0x1001u32) // vectored mode: exceptions still use BASE
+    assert c.write(CSR_MSTATUS, MSTATUS_MIE)
+    let vector = c.trap_entry(0x2002u32, 2u32, 0xffff_ffffu32, 3u32)
+    assert vector == 0x1000u32 // not BASE + 4 * cause
+    assert c.read(CSR_MEPC) == .Some(0x2002u32)
+    assert c.read(CSR_MCAUSE) == .Some(2u32)
+    assert c.read(CSR_MTVAL) == .Some(0xffff_ffffu32)
+    assert c.read(CSR_MSTATUS) == .Some(MSTATUS_MPP_M | MSTATUS_MPIE)
+    let (pc, privilege) = c.mret()
+    assert pc == 0x2002u32
+    assert privilege == 3u32
+    assert c.read(CSR_MSTATUS) == .Some(MSTATUS_MPP_M | MSTATUS_MIE | MSTATUS_MPIE)
+    assert c.read(CSR_MCAUSE) == .Some(2u32) // MRET does not clear trap CSRs
+}

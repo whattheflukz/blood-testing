@@ -1,0 +1,716 @@
+namespace blood_esp32_web
+
+// --- Wokwi diagram.json subset: import / export (Blood-owned) ---
+//
+// Explicitly documented SUBSET of the Wokwi diagram.json v1 format. Anything
+// outside the subset is rejected with a DiagramError diagnostic — unknown
+// input never disappears silently and never corrupts the current workbench
+// (import builds a candidate Workbench and only swaps it in on success).
+//
+// Supported subset (see web/README.md for the full mapping tables):
+// - Top-level keys: version (required, == 1), author (opt str), editor (opt
+//   str), parts (req array), connections (req array), dependencies (opt,
+//   must be an empty object). Any other key is rejected.
+// - Part keys: type, id, top, left (req), attrs (opt object), rotate (opt,
+//   must be 0). Any other key is rejected.
+// - Board types: "wokwi-esp32-devkit-v1" (real Wokwi name; mapped onto our
+//   C3 model as a documented approximation), "wokwi-esp32-c3-devkitm-1" (C3),
+//   "wokwi-esp32-c6-devkitc-1" (C6). Exactly one board part is required and
+//   its chip must match the session chip. Board attrs must be empty.
+// - Part types: "wokwi-led" (attrs: optional "color" string, preserved),
+//   "wokwi-resistor" (attrs: optional "value" string of decimal ohms
+//   1..=10,000,000, default 220; alias "resistance" accepted alone and
+//   normalized to "value" on export; specifying both aliases is ambiguous and
+//   rejected. The setter and exporter enforce the same numeric bounds).
+// - Board pins: "D<n>" -> GPIO<n> (real Wokwi devkit naming; n must exist on
+//   the session chip), "GND"/"GND.1"/"GND.2"/"GND.3" -> the single logical
+//   GND. Anything else is rejected.
+// - Part terminals: LED "A"->anode, "C"->cathode; resistor "1"->A, "2"->B.
+// - Connections: arrays of exactly FOUR elements [from, to, color, routing]
+//   (real Wokwi format, e.g. ["esp:D2", "r1:1", "green", []]). [0]/[1] are
+//   "id:pin" strings (split at the first ':'), [2] is a color string
+//   (preserved verbatim, not name-validated), [3] is a routing array: an
+//   EMPTY array is supported and re-emitted on export; a NONEMPTY array
+//   (route points or commands such as "h0") is rejected with
+//   UnsupportedRouting — routing is not supported in this subset. Entries
+//   with 2, 3, or 5+ elements are rejected as malformed.
+// - Positions: Wokwi (left, top) is the part's top-left corner; import places
+//   the part center at (left + w/2 + ORIGIN_X, top + h/2 + ORIGIN_Y) with
+//   w/h from part_size; export inverts this exactly (integer arithmetic).
+//
+// Round-trip guarantees:
+// - export -> import -> export is BYTE-STABLE (canonical compact form is a
+//   fixed point), for both imported diagrams (metadata preserved) and
+//   generated exports (synthesized ids).
+// - import(real file) -> export normalizes: whitespace, key order (board
+//   part emitted first), GND/GND.2/GND.3 canonicalized to GND.1, "resistance"
+//   alias canonicalized to "value", rotate:0 dropped, routing arrays
+//   canonicalized to []. Semantic content (parts, ids, positions, values,
+//   wire colors, connections) is preserved.
+//
+// Metadata lifecycle: a successful import stores DiagramMeta on the
+// Workbench (string ids, types, colors, board info, version/editor/author).
+// Any scene mutation (add/move/remove part, set_resistance, add/remove wire,
+// load_led_example) clears it; export then generates a fresh canonical
+// diagram with synthesized ids ("U1", "P<n>").
+
+@derive(Eq, Show)
+pub enum DiagramError {
+    MalformedJson,
+    NotAnObject,
+    UnsupportedVersion { found: i64 },
+    MissingField { field: str },
+    WrongType { field: str },
+    UnknownTopLevelKey { key: str },
+    UnknownPartField { key: str },
+    UnknownPartType { part_type: str },
+    UnknownAttr { part_type: str, key: str },
+    BadAttrValue { part_type: str, key: str },
+    MissingBoard,
+    MultipleBoards,
+    BoardChipMismatch { board_type: str, required: str },
+    DuplicatePartId { id: str },
+    InvalidPartId { id: str },
+    BadConnection { index: u64 },
+    UnknownPartRef { id: str },
+    UnknownTerminal { part: str, terminal: str },
+    UnsupportedBoardPin { pin: str },
+    UnsupportedRouting { index: u64 },
+    UnsupportedRotate { part: str },
+    UnsupportedDependencies { key: str },
+    AmbiguousResistorAttr { part: str },
+    UnsupportedExportPart { part_id: u64 },
+    InvalidExportResistance { part_id: u64, ohms: u64 },
+    InvalidExportEndpoint { wire_id: u64, reason: str },
+    WireRejected { index: u64, reason: str },
+}
+
+pub fn diagram_error_text(e: DiagramError) -> str {
+    match e {
+        .MalformedJson => "diagram: malformed JSON",
+        .NotAnObject => "diagram: top-level value must be an object",
+        .UnsupportedVersion { found } => "diagram: unsupported version ${found} (only version 1)",
+        .MissingField { field } => "diagram: missing required field '${field}'",
+        .WrongType { field } => "diagram: field '${field}' has the wrong type",
+        .UnknownTopLevelKey { key } => "diagram: unknown top-level key '${key}'",
+        .UnknownPartField { key } => "diagram: unknown part field '${key}'",
+        .UnknownPartType { part_type } => "diagram: unsupported part type '${part_type}'",
+        .UnknownAttr { part_type, key } => "diagram: unknown attr '${key}' on '${part_type}'",
+        .BadAttrValue { part_type, key } => "diagram: bad value for attr '${key}' on '${part_type}'",
+        .MissingBoard => "diagram: no supported board part found",
+        .MultipleBoards => "diagram: more than one board part",
+        .BoardChipMismatch { board_type, required } => "diagram: board '${board_type}' needs a ${required} session",
+        .DuplicatePartId { id } => "diagram: duplicate part id '${id}'",
+        .InvalidPartId { id } => "diagram: invalid part id '${id}' (ids must be nonempty and cannot contain ':')",
+        .BadConnection { index } => "diagram: malformed connection at index ${index}",
+        .UnknownPartRef { id } => "diagram: connection references unknown part '${id}'",
+        .UnknownTerminal { part, terminal } => "diagram: unknown terminal '${terminal}' on part '${part}'",
+        .UnsupportedBoardPin { pin } => "diagram: unsupported board pin '${pin}'",
+        .UnsupportedRouting { index } => "diagram: connection ${index} has routing/waypoints (unsupported)",
+        .UnsupportedRotate { part } => "diagram: part '${part}' has nonzero rotate (unsupported)",
+        .UnsupportedDependencies { key } => "diagram: nonempty dependencies (first key '${key}') unsupported",
+        .AmbiguousResistorAttr { part } => "diagram: resistor '${part}' has both 'value' and 'resistance'; use only one",
+        .UnsupportedExportPart { part_id } => "diagram: part #${part_id} is not supported by this export subset",
+        .InvalidExportResistance { part_id, ohms } => "diagram: resistor #${part_id} value ${ohms} is outside 1..=10000000 ohms",
+        .InvalidExportEndpoint { wire_id, reason } => "diagram: cannot export wire #${wire_id}: ${reason}",
+        .WireRejected { index, reason } => "diagram: connection ${index} rejected: ${reason}",
+    }
+}
+
+/// Board part metadata preserved for round trips.
+pub struct BoardMeta {
+    id: str,
+    part_type: str,
+    top: i64,
+    left: i64,
+}
+
+/// Imported-diagram identity stored on the Workbench. Cleared by any scene
+/// mutation; export falls back to generated ids when absent.
+pub struct DiagramMeta {
+    version: i64,
+    author: Option<str>,
+    editor: Option<str>,
+    dependencies_present: bool,
+    board: BoardMeta,
+    /// numeric part id -> wokwi string id
+    part_ids: Map<u64, str>,
+    /// numeric part id -> wokwi part type
+    part_types: Map<u64, str>,
+    /// numeric led id -> color (absent key = no color attr on import)
+    led_colors: Map<u64, str>,
+    /// numeric wire id -> wokwi wire color string
+    wire_colors: Map<u64, str>,
+}
+
+// --- name mapping tables ---
+
+priv fn board_chip(part_type: str) -> Option<Chip> {
+    if part_type == "wokwi-esp32-devkit-v1" { return .Some(Chip.C3) }
+    if part_type == "wokwi-esp32-c3-devkitm-1" { return .Some(Chip.C3) }
+    if part_type == "wokwi-esp32-c6-devkitc-1" { return .Some(Chip.C6) }
+    .None
+}
+
+priv fn chip_board_type(chip: Chip) -> str {
+    match chip {
+        .C3 => "wokwi-esp32-c3-devkitm-1",
+        .C6 => "wokwi-esp32-c6-devkitc-1",
+    }
+}
+
+priv fn part_kind_from_type(part_type: str) -> Option<PartKind> {
+    if part_type == "wokwi-led" { return .Some(PartKind.Led) }
+    if part_type == "wokwi-resistor" { return .Some(PartKind.Resistor) }
+    .None
+}
+
+priv fn kind_part_type(kind: PartKind) -> str {
+    match kind {
+        .Led => "wokwi-led",
+        .Resistor => "wokwi-resistor",
+        // Export rejects buttons before this mapping is consulted.
+        .Button => "",
+    }
+}
+
+/// Real Wokwi devkit pin names: "D<n>" -> GPIO<n>, GND(.1/.2/.3) -> logical GND.
+priv fn board_pin_from_name(chip: Chip, name: str) -> Option<BoardPin> {
+    if name == "GND" || name == "GND.1" || name == "GND.2" || name == "GND.3" {
+        return .Some(BoardPin.Gnd)
+    }
+    if name.starts_with("D") && name.len() > 1u64 {
+        let digits = name[1..name.len()].clone()
+        let parsed: Option<u64> = try std.num.parse_u64(digits)
+        let .Some(n) = parsed else { return .None }
+        if n <= 255u64 {
+            let pin = n.to_u8()
+            if is_valid_gpio(chip, pin) {
+                return .Some(BoardPin.Gpio(pin))
+            }
+        }
+    }
+    .None
+}
+
+priv fn board_pin_export_name(pin: BoardPin) -> str {
+    match pin {
+        .Gpio(n) => "D$n",
+        .Gnd => "GND.1",
+    }
+}
+
+priv fn terminal_from_name(kind: PartKind, name: str) -> Option<Terminal> {
+    match kind {
+        .Led => {
+            if name == "A" { return .Some(Terminal.Anode) }
+            if name == "C" { return .Some(Terminal.Cathode) }
+            .None
+        }
+        .Resistor => {
+            if name == "1" { return .Some(Terminal.A) }
+            if name == "2" { return .Some(Terminal.B) }
+            .None
+        }
+        .Button => .None,
+    }
+}
+
+priv fn terminal_export_name(kind: PartKind, t: Terminal) -> Option<str> {
+    match kind {
+        .Led => match t {
+            .Anode => .Some("A"),
+            .Cathode => .Some("C"),
+            _ => .None,
+        },
+        .Resistor => match t {
+            .A => .Some("1"),
+            .B => .Some("2"),
+            _ => .None,
+        },
+        .Button => .None,
+    }
+}
+
+// --- position transform (exact integer inverse pair) ---
+
+priv fn origin_x() -> i64 { BOARD_X + BOARD_W + 40 }
+priv fn origin_y() -> i64 { BOARD_Y + 20 }
+
+priv fn import_pos(kind: PartKind, left: i64, top: i64) -> Point {
+    let (w, h) = part_size(kind)
+    Point { x: left + w / 2 + origin_x(), y: top + h / 2 + origin_y() }
+}
+
+priv fn export_left(part: Part) -> i64 {
+    let (w, _) = part_size(part.kind)
+    part.pos.x - w / 2 - origin_x()
+}
+
+priv fn export_top(part: Part) -> i64 {
+    let (_, h) = part_size(part.kind)
+    part.pos.y - h / 2 - origin_y()
+}
+
+// --- JSON object helpers (std.json.Value DOM) ---
+
+priv fn obj_get(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Option<std.json.Value> {
+    for i in 0..std.buf.len(keys) {
+        let k = std.buf.get(keys, i)
+        if k == key {
+            return .Some(std.buf.get(values, i).clone())
+        }
+    }
+    .None
+}
+
+priv fn req_obj_get(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Result<std.json.Value, DiagramError> {
+    let found = obj_get(keys, values, key)
+    let .Some(v) = found else { return .Err(.MissingField { field: key.clone() }) }
+    .Ok(v)
+}
+
+priv fn first_unknown_top_key(keys: buf<str>) -> Option<str> {
+    for i in 0..std.buf.len(keys) {
+        let k = std.buf.get(keys, i)
+        if !(k == "version" || k == "author" || k == "editor" || k == "parts" || k == "connections" || k == "dependencies") {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+priv fn first_unknown_part_key(keys: buf<str>) -> Option<str> {
+    for i in 0..std.buf.len(keys) {
+        let k = std.buf.get(keys, i)
+        if !(k == "type" || k == "id" || k == "top" || k == "left" || k == "attrs" || k == "rotate") {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+priv fn first_unknown_led_attr(keys: buf<str>) -> Option<str> {
+    for i in 0..std.buf.len(keys) {
+        let k = std.buf.get(keys, i)
+        if !(k == "color") {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+priv fn first_unknown_resistor_attr(keys: buf<str>) -> Option<str> {
+    for i in 0..std.buf.len(keys) {
+        let k = std.buf.get(keys, i)
+        if !(k == "value" || k == "resistance") {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+/// Optional string field: absent -> .Ok(.None), wrong type -> Err.
+priv fn optional_str_field(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Result<Option<str>, DiagramError> {
+    let found = obj_get(keys, values, key)
+    if found is .None { return .Ok(.None) }
+    let .Some(v) = found else { return .Ok(.None) }
+    let .Some(s) = std.json.Value.as_str(v) else { return .Err(.WrongType { field: key.clone() }) }
+    .Ok(.Some(s))
+}
+
+/// "id:pin" split at the first ':'; both sides must be nonempty.
+priv fn split_ref(s: str) -> Option<(str, str)> {
+    let found = try s.find(":")
+    let .Some(idx) = found.ok() else { return .None }
+    if idx == 0u64 || idx + 1u64 >= s.len() { return .None }
+    .Some((s[0..idx].clone(), s[idx + 1u64..s.len()].clone()))
+}
+
+/// Resolves one connection endpoint against the candidate workbench + meta.
+priv fn resolve_ref(w: Workbench, meta: DiagramMeta, s: str, index: u64) -> Result<TerminalRef, DiagramError> {
+    let .Some((id, pin)) = split_ref(s) else { return .Err(.BadConnection { index }) }
+    if id == meta.board.id {
+        let .Some(bp) = board_pin_from_name(w.chip, pin) else { return .Err(.UnsupportedBoardPin { pin }) }
+        return .Ok(TerminalRef.Board(bp))
+    }
+    let numeric: Option<u64> = .None
+    let id_keys = meta.part_ids.keys_view()
+    for i in 0..id_keys.len() {
+        let nid = id_keys[i]
+        let sid = meta.part_ids.lookup(nid) ?? ""
+        if sid == id {
+            numeric = .Some(nid)
+        }
+    }
+    let .Some(nid) = numeric else { return .Err(.UnknownPartRef { id }) }
+    let .Some(part) = w.find_part(nid) else { return .Err(.UnknownPartRef { id }) }
+    let .Some(t) = terminal_from_name(part.kind, pin) else { return .Err(.UnknownTerminal { part: id, terminal: pin }) }
+    .Ok(TerminalRef.Part { part_id: nid, terminal: t })
+}
+
+// --- import ---
+
+/// Parses and validates a diagram.json subset document and converts it to a
+/// fresh Workbench. On any error the input workbench is untouched (the
+/// candidate is only returned on success).
+pub fn import_diagram(w: Workbench, data: [u8]) -> Result<Workbench, DiagramError> {
+    let doc = std.json.Value.parse_bytes(data) catch { _ => return .Err(.MalformedJson) }
+    match doc {
+        .Object { keys, values } => import_object(w, keys, values),
+        _ => .Err(.NotAnObject),
+    }
+}
+
+priv fn import_object(w: Workbench, keys: buf<str>, values: buf<std.json.Value>) -> Result<Workbench, DiagramError> {
+    let bad_top = first_unknown_top_key(keys)
+    if bad_top is .Some(k) { return .Err(.UnknownTopLevelKey { key: k }) }
+
+    let version_v = req_obj_get(keys, values, "version")?
+    let .Some(ver) = std.json.Value.as_i64(version_v) else { return .Err(.WrongType { field: "version" }) }
+    if ver != 1 { return .Err(.UnsupportedVersion { found: ver }) }
+
+    let author = optional_str_field(keys, values, "author")?
+    let editor = optional_str_field(keys, values, "editor")?
+
+    let dependencies_present = false
+    let deps = obj_get(keys, values, "dependencies")
+    if deps is .Some(d) {
+        match d {
+            .Object { keys: dk, .. } => {
+                if std.buf.len(dk) > 0u64 {
+                    let first = std.buf.get(dk, 0).clone()
+                    return .Err(.UnsupportedDependencies { key: first })
+                }
+                dependencies_present = true
+            }
+            _ => return .Err(.WrongType { field: "dependencies" }),
+        }
+    }
+
+    let candidate = Workbench.new(w.chip)
+    let meta = DiagramMeta {
+        version: ver,
+        author,
+        editor,
+        dependencies_present,
+        board: BoardMeta { id: "", part_type: "", top: 0, left: 0 },
+        part_ids: Map.new<u64, str>(),
+        part_types: Map.new<u64, str>(),
+        led_colors: Map.new<u64, str>(),
+        wire_colors: Map.new<u64, str>(),
+    }
+    let board_seen = false
+    let seen_ids = Vec.new<str>()
+
+    let parts_v = req_obj_get(keys, values, "parts")?
+    let .List { items: part_items } = parts_v else { return .Err(.WrongType { field: "parts" }) }
+
+    for pi in 0..std.buf.len(part_items) {
+        let pv = std.buf.get(part_items, pi).clone()
+        let .Object { keys: pk, values: pvals } = pv else { return .Err(.WrongType { field: "parts[]" }) }
+        let bad_pk = first_unknown_part_key(pk)
+        if bad_pk is .Some(k) { return .Err(.UnknownPartField { key: k }) }
+
+        let type_v = req_obj_get(pk, pvals, "type")?
+        let .Some(ptype) = std.json.Value.as_str(type_v) else { return .Err(.WrongType { field: "type" }) }
+        let id_v = req_obj_get(pk, pvals, "id")?
+        let .Some(pid) = std.json.Value.as_str(id_v) else { return .Err(.WrongType { field: "id" }) }
+        if pid.is_empty() || pid.contains(":") {
+            return .Err(.InvalidPartId { id: pid })
+        }
+        let top_v = req_obj_get(pk, pvals, "top")?
+        let .Some(top) = std.json.Value.as_i64(top_v) else { return .Err(.WrongType { field: "top" }) }
+        let left_v = req_obj_get(pk, pvals, "left")?
+        let .Some(left) = std.json.Value.as_i64(left_v) else { return .Err(.WrongType { field: "left" }) }
+
+        let rot = obj_get(pk, pvals, "rotate")
+        if rot is .Some(rv) {
+            let .Some(rn) = std.json.Value.as_i64(rv) else { return .Err(.WrongType { field: "rotate" }) }
+            if rn != 0 { return .Err(.UnsupportedRotate { part: pid }) }
+        }
+
+        for sid in seen_ids {
+            if sid == pid { return .Err(.DuplicatePartId { id: pid }) }
+        }
+        seen_ids.push(pid.clone())
+
+        let board_chip_opt = board_chip(ptype)
+        if board_chip_opt is .Some(required_chip) {
+            if board_seen { return .Err(.MultipleBoards) }
+            if required_chip != w.chip {
+                return .Err(.BoardChipMismatch { board_type: ptype, required: chip_slug(required_chip) })
+            }
+            let attrs_v = obj_get(pk, pvals, "attrs")
+            if attrs_v is .Some(av) {
+                let .Object { keys: ak, .. } = av else { return .Err(.WrongType { field: "attrs" }) }
+                if std.buf.len(ak) > 0u64 {
+                    let key = std.buf.get(ak, 0).clone()
+                    return .Err(.UnknownAttr { part_type: ptype, key })
+                }
+            }
+            board_seen = true
+            meta.board = BoardMeta { id: pid, part_type: ptype, top, left }
+            continue
+        }
+
+        let kind_opt = part_kind_from_type(ptype)
+        let .Some(kind) = kind_opt else { return .Err(.UnknownPartType { part_type: ptype }) }
+
+        let color: Option<str> = .None
+        let ohms = DEFAULT_RESISTOR_OHMS
+        let attrs_v = obj_get(pk, pvals, "attrs")
+        if attrs_v is .Some(av) {
+            let .Object { keys: ak, values: avals } = av else { return .Err(.WrongType { field: "attrs" }) }
+            if kind is .Led {
+                let bad_attr = first_unknown_led_attr(ak)
+                if bad_attr is .Some(key) { return .Err(.UnknownAttr { part_type: ptype, key }) }
+                let cv = obj_get(ak, avals, "color")
+                if cv is .Some(c) {
+                    let .Some(cs) = std.json.Value.as_str(c) else { return .Err(.BadAttrValue { part_type: ptype, key: "color" }) }
+                    color = .Some(cs)
+                }
+            } else {
+                let bad_attr = first_unknown_resistor_attr(ak)
+                if bad_attr is .Some(key) { return .Err(.UnknownAttr { part_type: ptype, key }) }
+                let vv = obj_get(ak, avals, "value")
+                let rv = obj_get(ak, avals, "resistance")
+                if vv is .Some(_) && rv is .Some(_) {
+                    return .Err(.AmbiguousResistorAttr { part: pid })
+                }
+                let raw: Option<std.json.Value> = .None
+                if vv is .Some(x) { raw = .Some(x) }
+                if rv is .Some(x) { raw = .Some(x) }
+                if raw is .Some(x) {
+                    let .Some(text) = std.json.Value.as_str(x) else { return .Err(.BadAttrValue { part_type: ptype, key: "value" }) }
+                    let parsed: Option<u64> = try std.num.parse_u64(text)
+                    let .Some(ohms_val) = parsed else { return .Err(.BadAttrValue { part_type: ptype, key: "value" }) }
+                    if ohms_val < MIN_RESISTOR_OHMS || ohms_val > MAX_RESISTOR_OHMS {
+                        return .Err(.BadAttrValue { part_type: ptype, key: "value" })
+                    }
+                    ohms = ohms_val
+                }
+            }
+        }
+
+        let pos = import_pos(kind, left, top)
+        let new_id = candidate.add_part(kind, pos)
+        if kind is .Resistor {
+            let _ = candidate.set_resistance(new_id, ohms)
+        }
+        meta.part_ids.insert(new_id, pid)
+        meta.part_types.insert(new_id, ptype)
+        if kind is .Led {
+            if color is .Some(c) { meta.led_colors.insert(new_id, c) }
+        }
+    }
+
+    if !board_seen { return .Err(.MissingBoard) }
+
+    let conn_v = req_obj_get(keys, values, "connections")?
+    let .List { items: conn_items } = conn_v else { return .Err(.WrongType { field: "connections" }) }
+
+    for ci in 0..std.buf.len(conn_items) {
+        let cv = std.buf.get(conn_items, ci).clone()
+        let .List { items: citems } = cv else { return .Err(.BadConnection { index: ci }) }
+        let clen = std.buf.len(citems)
+        // Real Wokwi format: exactly [from, to, color, routing].
+        if clen != 4u64 { return .Err(.BadConnection { index: ci }) }
+        let routing = std.buf.get(citems, 3).clone()
+        let .List { items: wp_items } = routing else { return .Err(.BadConnection { index: ci }) }
+        if std.buf.len(wp_items) > 0u64 { return .Err(.UnsupportedRouting { index: ci }) }
+        let color_v = std.buf.get(citems, 2).clone()
+        let .Some(color) = std.json.Value.as_str(color_v) else { return .Err(.BadConnection { index: ci }) }
+        let from_v = std.buf.get(citems, 0).clone()
+        let .Some(from_s) = std.json.Value.as_str(from_v) else { return .Err(.BadConnection { index: ci }) }
+        let to_v = std.buf.get(citems, 1).clone()
+        let .Some(to_s) = std.json.Value.as_str(to_v) else { return .Err(.BadConnection { index: ci }) }
+        let from_ref = resolve_ref(candidate, meta, from_s, ci)?
+        let to_ref = resolve_ref(candidate, meta, to_s, ci)?
+        let wired = try candidate.add_wire(from_ref, to_ref)
+        if wired.is_err() {
+            let .Some(e) = wired.err() else { return .Err(.BadConnection { index: ci }) }
+            return .Err(.WireRejected { index: ci, reason: wire_error_text(e) })
+        }
+        let .Some(wire_id) = wired.ok() else { return .Err(.BadConnection { index: ci }) }
+        meta.wire_colors.insert(wire_id, color)
+    }
+
+    candidate.diagram = .Some(meta)
+    .Ok(candidate)
+}
+
+// --- export ---
+
+priv fn part_id_str(w: Workbench, part_id: u64, has_meta: bool) -> str {
+    if has_meta {
+        if w.diagram is .Some(m) {
+            let looked = m.part_ids.lookup(part_id)
+            if looked is .Some(s) { return s.clone() }
+        }
+    }
+    "P${part_id}"
+}
+
+/// (id, type, color) for one part; color is .None when an imported LED had
+/// no color attr (export then omits it) and .Some("red") for generated LEDs.
+priv fn part_export_info(w: Workbench, part: Part, has_meta: bool) -> (str, str, Option<str>) {
+    let id_str = part_id_str(w, part.id, has_meta)
+    let type_str = kind_part_type(part.kind)
+    let color: Option<str> = .Some("red")
+    if has_meta {
+        if w.diagram is .Some(m) {
+            let looked_t = m.part_types.lookup(part.id)
+            if looked_t is .Some(s) { type_str = s.clone() }
+            if part.kind is .Led {
+                let looked_c = m.led_colors.lookup(part.id)
+                if looked_c is .Some(s) {
+                    color = .Some(s.clone())
+                } else {
+                    color = .None
+                }
+            }
+        }
+    }
+    (id_str, type_str, color)
+}
+
+priv fn export_ref(w: Workbench, t: TerminalRef, board_id: str, has_meta: bool, wire_id: u64) -> Result<str, DiagramError> {
+    let rejected = w.validate_terminal(t)
+    if rejected is .Some(e) {
+        return .Err(.InvalidExportEndpoint { wire_id, reason: wire_error_text(e) })
+    }
+    match t {
+        .Board(pin) => {
+            let pin_name = board_pin_export_name(pin)
+            .Ok("${board_id}:${pin_name}")
+        }
+        .Part { part_id, terminal } => {
+            let found = w.find_part(part_id)
+            let .Some(part) = found else {
+                return .Err(.InvalidExportEndpoint { wire_id, reason: "unknown part #${part_id}" })
+            }
+            let term_opt = terminal_export_name(part.kind, terminal)
+            let .Some(term) = term_opt else {
+                return .Err(.InvalidExportEndpoint { wire_id, reason: "terminal not valid for part #${part_id}" })
+            }
+            let id_str = part_id_str(w, part_id, has_meta)
+            .Ok("${id_str}:${term}")
+        }
+    }
+}
+
+/// Wire color for export: preserved from import metadata when present,
+/// otherwise the documented generated default (black for ground wires,
+/// green for signal/part wires). `is_ground_ref` lives in snapshot.blood.
+priv fn wire_export_color(w: Workbench, wire: Wire, has_meta: bool) -> str {
+    let default = if is_ground_ref(wire.from) || is_ground_ref(wire.to) { "black" } else { "green" }
+    if has_meta {
+        if w.diagram is .Some(m) {
+            let looked = m.wire_colors.lookup(wire.id)
+            if looked is .Some(c) { return c.clone() }
+        }
+    }
+    default
+}
+
+/// Serializes the current workbench as a canonical compact diagram.json
+/// subset document. Connections are emitted in real four-element form
+/// [from, to, color, []] with preserved (or defaulted) wire colors. With
+/// imported metadata (unmutated since import) string ids/types/colors/board
+/// info are preserved; otherwise a fresh diagram with synthesized ids
+/// ("U1", "P<n>") is generated. Parts outside the explicit subset, including
+/// buttons, fail with a diagnostic instead of falling through another mapping.
+pub fn export_diagram(w: Workbench) -> Result<str, DiagramError> {
+    // Preflight every part before constructing output. In particular, do not
+    // serialize a manually corrupted/out-of-range resistor or silently map a
+    // Button (or any future non-LED/resistor kind) to another part type.
+    for part in w.parts {
+        match part.kind {
+            .Led => {},
+            .Resistor => {
+                if part.ohms < MIN_RESISTOR_OHMS || part.ohms > MAX_RESISTOR_OHMS {
+                    return .Err(.InvalidExportResistance { part_id: part.id, ohms: part.ohms })
+                }
+            }
+            .Button => return .Err(.UnsupportedExportPart { part_id: part.id }),
+        }
+    }
+    let has_meta = false
+    let board_id = "U1"
+    let board_type = chip_board_type(w.chip)
+    let board_top = 0
+    let board_left = 0
+    let version = 1
+    let author: Option<str> = .None
+    let editor: Option<str> = .Some("wokwi")
+    let dependencies_present = true
+    if w.diagram is .Some(m) {
+        has_meta = true
+        board_id = m.board.id.clone()
+        board_type = m.board.part_type.clone()
+        board_top = m.board.top
+        board_left = m.board.left
+        version = m.version
+        author = m.author.clone()
+        editor = m.editor.clone()
+        dependencies_present = m.dependencies_present
+    }
+
+    let parts_list = std.buf.new<std.json.Value>()
+    let board_attrs = std.json.object()
+    let board_obj = std.json.object()
+    board_obj.push("type", .Str { value: board_type.clone() })
+    board_obj.push("id", .Str { value: board_id.clone() })
+    board_obj.push("top", std.json.Value.from_i64(board_top))
+    board_obj.push("left", std.json.Value.from_i64(board_left))
+    board_obj.push("attrs", board_attrs.finish())
+    parts_list.push(board_obj.finish())
+
+    for part in w.parts {
+        let (id_str, type_str, color) = part_export_info(w, part, has_meta)
+        let attrs = std.json.object()
+        if part.kind is .Resistor {
+            let v = ""
+            v.push_u64(part.ohms)
+            attrs.push("value", .Str { value: v })
+        } else if part.kind is .Led {
+            if color is .Some(c) {
+                attrs.push("color", .Str { value: c })
+            }
+        } else {
+            return .Err(.UnsupportedExportPart { part_id: part.id })
+        }
+        let obj = std.json.object()
+        obj.push("type", .Str { value: type_str })
+        obj.push("id", .Str { value: id_str })
+        obj.push("top", std.json.Value.from_i64(export_top(part)))
+        obj.push("left", std.json.Value.from_i64(export_left(part)))
+        obj.push("attrs", attrs.finish())
+        parts_list.push(obj.finish())
+    }
+
+    let conns = std.buf.new<std.json.Value>()
+    for wire in w.wires {
+        let from_s = export_ref(w, wire.from, board_id, has_meta, wire.id)?
+        let to_s = export_ref(w, wire.to, board_id, has_meta, wire.id)?
+        let color = wire_export_color(w, wire, has_meta)
+        let entry = std.buf.new<std.json.Value>()
+        entry.push(.Str { value: from_s })
+        entry.push(.Str { value: to_s })
+        entry.push(.Str { value: color })
+        entry.push(.List { items: std.buf.new<std.json.Value>() })
+        conns.push(.List { items: entry })
+    }
+
+    let root = std.json.object()
+    root.push("version", std.json.Value.from_i64(version))
+    if author is .Some(a) { root.push("author", .Str { value: a }) }
+    if editor is .Some(e) { root.push("editor", .Str { value: e }) }
+    root.push("parts", .List { items: parts_list })
+    root.push("connections", .List { items: conns })
+    if dependencies_present {
+        root.push("dependencies", std.json.object().finish())
+    }
+    .Ok(std.json.Value.encode(root.finish()))
+}

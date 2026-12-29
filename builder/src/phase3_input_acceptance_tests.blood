@@ -1,0 +1,107 @@
+namespace blood_esp32_builder
+
+// Real Phase 3 input firmware acceptance: C3/C6 at O0/O1, with host input
+// injected only between emulated instructions.
+
+priv fn collect_input_steps(mut machine: blood_esp32_core.Machine, budget: u64, mut uart: Vec<u8>)
+    fails { blood_esp32_core.AccessFault, blood_esp32_core.CpuError }
+{
+    for _ in 0..budget {
+        if machine.is_halted() { break }
+        let _ = machine.step_once()?
+        let bytes = machine.take_uart_out()
+        for b in bytes { uart.push(b) }
+    }
+}
+
+priv fn step_until_uart_length(mut machine: blood_esp32_core.Machine, wanted: u64, max_chunks: u64, mut uart: Vec<u8>) -> bool
+    fails { blood_esp32_core.AccessFault, blood_esp32_core.CpuError }
+{
+    for _ in 0..max_chunks {
+        collect_input_steps(mut machine, 100u64, mut uart)?
+        if uart.len() >= wanted { return true }
+        if machine.is_halted() { return false }
+    }
+    false
+}
+
+priv fn step_until_led(mut machine: blood_esp32_core.Machine, wanted: bool, max_chunks: u64, mut uart: Vec<u8>) -> bool
+    fails { blood_esp32_core.AccessFault, blood_esp32_core.CpuError }
+{
+    for _ in 0..max_chunks {
+        collect_input_steps(mut machine, 100u64, mut uart)?
+        if machine.gpio_pin_state(2u32).output_level == wanted { return true }
+        if machine.is_halted() { return false }
+    }
+    false
+}
+
+priv fn step_until_output_configured(mut machine: blood_esp32_core.Machine, max_chunks: u64, mut uart: Vec<u8>) -> bool
+    fails { blood_esp32_core.AccessFault, blood_esp32_core.CpuError }
+{
+    for _ in 0..max_chunks {
+        collect_input_steps(mut machine, 100u64, mut uart)?
+        let state = machine.gpio_pin_state(2u32)
+        if state.output_enable && state.func_sel == 128u32 { return true }
+        if machine.is_halted() { return false }
+    }
+    false
+}
+
+test "phase3 input firmware echo and active-low button matrix" {
+    provide { std.sys.Host } {
+        for chip in [blood_esp32_builder.chip.Chip.C3, blood_esp32_builder.chip.Chip.C6] {
+            for opt in ["0", "1"] {
+                let out = "/tmp/blood-esp32-phase3-acceptance/input-${chip.name()}-o$opt"
+                let entry = "blood_esp32_target.phase3.${chip.name()}_input"
+                let cfg = fixture_config(chip, opt, entry, out)?
+                assert build(cfg)? == 0u8
+                let elf = "$out/firmware.elf"
+                assert_artifact(elf)?
+                if opt == "1" {
+                    assert_shipped_elf_fresh(chip, "input", elf)?
+                }
+                let data = std.sys.Fs.read(elf)?
+                let profile = blood_esp32_core.ChipProfile.for_chip(core_chip(chip))
+                let machine = blood_esp32_core.Machine.new(profile, 0u32)
+                let _ = machine.load_elf_and_reset(data.view_of())?
+                assert machine.set_gpio_input(4u32, true) // released
+
+                let uart = Vec.new<u8>()
+                assert step_until_uart_length(mut machine, 13u64, 500u64, mut uart)?
+                assert bytes_equal(uart, "PHASE3 INPUT\n")
+                // The greeting precedes GPIO setup in the firmware. At O0 its
+                // final byte can arrive in an earlier chunk than enable/route.
+                assert step_until_output_configured(mut machine, 100u64, mut uart)?
+                let configured = machine.gpio_pin_state(2u32)
+                assert !configured.output_level
+                assert configured.output_enable
+                // target.pac.GPIO_SIGNAL_OUT; keep the host expectation
+                // independent from the firmware HAL implementation.
+                assert configured.func_sel == 128u32
+
+                // Binary RX, including NUL and high-bit bytes, echoes exactly once.
+                assert machine.inject_uart_rx([0x00u8, 0x41u8, 0x80u8, 0xffu8])
+                assert step_until_uart_length(mut machine, 17u64, 500u64, mut uart)?
+                assert uart.len() == 17u64
+                assert uart[13] == 0x00u8
+                assert uart[14] == 0x41u8
+                assert uart[15] == 0x80u8
+                assert uart[16] == 0xffu8
+                collect_input_steps(mut machine, 100u64, mut uart)?
+                assert uart.len() == 17u64
+
+                // Pressed LOW turns the LED on; released HIGH turns it off.
+                assert machine.set_gpio_input(4u32, false)
+                assert step_until_led(mut machine, true, 100u64, mut uart)?
+                assert machine.set_gpio_input(4u32, true)
+                assert step_until_led(mut machine, false, 100u64, mut uart)?
+                let released = machine.gpio_pin_state(2u32)
+                assert !released.output_level
+                assert released.output_enable
+                assert released.func_sel == 128u32
+                assert !machine.is_halted()
+            }
+        }
+    }
+}

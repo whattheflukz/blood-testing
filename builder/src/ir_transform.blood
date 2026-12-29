@@ -1,0 +1,610 @@
+namespace blood_esp32_builder.ir
+
+// LLVM IR retargeting from wasm32 (Blood frontend output) to riscv32
+// bare-metal. The official Blood frontend emits wasm32 IR; this module
+// rewrites the user shard so Clang can compile it for RV32:
+//
+//   1. data layout  -> "e-m:e-p:32:32-i64:64-n32-S128"
+//   2. triple       -> "riscv32-unknown-none-elf"
+//   3. target-features -> "+m,+c" (C3) or "+m,+a,+c" (C6)
+//   4. volatile     -> loads/stores on inttoptr-derived pointers become
+//                      `load volatile` / `store volatile` so MMIO accesses
+//                      are not hoisted or eliminated by LLVM optimizers
+//   5. strip        -> `@llvm.used` lines and generated `@export` C-ABI
+//                      wrappers (identified by "wasm-export-name") are
+//                      removed. Freestanding runtime wrappers contribute
+//                      their exact Blood callees for minimal RV32 tail
+//                      trampolines, so no host TLS/arena frame is linked.
+//
+// Emulator-first reset (not hardware boot): the builder emits _blood_reset
+// to establish SP and a return trampoline; supported Blood entries call
+// runtime.reset for .data/.bss initialization. The emulator's SP/ra sentinel
+// remains a fallback for legacy raw ELFs.
+
+/// Result of transforming one IR shard.
+pub struct TransformResult {
+    /// The transformed IR text.
+    pub text: str,
+    /// The Blood-mangled entry symbol found in this shard (empty if none).
+    pub entry_symbol: str,
+    /// Reserved C/runtime symbol -> exact Blood-mangled implementation symbol.
+    /// Discovered from each discarded frontend C wrapper's direct callee.
+    pub runtime_symbols: Map<str, str>,
+}
+
+/// Severity of a validation diagnostic.
+@derive(Copy, Eq)
+pub enum Severity { Warning, Error }
+
+/// A single validation diagnostic with a human-readable message.
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub message: str,
+}
+
+/// Result of validating raw wasm IR for RISC-V retargeting compatibility.
+pub struct ValidationResult {
+    /// True if no errors were found (warnings are allowed).
+    pub ok: bool,
+    /// All diagnostics (warnings and errors), in source order.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Returns only the executable IR text outside string literals and comments.
+/// Validation must not mistake a string constant such as `c"i128\00"` for an
+/// actual i128 type. The scanner handles escaped quotes and leaves non-ASCII
+/// string payloads untouched because payloads are skipped rather than sliced.
+priv fn ir_code_only(line: str) -> str {
+    let out: str = ""
+    let in_string: bool = false
+    let escaped: bool = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == b"\\"[0] {
+                escaped = true
+            } else if b == b"\""[0] {
+                in_string = false
+            }
+        } else if b == b";"[0] {
+            break
+        } else if b == b"\""[0] {
+            in_string = true
+        } else {
+            out.push(line[i..i + 1u64])
+        }
+    }
+    out
+}
+
+/// Validate raw wasm IR (pre-transform) for patterns that cannot be
+/// retargeted to RV32 bare-metal.
+///
+/// Hard errors (set ok=false):
+///   - `call ... @llvm.wasm.*` — wasm-specific intrinsic invocations that
+///     have no RISC-V equivalent
+///   - `thread_local` global *definitions* (non-external) — require TLS
+///     setup and an initialized `tp` register, which bare-metal lacks
+///   - `i128` outside the `target datalayout` line — RV32 has no native
+///     i128; the datalayout occurrence is rewritten by the transform
+///
+/// Warnings (ok stays true, reported for visibility):
+///   - `thread_local` external *declarations* — dead declarations left by
+///     wrapper stripping are allowed; the post-transform validator rejects
+///     every executable TLS reference independently of optimization level
+///   - `available_externally` functions — the freestanding transform turns
+///     these into internal definitions so O0 links do not depend on inlining
+///   - external global declarations — eligible referenced constants may be
+///     harvested; unresolved executable references fail the final link gate
+///
+/// This is a heuristic line-based check, not a full IR verifier. It catches
+/// common unsupported patterns but cannot prove the IR is fully retargetable.
+/// The volatile pass in `transform` is likewise heuristic, not a full SSA
+/// dataflow implementation.
+pub fn validate_raw_ir(source: str) -> ValidationResult {
+    let lines = source.lines()
+    let diagnostics: Vec<Diagnostic> = Vec.new()
+    let ok: bool = true
+
+    for line in lines {
+        let trimmed = line.trim()
+        let code = ir_code_only(line)
+        let code_trimmed = code.trim()
+
+        // Skip empty lines, comments, and string-only payloads.
+        if trimmed.is_empty() || trimmed.starts_with(";") || code_trimmed.is_empty() {
+            continue
+        }
+
+        // Hard error: wasm intrinsic calls
+        if code_trimmed.contains("call ") && code.contains("@llvm.wasm.") {
+            diagnostics.push(Diagnostic {
+                severity: .Error,
+                message: "wasm intrinsic call cannot be retargeted to RISC-V: $trimmed",
+            })
+            ok = false
+        }
+
+        // Hard error: thread_local global definitions (non-external)
+        // A definition has an initializer; a declaration says "external".
+        if code_trimmed.starts_with("@") && code.contains("thread_local") && !code.contains("external") {
+            diagnostics.push(Diagnostic {
+                severity: .Error,
+                message: "thread_local global definition requires TLS setup not available on bare-metal: $trimmed",
+            })
+            ok = false
+        }
+
+        // Warning: thread_local external declarations
+        if code_trimmed.starts_with("@") && code.contains("thread_local") && code.contains("external") {
+            diagnostics.push(Diagnostic {
+                severity: .Warning,
+                message: "thread_local external declaration (allowed only while unreferenced; executable TLS is rejected after transform): $trimmed",
+            })
+        }
+
+        // Hard error: i128 outside the datalayout line
+        // The datalayout string contains "i128:128" which the transform rewrites.
+        // Any other i128 usage (instructions, types, signatures) is unsupported.
+        if code.contains("i128") && !code_trimmed.starts_with("target datalayout") {
+            diagnostics.push(Diagnostic {
+                severity: .Error,
+                message: "i128 type usage is not supported on RV32 (no native i128, no compiler-rt builtins linked): $trimmed",
+            })
+            ok = false
+        }
+
+        // Warning: available_externally functions
+        if code_trimmed.starts_with("define available_externally") {
+            diagnostics.push(Diagnostic {
+                severity: .Warning,
+                message: "available_externally function (the freestanding transform emits an internal definition for O0): $trimmed",
+            })
+        }
+
+        // Warning: external global declarations (informational)
+        if code_trimmed.starts_with("@") && code.contains(" external ") && !code.contains("thread_local") {
+            diagnostics.push(Diagnostic {
+                severity: .Warning,
+                message: "external global declaration (may become an undefined symbol if referenced): $trimmed",
+            })
+        }
+    }
+
+    ValidationResult { ok: ok, diagnostics: diagnostics }
+}
+
+/// Identifier bytes for the small, heuristic post-transform IR scanner.
+priv fn ir_identifier_byte(b: u8) -> bool {
+    (b >= b"a"[0] && b <= b"z"[0]) || (b >= b"A"[0] && b <= b"Z"[0])
+        || (b >= b"0"[0] && b <= b"9"[0]) || b == b"_"[0] || b == b"."[0]
+}
+
+/// True when `needle` occurs as a complete identifier in IR code (string
+/// payloads and comments have already been removed by `ir_code_only`).
+priv fn contains_ir_identifier(code: str, needle: str) -> bool {
+    if needle.is_empty() || code.len() < needle.len() { return false }
+    let i: u64 = 0u64
+    while i + needle.len() <= code.len() {
+        let matched: bool = true
+        for j in 0..needle.len() {
+            if code.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let left = i == 0u64 || !ir_identifier_byte(code.byte(i - 1u64))
+            let right_at = i + needle.len()
+            let right = right_at == code.len() || !ir_identifier_byte(code.byte(right_at))
+            if left && right { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn contains_float_ir_type(code: str) -> bool {
+    contains_ir_identifier(code, "half") || contains_ir_identifier(code, "float")
+        || contains_ir_identifier(code, "double") || contains_ir_identifier(code, "fp128")
+}
+
+/// Strict validation after host wrappers have been stripped. Dead external
+/// declarations remain legal, but executable references to host TLS/frames/
+/// allocation, native trap instructions, floating-point code, and varargs are
+/// rejected before Clang can silently lower them into unsupported RV32 code.
+/// This remains a heuristic companion to the final undefined-symbol gate,
+/// not a full LLVM verifier.
+pub fn validate_freestanding_ir(source: str) -> ValidationResult {
+    let base = validate_raw_ir(source)
+    let ok: bool = base.ok
+    let diagnostics: Vec<Diagnostic> = base.diagnostics.clone()
+
+    for line in source.lines() {
+        let code = ir_code_only(line).trim()
+        if code.is_empty() || code.starts_with("module asm ") { continue }
+        let declaration = code.starts_with("declare ")
+        let external_global = code.starts_with("@") && code.contains(" external ")
+        let target_line = code.starts_with("target ")
+
+        if code.contains("call ") && code.contains("@llvm.threadlocal.address") {
+            diagnostics.push(Diagnostic { severity: .Error, message: "executable TLS reference is unsupported on bare-metal RV32: $code" })
+            ok = false
+        }
+        if code.contains("call ") && (code.contains("@__blood_export_")
+            || code.contains("@__blood_arena_") || code.contains("@__blood_wasm_")
+            || code.contains("@blood_alloc") || code.contains("@blood_free")) {
+            diagnostics.push(Diagnostic { severity: .Error, message: "host runtime frame/allocation call is unsupported in freestanding firmware: $code" })
+            ok = false
+        }
+        if code.contains("call ") && code.contains("@llvm.trap") {
+            diagnostics.push(Diagnostic { severity: .Error, message: "llvm.trap has no documented freestanding behavior; use a Blood UART trap handler: $code" })
+            ok = false
+        }
+        if !declaration && !external_global && code.contains("...") {
+            diagnostics.push(Diagnostic { severity: .Error, message: "varargs are unsupported in the freestanding RV32 subset: $code" })
+            ok = false
+        }
+        if !declaration && !external_global && !target_line && contains_float_ir_type(code) {
+            diagnostics.push(Diagnostic { severity: .Error, message: "floating-point code is unsupported in the current RV32IMC/RV32IMAC subset: $code" })
+            ok = false
+        }
+    }
+
+    ValidationResult { ok: ok, diagnostics: diagnostics }
+}
+
+/// Extract the SSA value name from an assignment line like
+/// `  %csp_2 = inttoptr i64 %r_2 to ptr`.
+/// Returns the name without the leading `%`, or empty if no match.
+priv fn ssa_name_of_assignment(line: str, op: str) -> str {
+    // Find " = <op> " in the line
+    let marker = " = $op "
+    let idx = line.find(marker) ?? return ""
+    // The SSA name is everything before the marker, trimmed, without `%`
+    let before = line[0..idx].trim()
+    if before.starts_with("%") {
+        before[1..].clone()
+    } else {
+        ""
+    }
+}
+
+/// Check whether `line` references the raw pointer SSA value `rp` as a
+/// pointer operand (i.e. `ptr %rp` followed by a non-identifier char).
+priv fn references_raw_ptr(line: str, rp: str) -> bool {
+    let pat_comma = "ptr %$rp,"
+    let pat_space = "ptr %$rp "
+    let pat_end = "ptr %$rp"
+    if line.contains(pat_comma) { return true }
+    if line.contains(pat_space) { return true }
+    // Also handle the case where the pointer is at the end of the line
+    if line.ends_with(pat_end) { return true }
+    false
+}
+
+/// LLVM SSA names may additionally contain `$` and `-` beyond the identifier
+/// bytes used by the type-oriented validation scanner.
+priv fn ssa_name_byte(b: u8) -> bool {
+    ir_identifier_byte(b) || b == 36u8 || b == 45u8
+}
+
+/// Check only PHI incoming *value* positions: `[ %value, %label ]`.
+/// A label with the same name, or a longer SSA name such as `%raw2`, must not
+/// make the result raw. This complements references_raw_ptr, which cannot
+/// see PHI values because their incoming `ptr` type is not repeated.
+priv fn phi_references_raw_ptr(line: str, rp: str) -> bool {
+    if rp.is_empty() { return false }
+    let needle: str = "%$rp"
+    let i: u64 = 0u64
+    while i + needle.len() <= line.len() {
+        let matched: bool = true
+        for j in 0..needle.len() {
+            if line.byte(i + j) != needle.byte(j) { matched = false }
+        }
+        if matched {
+            let right_at = i + needle.len()
+            let right_ok = right_at == line.len() || !ssa_name_byte(line.byte(right_at))
+            let before: u64 = i
+            while before > 0u64 && (line.byte(before - 1u64) == 32u8 || line.byte(before - 1u64) == 9u8) {
+                before = before - 1u64
+            }
+            let value_position = before > 0u64 && line.byte(before - 1u64) == b"["[0]
+            if right_ok && value_position { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Count brace depth change in a line (for tracking function bodies).
+priv fn brace_delta(line: str) -> i64 {
+    let delta: i64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == b"{"[0] { delta = delta + 1 }
+        if b == b"}"[0] { delta = delta - 1 }
+    }
+    delta
+}
+
+/// Returns the leading `@symbol` from a global definition/declaration line.
+priv fn global_symbol(line: str) -> str {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("@") { return "" }
+    let end = trimmed.find(" =") ?? return ""
+    trimmed[0..end].clone()
+}
+
+/// Maps an allowed Blood runtime export to its freestanding link symbol.
+priv fn runtime_symbol(export_name: str) -> str {
+    let prefix = "blood_esp32_rt_"
+    if !export_name.starts_with(prefix) { return export_name.clone() }
+    let suffix = export_name[prefix.len()..]
+    if suffix.starts_with("trap_") {
+        let out = "__blood_"
+        out.push(suffix)
+        return out
+    }
+    if suffix == "blame" { return "__blood_blame" }
+    if suffix == "exit" { return "_exit" }
+    if suffix == "abi_probe" { return "_blood_abi_probe" }
+    if suffix == "memcpy" || suffix == "memmove" || suffix == "memset"
+        || suffix == "memcmp" || suffix == "strlen" {
+        return suffix.clone()
+    }
+    export_name.clone()
+}
+
+/// Returns the direct Blood runtime callee in a generated C wrapper body.
+/// Long source names are truncated in Blood symbols, so the exact hash must
+/// be harvested from the wrapper rather than reconstructed from source text.
+priv fn runtime_callee(line: str) -> str {
+    if !line.contains("call fastcc ") || !line.contains("@blood$") {
+        return ""
+    }
+    if !line.contains(".runtime.") && !line.contains(".phase3.") {
+        return ""
+    }
+    let symbol = extract_symbol_name(line, "")
+    if symbol.contains(".runtime.") || symbol.contains(".phase3.") { symbol } else { "" }
+}
+
+/// Transform a single IR shard for RISC-V bare-metal compilation.
+///
+/// `source` is the wasm32 IR text from `blood build --emit ir`.
+/// `features` is the target-features string ("+m,+c" or "+m,+a,+c").
+/// `entry_prefix` is the expected entry symbol prefix
+/// (e.g. "blood$blood_esp32_target_blood_esp32_target.c3.main$").
+///
+/// Returns the transformed IR and the full entry symbol name found.
+pub fn transform(source: str, features: str, entry_prefix: str) -> TransformResult {
+    transform_impl(source, features, entry_prefix, false, Map.new<str, str>())
+}
+
+/// Transforms a shard and resolves the harvested global definitions needed by
+/// the freestanding runtime. Every generated C wrapper is stripped; allowed
+/// `blood_esp32_rt_*` wrappers contribute their exact Blood callee to
+/// `runtime_symbols` for the builder's frameless assembly trampolines.
+pub fn transform_freestanding(source: str, features: str, entry_prefix: str, definitions: Map<str, str>) -> TransformResult {
+    transform_impl(source, features, entry_prefix, true, definitions)
+}
+
+priv fn transform_impl(source: str, features: str, entry_prefix: str, freestanding: bool, definitions: Map<str, str>) -> TransformResult {
+    let lines = source.lines()
+    let out: Vec<str> = Vec.new()
+    let raw_ptrs: Vec<str> = Vec.new()
+    let entry_symbol: str = ""
+    let runtime_symbols: Map<str, str> = Map.new()
+    let in_stripped_fn: bool = false
+    let brace_depth: i64 = 0
+    let stripped_c_symbol: str = ""
+    let stripped_callee: str = ""
+
+    for line in lines {
+        let trimmed = line.trim()
+
+        // SSA names are function-local. Clear tracking at every definition,
+        // including stripped wrappers and early-continue definition forms.
+        if trimmed.starts_with("define ") { raw_ptrs.clear() }
+
+        // Skip a host wrapper body before considering any top-level rewrites.
+        // For an allowed runtime wrapper, remember its exact Blood callee so
+        // the linker can emit a frameless C tail trampoline after stripping.
+        if in_stripped_fn {
+            if stripped_callee.is_empty() {
+                let callee = runtime_callee(line)
+                if !callee.is_empty() { stripped_callee = callee }
+            }
+            brace_depth = brace_depth + brace_delta(line)
+            if brace_depth <= 0 {
+                if !stripped_c_symbol.is_empty() && !stripped_callee.is_empty() {
+                    runtime_symbols.insert(stripped_c_symbol.clone(), stripped_callee.clone())
+                }
+                in_stripped_fn = false
+                stripped_c_symbol = ""
+                stripped_callee = ""
+            }
+            continue
+        }
+
+        // Linker EXTERN directives are the explicit GC roots. Wasm's root
+        // list is host-specific and is never carried into the RV32 module.
+        if trimmed.starts_with("@llvm.used") {
+            continue
+        }
+
+        // Replace, rather than duplicate, an external global declaration when
+        // the frontend supplied a self-contained definition in another shard.
+        if trimmed.starts_with("@") && trimmed.contains(" = external ") {
+            let symbol = global_symbol(line)
+            let definition = definitions.get_cloned(symbol) ?? ""
+            if !definition.is_empty() {
+                out.push(definition)
+                continue
+            }
+        }
+
+        // Blood marks some always-available helpers available_externally.
+        // RV32 needs an actual local definition for an O0/freestanding link.
+        if freestanding && trimmed.starts_with("define available_externally ") {
+            out.push(line.replace("define available_externally ", "define internal "))
+            continue
+        }
+
+        // Module-asm trampoline references are invisible to LLVM's dead
+        // definition elimination. Keep Blood runtime bodies as hidden external
+        // definitions so O1 cannot discard a trampoline's target as unreferenced.
+        if freestanding && trimmed.starts_with("define internal ")
+            && line.contains("@blood$")
+            && (line.contains(".runtime.") || line.contains(".phase3.")) {
+            out.push(line.replace("define internal ", "define hidden "))
+            continue
+        }
+
+        // Every generated C wrapper is stripped: even the allowed runtime
+        // wrappers contain host TLS/arena frames. In freestanding mode their
+        // direct Blood callees are recorded for minimal assembly trampolines.
+        if trimmed.starts_with("define ") && line.contains("wasm-export-name") {
+            let export_name = extract_symbol_name(line, "")
+            in_stripped_fn = true
+            brace_depth = brace_delta(line)
+            stripped_c_symbol = ""
+            stripped_callee = ""
+            if freestanding && export_name.starts_with("blood_esp32_rt_") {
+                stripped_c_symbol = runtime_symbol(export_name)
+            }
+            continue
+        }
+
+        // Rewrite target datalayout
+        if trimmed.starts_with("target datalayout = ") {
+            out.push("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"")
+            continue
+        }
+
+        // Rewrite target triple
+        if trimmed.starts_with("target triple = ") {
+            out.push("target triple = \"riscv32-unknown-none-elf\"")
+            continue
+        }
+
+        // Rewrite target-features in attribute groups
+        if line.contains("\"target-features\"=") {
+            let replaced = replace_target_features(line, features)
+            out.push(replaced)
+            continue
+        }
+
+        // Find the entry symbol definition
+        if entry_symbol.is_empty() && trimmed.starts_with("define ") && line.contains(entry_prefix) {
+            entry_symbol = extract_symbol_name(line, entry_prefix)
+        }
+
+        // Track inttoptr results as raw pointers
+        if line.contains("= inttoptr ") {
+            let name = ssa_name_of_assignment(line, "inttoptr")
+            if !name.is_empty() && !raw_ptrs.contains(name) {
+                raw_ptrs.push(name)
+            }
+        }
+
+        // Track pointers derived from raw pointers through
+        // getelementptr/bitcast/addrspacecast/phi/select
+        if line.contains("= getelementptr ") || line.contains("= bitcast ")
+            || line.contains("= addrspacecast ") || line.contains("= phi ")
+            || line.contains("= select ") {
+            let name = ssa_name_of_assignment_from_ops(line)
+            if !name.is_empty() && !raw_ptrs.contains(name) {
+                for rp in raw_ptrs {
+                    if references_raw_ptr(line, rp)
+                        || (line.contains("= phi ") && phi_references_raw_ptr(line, rp)) {
+                        raw_ptrs.push(name)
+                        break
+                    }
+                }
+            }
+        }
+
+        // Mark loads on raw pointers as volatile
+        if line.contains("= load ") && !line.contains("load volatile") {
+            let is_raw = false
+            for rp in raw_ptrs {
+                if references_raw_ptr(line, rp) {
+                    is_raw = true
+                    break
+                }
+            }
+            if is_raw {
+                out.push(line.replace("= load ", "= load volatile "))
+                continue
+            }
+        }
+
+        // Mark stores on raw pointers as volatile
+        if trimmed.starts_with("store ") && !trimmed.starts_with("store volatile") {
+            let is_raw = false
+            for rp in raw_ptrs {
+                if references_raw_ptr(line, rp) {
+                    is_raw = true
+                    break
+                }
+            }
+            if is_raw {
+                out.push(line.replace("store ", "store volatile "))
+                continue
+            }
+        }
+
+        out.push(line.clone())
+    }
+
+    TransformResult {
+        text: std.text.join(out, "\n"),
+        entry_symbol: entry_symbol,
+        runtime_symbols: runtime_symbols,
+    }
+}
+
+/// Extract SSA name from lines with pointer-deriving ops.
+priv fn ssa_name_of_assignment_from_ops(line: str) -> str {
+    for op in ["getelementptr", "bitcast", "addrspacecast", "phi", "select"] {
+        if line.contains("= $op ") {
+            return ssa_name_of_assignment(line, op)
+        }
+    }
+    ""
+}
+
+/// Replace the target-features value in an attributes line.
+priv fn replace_target_features(line: str, features: str) -> str {
+    let key = "\"target-features\"=\""
+    let start = line.find(key) ?? return line.clone()
+    let value_start = start + key.len()
+    let rest = line[value_start..]
+    let end_quote = rest.find("\"") ?? return line.clone()
+    let before = line[0..value_start]
+    let after = rest[end_quote..]
+    "$before$features$after"
+}
+
+/// Extract the full symbol name from a define line containing the prefix.
+/// e.g. `define hidden fastcc noundef i8 @blood$pkg_entry$hash() ...`
+/// returns `blood$pkg_entry$hash`.
+priv fn extract_symbol_name(line: str, prefix: str) -> str {
+    let at = line.find("@") ?? return ""
+    let rest = line[at + 1..]
+    // Symbol name runs until `(` or whitespace
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == b"("[0] || b == b" "[0] || b == b"\t"[0] {
+            end = i
+            break
+        }
+    }
+    let name = rest[0..end]
+    if name.starts_with(prefix) { name.clone() } else { "" }
+}

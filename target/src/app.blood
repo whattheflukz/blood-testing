@@ -1,0 +1,56 @@
+namespace blood_esp32_target.app
+
+// Shared allocation-free blinky application.
+// Writes a chip-specific greeting to UART0, configures GPIO pin 2 as
+// an output routed through FUNC_OUT_SEL signal 128, then repeats visible
+// high and low phases forever. Returning from main is an emulator halt
+// convention; this demo intentionally never returns.
+
+/// GPIO pin used by the demo.
+pub const DEMO_PIN: u64 = 2
+
+/// Number of repeated volatile GPIO output writes in each high or low phase.
+///
+/// The browser workbench steps the emulator cooperatively. Repeating the
+/// volatile OUT_W1TS/OUT_W1TC writes forms an allocation-free busy-wait that
+/// LLVM cannot optimize away. The emulator logs only actual signal transitions,
+/// so repeated writes do not spam diagnostics. At the web default of 5000
+/// instructions per animation frame, each phase lasts roughly 0.6 seconds.
+pub const BLINK_PHASE_WRITES: u64 = 20_000
+
+/// Run the blinky demo on the given chip. Allocation-free: uses fixed byte
+/// arrays for messages and raw MMIO via std.Unsafe. This function never returns.
+pub fn run(chip: blood_esp32_target.chip.Chip) needs { std.Unsafe } {
+    let uart = blood_esp32_target.hal.uart.Uart0.new(
+        chip.uart0_base(),
+        chip.uart_rx_fifo_mask(),
+        chip.uart_tx_fifo_mask(),
+    )
+    let gpio = blood_esp32_target.hal.gpio.Gpio.new(chip.gpio_base())
+
+    let msg: [u8; 29] = match chip {
+        .C3 => b"hello from Blood on ESP32-C3\n",
+        .C6 => b"hello from Blood on ESP32-C6\n",
+    }
+    uart.write_bytes(msg[0..])
+
+    let on_msg: [u8; 7] = b"LED ON\n"
+    let off_msg: [u8; 8] = b"LED OFF\n"
+
+    gpio.enable_output(DEMO_PIN)
+    gpio.route_output(DEMO_PIN, blood_esp32_target.pac.GPIO_SIGNAL_OUT)
+
+    while true {
+        gpio.set_high(DEMO_PIN)
+        uart.write_bytes(on_msg[0..])
+        for _i in 0..BLINK_PHASE_WRITES {
+            gpio.set_high(DEMO_PIN)
+        }
+
+        gpio.set_low(DEMO_PIN)
+        uart.write_bytes(off_msg[0..])
+        for _i in 0..BLINK_PHASE_WRITES {
+            gpio.set_low(DEMO_PIN)
+        }
+    }
+}

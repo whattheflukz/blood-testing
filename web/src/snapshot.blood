@@ -1,0 +1,337 @@
+namespace blood_esp32_web
+
+// --- Render snapshot model ---
+//
+// A RenderSnapshot contains everything the canvas/DOM shell needs to draw one
+// frame. It is produced entirely in Blood (`build_snapshot`) and crosses the
+// JS boundary as JSON (`snapshot_to_json`, std.json). The shell must not own
+// any electrical or wiring state: it draws snapshot fields and forwards
+// pointer/file events back to Blood.
+//
+// Conventions for the JSON boundary:
+// - Enum-ish values are plain strings ("led", "high", "esp32-c3") so the JS
+//   side never interprets Blood enum encodings.
+// - Positions/sizes are integer canvas pixels (i64).
+// - LED brightness is per-mille 0..=1000 (u64), not a float.
+// - `selected_part` uses 0 for "no selection" (part ids start at 1).
+// - Terminal/pin `ref` strings ("gpio2", "part:3:anode") are echoed back by
+//   the shell in event payloads; Blood parses them with `parse_terminal_ref`.
+
+@derive(std.Json)
+pub struct PinSnapshot {
+    id: str,
+    /// Terminal ref string echoed back in events.
+    ref: str,
+    label: str,
+    x: i64,
+    y: i64,
+    /// "high" | "low" | "highz" | "gnd".
+    drive: str,
+    /// Effective host-input level when this pin is managed; null otherwise.
+    input_level: Option<bool>,
+}
+
+@derive(std.Json)
+pub struct TerminalSnapshot {
+    part_id: u64,
+    /// "anode" | "cathode" | "a" | "b".
+    terminal: str,
+    /// Terminal ref string echoed back in events.
+    ref: str,
+    x: i64,
+    y: i64,
+}
+
+@derive(std.Json)
+pub struct PartSnapshot {
+    id: u64,
+    /// "led" | "resistor" | "button".
+    kind: str,
+    label: str,
+    /// Body center.
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    /// Resistor value in ohms (0 for LEDs).
+    ohms: u64,
+    /// Per-mille 0..=1000 (0 for resistors, buttons, and unlit LEDs).
+    brightness: u64,
+    /// Transient momentary state (false for non-button parts).
+    pressed: bool,
+    terminals: Vec<TerminalSnapshot>,
+}
+
+@derive(std.Json)
+pub struct WireSnapshot {
+    id: u64,
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+    /// Presentation only: "signal" | "part" | "ground".
+    role: str,
+}
+
+@derive(std.Json)
+pub struct PendingWireSnapshot {
+    from_x: i64,
+    from_y: i64,
+    cursor_x: i64,
+    cursor_y: i64,
+}
+
+@derive(std.Json)
+pub struct BoardSnapshot {
+    label: str,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+@derive(std.Json)
+pub struct CatalogEntrySnapshot {
+    /// "led" | "resistor" | "button".
+    kind: str,
+    name: str,
+    description: str,
+}
+
+/// Latched fatal execution failure. This is structured data, not a transient
+/// JavaScript diagnostic; it remains until a successful firmware reload.
+@derive(std.Json)
+pub struct FailureSnapshot {
+    kind: str,
+    pc: u64,
+    cause: Option<u64>,
+    detail: str,
+}
+
+/// Run state from the core machine and any latched fatal failure.
+@derive(std.Json)
+pub struct RunStateSnapshot {
+    /// "idle" | "running" | "paused" | "failed" | "halted (exit N)".
+    status: str,
+    running: bool,
+    pc: u64,
+    instructions: u64,
+    failure: Option<FailureSnapshot>,
+}
+
+/// A structured GPIO transition event drained from the core machine.
+@derive(std.Json)
+pub struct GpioEventSnapshot {
+    seq: u64,
+    pin: u64,
+    high: bool,
+}
+
+@derive(std.Json)
+pub struct RenderSnapshot {
+    /// true when produced by `mock_snapshot` (phase 1 layout development
+    /// only); the shell must label such frames as mock.
+    mock: bool,
+    /// Chip slug ("esp32-c3" | "esp32-c6").
+    chip: str,
+    board: BoardSnapshot,
+    pins: Vec<PinSnapshot>,
+    parts: Vec<PartSnapshot>,
+    wires: Vec<WireSnapshot>,
+    /// 0 = no selection.
+    selected_part: u64,
+    pending_wire: Option<PendingWireSnapshot>,
+    catalog: Vec<CatalogEntrySnapshot>,
+    run: RunStateSnapshot,
+    /// UART console text accumulated so far (lossy UTF-8 display).
+    uart: str,
+    /// Exact accumulated UART bytes; invalid UTF-8 never erases this record.
+    uart_bytes: Vec<u8>,
+    /// Human-readable circuit diagnostics.
+    diagnostics: Vec<str>,
+    /// Recent structured GPIO transition events (empty unless core-driven).
+    gpio_events: Vec<GpioEventSnapshot>,
+}
+
+priv fn is_ground_ref(t: TerminalRef) -> bool {
+    match t {
+        .Board(pin) => pin is .Gnd,
+        .Part { .. } => false,
+    }
+}
+
+priv fn is_board_ref(t: TerminalRef) -> bool {
+    match t {
+        .Board(_) => true,
+        .Part { .. } => false,
+    }
+}
+
+/// Cable color role is presentation metadata, not a second wiring model.
+priv fn wire_role(w: Wire) -> str {
+    if is_ground_ref(w.from) || is_ground_ref(w.to) {
+        return "ground"
+    }
+    if is_board_ref(w.from) || is_board_ref(w.to) {
+        return "signal"
+    }
+    "part"
+}
+
+/// Builds the render snapshot for one frame from workbench state, per-pin
+/// drive states, the shell's last cursor position, and run/UART placeholders.
+/// Circuit evaluation happens here so the snapshot always reflects the
+/// current wiring.
+pub fn build_snapshot(
+    w: Workbench,
+    drives: Map<u8, PinDrive>,
+    inputs: Map<u8, bool>,
+    cursor: Point,
+    run: RunStateSnapshot,
+    uart: str,
+    mock: bool,
+) -> RenderSnapshot {
+    let circuit = evaluate_circuit(w, drives)
+    let pins = Vec.new<PinSnapshot>()
+    let all_pins = board_pins(w.chip)
+    for pin in all_pins {
+        let drive_text: str = match pin {
+            .Gpio(n) => pin_drive_text(drives.lookup(n) ?? PinDrive.HighZ),
+            .Gnd => "gnd",
+        }
+        let pos = pin_position(w.chip, pin)
+        pins.push(PinSnapshot {
+            id: pin_id(pin),
+            ref: terminal_ref_id(TerminalRef.Board(pin)),
+            label: pin_label(pin),
+            x: pos.x,
+            y: pos.y,
+            drive: drive_text,
+            input_level: match pin {
+                .Gpio(n) => inputs.lookup(n),
+                .Gnd => .None,
+            },
+        })
+    }
+    let parts = Vec.new<PartSnapshot>()
+    for part in w.parts {
+        let (pw, ph) = part_size(part.kind)
+        let terms = Vec.new<TerminalSnapshot>()
+        let ts = terminals_for(part.kind)
+        for t in ts {
+            let tp = terminal_position(part, t)
+            terms.push(TerminalSnapshot {
+                part_id: part.id,
+                terminal: terminal_label(t),
+                ref: terminal_ref_id(TerminalRef.Part { part_id: part.id, terminal: t }),
+                x: tp.x,
+                y: tp.y,
+            })
+        }
+        let brightness: u64 = if part.kind is .Led { circuit.brightness_of(part.id) } else { 0u64 }
+        parts.push(PartSnapshot {
+            id: part.id,
+            kind: kind_slug(part.kind),
+            label: part_label(part),
+            x: part.pos.x,
+            y: part.pos.y,
+            w: pw,
+            h: ph,
+            ohms: part.ohms,
+            brightness,
+            pressed: part.pressed,
+            terminals: terms,
+        })
+    }
+    let wires = Vec.new<WireSnapshot>()
+    for wire in w.wires {
+        let .Some(a) = w.terminal_ref_position(wire.from) else { continue }
+        let .Some(b) = w.terminal_ref_position(wire.to) else { continue }
+        wires.push(WireSnapshot {
+            id: wire.id,
+            x1: a.x,
+            y1: a.y,
+            x2: b.x,
+            y2: b.y,
+            role: wire_role(wire),
+        })
+    }
+    let pending: Option<PendingWireSnapshot> = .None
+    if w.pending_from is .Some(from) {
+        let fp = w.terminal_ref_position(from)
+        if fp is .Some(p) {
+            pending = .Some(PendingWireSnapshot {
+                from_x: p.x,
+                from_y: p.y,
+                cursor_x: cursor.x,
+                cursor_y: cursor.y,
+            })
+        }
+    }
+    let catalog = Vec.new<CatalogEntrySnapshot>()
+    let defs = part_catalog()
+    for def in move defs {
+        catalog.push(CatalogEntrySnapshot {
+            kind: kind_slug(def.kind),
+            name: def.name,
+            description: def.description,
+        })
+    }
+    let diags = Vec.new<str>()
+    for d in circuit.diagnostics {
+        diags.push(diag_text(d))
+    }
+    RenderSnapshot {
+        mock,
+        chip: chip_slug(w.chip),
+        board: BoardSnapshot {
+            label: chip_name(w.chip),
+            x: BOARD_X,
+            y: BOARD_Y,
+            w: BOARD_W,
+            h: BOARD_H,
+        },
+        pins,
+        parts,
+        wires,
+        selected_part: w.selected ?? 0u64,
+        pending_wire: pending,
+        catalog,
+        run: run.clone(),
+        uart: uart.clone(),
+        uart_bytes: Vec.new<u8>(),
+        diagnostics: diags,
+        gpio_events: Vec.new<GpioEventSnapshot>(),
+    }
+}
+
+/// Serializes a snapshot for the JS boundary.
+pub fn snapshot_to_json(s: RenderSnapshot) -> str {
+    std.json.encode(s)
+}
+
+/// Phase 1 layout mock: a Blood-built LED example with GPIO2 driven high and
+/// inert run/UART placeholders. Clearly labeled via `mock: true`; phase 2
+/// replaces this with snapshots driven by the real core.
+pub fn mock_snapshot(chip: Chip) -> RenderSnapshot fails { WireError } {
+    let w = Workbench.new(chip)
+    let _ = w.load_led_example()?
+    let drives: Map<u8, PinDrive> = Map.new<u8, PinDrive>()
+    drives.insert(2u8, PinDrive.High)
+    let run = RunStateSnapshot {
+        status: "idle",
+        running: false,
+        pc: 0u64,
+        instructions: 0u64,
+        failure: .None,
+    }
+    build_snapshot(
+        w,
+        drives,
+        Map.new<u8, bool>(),
+        Point { x: 700, y: 220 },
+        run,
+        "UART console (phase 1 mock - no firmware is running)\n",
+        true,
+    )
+}

@@ -1,0 +1,372 @@
+namespace blood_esp32_core
+
+/// MMU access fault kinds.
+@derive(Copy, Show)
+pub enum FaultKind {
+    /// Address is not mapped to any region or peripheral.
+    Unmapped,
+    /// Address is mapped but the access size/alignment is invalid.
+    Misaligned,
+    /// Peripheral rejected the offset.
+    BadRegister,
+    /// Write to a read-only region.
+    ReadOnly,
+}
+
+/// An MMU access fault.
+@derive(Copy, Show)
+pub struct AccessFault {
+    addr: u32,
+    size: u32,
+    is_write: bool,
+    kind: FaultKind,
+}
+
+/// Memory management unit: physical SRAM plus MMIO dispatch for UART and GPIO.
+///
+/// C3 models the IRAM/DRAM alias: both 0x4038_0000+ and 0x3fc8_0000+ map to the
+/// same physical SRAM buffer. C6 has a single unified RAM window at 0x4080_0000+.
+pub struct Mmu {
+    profile: ChipProfile,
+    /// Physical SRAM bytes. Index 0 corresponds to `profile.ram_base` (DRAM view)
+    /// and, on C3, also to `profile.iram_base` (IRAM view).
+    ram: Vec<u8>,
+    uart: Uart,
+    gpio: Gpio,
+}
+
+pub fn Mmu.new(profile: ChipProfile) -> Mmu {
+    let pin_count: u32 = if profile.chip == Chip.C3 { 22u32 } else { 31u32 }
+    Mmu {
+        profile,
+        ram: Vec.filled<u8>(profile.ram_size, 0u8),
+        uart: Uart.new(profile.chip),
+        gpio: Gpio.new(pin_count),
+    }
+}
+
+/// Maps a CPU address to a physical SRAM offset, or `.None` if not in RAM.
+/// On C3 both the DRAM window and the IRAM window map to the same buffer.
+priv fn Mmu.ram_offset(m: Mmu, addr: u32) -> Option<u64> {
+    m.profile.physical_offset(addr)
+}
+
+/// Normalizes a complete access to a physical half-open SRAM range.
+/// Used by the ELF preflight so IRAM/DRAM aliases cannot hide an overlap.
+pub fn Mmu.physical_range(m: Mmu, addr: u32, size: u64) -> Option<(u64, u64)> {
+    m.profile.physical_range(addr, size)
+}
+
+/// True if `addr` lies in the UART MMIO page.
+priv fn Mmu.is_uart(m: Mmu, addr: u32) -> bool {
+    addr >= m.profile.uart_base && addr < m.profile.uart_base + 0x1000u32
+}
+
+/// True if `addr` lies in the GPIO MMIO page.
+priv fn Mmu.is_gpio(m: Mmu, addr: u32) -> bool {
+    addr >= m.profile.gpio_base && addr < m.profile.gpio_base + 0x1000u32
+}
+
+/// Reads `size` bytes (1, 2, or 4) at `addr`. Little-endian.
+pub fn Mmu.read(mut m: Mmu, addr: u32, size: u32) -> u32 fails { AccessFault } {
+    if size != 1u32 && size != 2u32 && size != 4u32 {
+        fail AccessFault { addr, size, is_write: false, kind: .Misaligned }
+    }
+    if size > 1u32 && addr & (size - 1u32) != 0u32 {
+        fail AccessFault { addr, size, is_write: false, kind: .Misaligned }
+    }
+    // RAM windows.
+    if m.ram_offset(addr) is .Some(off) {
+        let off: u64 = off
+        let len: u64 = m.ram.len()
+        if off + size.to_u64() > len {
+            fail AccessFault { addr, size, is_write: false, kind: .Unmapped }
+        }
+        match size {
+            1u32 => m.ram[off].to_u32(),
+            2u32 => std.bytes.load_u16_le(m.ram.view_of(), off).to_u32(),
+            _ => std.bytes.load_u32_le(m.ram.view_of(), off),
+        }
+    } else if m.is_uart(addr) {
+        let offset: u32 = addr - m.profile.uart_base
+        match size {
+            4u32 => match m.uart.read(offset) {
+                .Some(v) => v,
+                .None => fail AccessFault { addr, size, is_write: false, kind: .BadRegister },
+            },
+            _ => fail AccessFault { addr, size, is_write: false, kind: .BadRegister },
+        }
+    } else if m.is_gpio(addr) {
+        let offset: u32 = addr - m.profile.gpio_base
+        match size {
+            4u32 => match m.gpio.read(offset) {
+                .Some(v) => v,
+                .None => fail AccessFault { addr, size, is_write: false, kind: .BadRegister },
+            },
+            _ => fail AccessFault { addr, size, is_write: false, kind: .BadRegister },
+        }
+    } else {
+        fail AccessFault { addr, size, is_write: false, kind: .Unmapped }
+    }
+}
+
+/// Writes `size` bytes (1, 2, or 4) of `value` at `addr`. Little-endian.
+pub fn Mmu.write(mut m: Mmu, addr: u32, size: u32, value: u32) fails { AccessFault } {
+    if size != 1u32 && size != 2u32 && size != 4u32 {
+        fail AccessFault { addr, size, is_write: true, kind: .Misaligned }
+    }
+    if size > 1u32 && addr & (size - 1u32) != 0u32 {
+        fail AccessFault { addr, size, is_write: true, kind: .Misaligned }
+    }
+    if m.ram_offset(addr) is .Some(off) {
+        let off: u64 = off
+        let len: u64 = m.ram.len()
+        if off + size.to_u64() > len {
+            fail AccessFault { addr, size, is_write: true, kind: .Unmapped }
+        }
+        match size {
+            1u32 => m.ram[off] = value.to_u8(),
+            2u32 => m.ram.put_u16_le(off, value.to_u16()),
+            _ => m.ram.put_u32_le(off, value),
+        }
+    } else if m.is_uart(addr) {
+        let offset: u32 = addr - m.profile.uart_base
+        if size != 4u32 || !m.uart.write(offset, value) {
+            fail AccessFault { addr, size, is_write: true, kind: .BadRegister }
+        }
+    } else if m.is_gpio(addr) {
+        let offset: u32 = addr - m.profile.gpio_base
+        if size != 4u32 || !m.gpio.write(offset, value) {
+            fail AccessFault { addr, size, is_write: true, kind: .BadRegister }
+        }
+    } else {
+        fail AccessFault { addr, size, is_write: true, kind: .Unmapped }
+    }
+}
+
+/// Loads `data` into RAM at CPU address `addr` (used by the ELF loader).
+/// Handles the C3 IRAM/DRAM alias transparently.
+pub fn Mmu.load_bytes(mut m: Mmu, addr: u32, data: [u8]) fails { AccessFault } {
+    let size: u32 = data.len().to_u32()
+    if size == 0u32 { return }
+    if m.ram_offset(addr) is .Some(off) {
+        let off: u64 = off
+        if off + data.len() > m.ram.len() {
+            fail AccessFault { addr, size, is_write: true, kind: .Unmapped }
+        }
+        for i in 0..data.len() {
+            m.ram[off + i] = data[i]
+        }
+    } else {
+        fail AccessFault { addr, size, is_write: true, kind: .Unmapped }
+    }
+}
+
+/// Reads a 32-bit instruction word at `pc`. With the C extension, instruction
+/// parcels are only 2-byte aligned even when a 32-bit instruction starts at
+/// `pc % 4 == 2`; data loads/stores keep their natural alignment rules.
+/// On C3, instruction fetches through the IRAM window alias the same SRAM as
+/// data accesses through DRAM.
+pub fn Mmu.fetch32(mut m: Mmu, pc: u32) -> u32 fails { AccessFault } {
+    let lo: u32 = m.read(pc, 2u32)?
+    let hi: u32 = m.read(pc.wrapping_add(2u32), 2u32)?
+    lo | (hi << 16u32)
+}
+
+/// Reads a 16-bit instruction parcel at `pc` (for compressed instructions).
+pub fn Mmu.fetch16(mut m: Mmu, pc: u32) -> u32 fails { AccessFault } {
+    m.read(pc, 2u32)?
+}
+
+/// Drains pending UART TX bytes into `out`.
+pub fn Mmu.drain_uart(mut m: Mmu, mut out: Vec<u8>) -> u64 {
+    m.uart.drain_tx(mut out)
+}
+
+/// Drains pending GPIO diagnostics into `out`.
+pub fn Mmu.drain_gpio_diag(mut m: Mmu, mut out: Vec<u8>) -> u64 {
+    m.gpio.drain_diag(mut out)
+}
+
+/// GPIO output value (for tests/inspection).
+pub fn Mmu.gpio_out(m: Mmu) -> u32 {
+    m.gpio.out_value()
+}
+
+/// GPIO output enable (for tests/inspection).
+pub fn Mmu.gpio_enable(m: Mmu) -> u32 {
+    m.gpio.enable_value()
+}
+
+/// UART pending host-TX byte count (for tests/inspection).
+pub fn Mmu.uart_pending(m: Mmu) -> u64 {
+    m.uart.pending()
+}
+
+/// Current queued UART RX byte count.
+pub fn Mmu.uart_rx_count(m: Mmu) -> u32 {
+    m.uart.rx_count()
+}
+
+/// Injects an entire UART RX buffer, or none when the 128-byte FIFO lacks space.
+pub fn Mmu.inject_uart_rx(mut m: Mmu, data: [u8]) -> bool {
+    m.uart.inject_rx(data)
+}
+
+/// Injects one GPIO input level. Returns false for an invalid pin.
+pub fn Mmu.set_gpio_input(mut m: Mmu, pin: u32, high: bool) -> bool {
+    m.gpio.set_input_level(pin, high)
+}
+
+/// Clears one host-injected GPIO input level.
+pub fn Mmu.clear_gpio_input(mut m: Mmu, pin: u32) -> bool {
+    m.gpio.clear_input_level(pin)
+}
+
+/// Returns a snapshot of GPIO `pin`'s current state.
+pub fn Mmu.gpio_pin_state(m: Mmu, pin: u32) -> GpioPinState {
+    m.gpio.pin_state(pin)
+}
+
+/// Number of GPIO pins modelled.
+pub fn Mmu.gpio_pin_count(m: Mmu) -> u32 {
+    m.gpio.pin_count()
+}
+
+/// Drains pending structured GPIO events into `out`.
+pub fn Mmu.drain_gpio_events(mut m: Mmu, mut out: Vec<GpioEvent>) -> u64 {
+    m.gpio.drain_events(mut out)
+}
+
+/// Number of pending structured GPIO events.
+pub fn Mmu.gpio_pending_events(m: Mmu) -> u64 {
+    m.gpio.pending_events()
+}
+
+// --- Tests ---
+
+test "mmu c3 dram read write" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    Mmu.write(mut m, 0x3fc8_0000u32, 4u32, 0xdead_beefu32)?
+    assert Mmu.read(mut m, 0x3fc8_0000u32, 4u32)? == 0xdead_beefu32
+    Mmu.write(mut m, 0x3fc8_0004u32, 1u32, 0x41u32)?
+    assert Mmu.read(mut m, 0x3fc8_0004u32, 1u32)? == 0x41u32
+}
+
+test "mmu c3 iram dram alias" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    // Write via DRAM view.
+    Mmu.write(mut m, 0x3fc8_0000u32, 4u32, 0xcafe_f00du32)?
+    // Read via IRAM view: same physical SRAM.
+    assert Mmu.read(mut m, 0x4038_0000u32, 4u32)? == 0xcafe_f00du32
+    // Write via IRAM view, read via DRAM view.
+    Mmu.write(mut m, 0x4038_0010u32, 4u32, 0x1234_5678u32)?
+    assert Mmu.read(mut m, 0x3fc8_0010u32, 4u32)? == 0x1234_5678u32
+}
+
+test "mmu c6 unified ram no alias" {
+    let p = ChipProfile.for_chip(Chip.C6)
+    let m = Mmu.new(p)
+    Mmu.write(mut m, 0x4080_0000u32, 4u32, 0xaabb_ccddu32)?
+    assert Mmu.read(mut m, 0x4080_0000u32, 4u32)? == 0xaabb_ccddu32
+    // C6 has no IRAM alias window; 0x4038_0000 is unmapped.
+    let r = try { Mmu.read(mut m, 0x4038_0000u32, 4u32)? }
+    assert r is .Err(AccessFault { kind: .Unmapped, .. })
+}
+
+test "mmu misaligned fault" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    let r = try { Mmu.read(mut m, 0x3fc8_0001u32, 4u32)? }
+    assert r is .Err(AccessFault { kind: .Misaligned, .. })
+    let r2 = try { Mmu.write(mut m, 0x3fc8_0002u32, 4u32, 0u32)? }
+    assert r2 is .Err(AccessFault { kind: .Misaligned, .. })
+}
+
+test "mmu unmapped fault" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    let r = try { Mmu.read(mut m, 0x1000_0000u32, 4u32)? }
+    assert r is .Err(AccessFault { kind: .Unmapped, .. })
+}
+
+test "mmu uart mmio" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    // STATUS read returns reset value.
+    assert Mmu.read(mut m, 0x6000_001cu32, 4u32)? == 0xe000_c000u32
+    // FIFO write emits low byte.
+    Mmu.write(mut m, 0x6000_0000u32, 4u32, 0x48u32)?
+    Mmu.write(mut m, 0x6000_0000u32, 4u32, 0x69u32)?
+    assert m.uart_pending() == 2u64
+    let out = Vec.new<u8>()
+    Mmu.drain_uart(mut m, mut out)
+    assert out.len() == 2u64
+    assert out[0] == 0x48u8
+    assert out[1] == 0x69u8
+}
+
+test "mmu gpio mmio" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    let gpio: u32 = 0x6000_4000u32
+    Mmu.write(mut m, gpio + GPIO_ENABLE_W1TS_OFFSET, 4u32, 0x4u32)?
+    Mmu.write(mut m, gpio + GPIO_OUT_W1TS_OFFSET, 4u32, 0x4u32)?
+    assert m.gpio_out() == 0x4u32
+    assert m.gpio_enable() == 0x4u32
+    assert Mmu.read(mut m, gpio + GPIO_OUT_OFFSET, 4u32)? == 0x4u32
+    Mmu.write(mut m, gpio + GPIO_OUT_W1TC_OFFSET, 4u32, 0x4u32)?
+    assert m.gpio_out() == 0u32
+}
+
+test "mmu gpio bad register faults" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    let r = try { Mmu.read(mut m, 0x6000_4000u32, 4u32)? } // offset 0 is not readable
+    assert r is .Err(AccessFault { kind: .BadRegister, .. })
+}
+
+test "mmu c6 gpio base" {
+    let p = ChipProfile.for_chip(Chip.C6)
+    let m = Mmu.new(p)
+    let gpio: u32 = 0x6009_1000u32
+    Mmu.write(mut m, gpio + GPIO_OUT_W1TS_OFFSET, 4u32, 0x4u32)?
+    assert m.gpio_out() == 0x4u32
+}
+
+test "mmu load_bytes and fetch" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    let code: [u8; 4] = [0x13u8, 0x00u8, 0x00u8, 0x00u8] // nop (addi x0, x0, 0)
+    Mmu.load_bytes(mut m, 0x4038_0000u32, code)?
+    // Fetch via IRAM.
+    assert Mmu.fetch32(mut m, 0x4038_0000u32)? == 0x0000_0013u32
+    // Same bytes visible via DRAM alias.
+    assert Mmu.read(mut m, 0x3fc8_0000u32, 4u32)? == 0x0000_0013u32
+}
+
+test "mmu ram bounds" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    // Last valid word.
+    let last: u32 = p.ram_base + p.ram_size.to_u32() - 4u32
+    Mmu.write(mut m, last, 4u32, 0xffffffffu32)?
+    assert Mmu.read(mut m, last, 4u32)? == 0xffffffffu32
+    // One past the end faults.
+    let r = try { Mmu.read(mut m, last + 4u32, 4u32)? }
+    assert r is .Err(AccessFault { kind: .Unmapped, .. })
+}
+
+test "mmu fetch32 permits 2-byte instruction alignment but data lw does not" {
+    let p = ChipProfile.for_chip(Chip.C3)
+    let m = Mmu.new(p)
+    let base: u32 = p.iram_base
+    // c.nop at base, followed by a 32-bit nop at base+2 (0x40380002).
+    let code: [u8; 6] = [0x01u8, 0x00u8, 0x13u8, 0x00u8, 0x00u8, 0x00u8]
+    Mmu.load_bytes(mut m, base, code)?
+    assert Mmu.fetch32(mut m, base + 2u32)? == 0x0000_0013u32
+    let data_read = try { Mmu.read(mut m, base + 2u32, 4u32)? }
+    assert data_read is .Err(AccessFault { kind: .Misaligned, .. })
+}

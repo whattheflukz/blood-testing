@@ -1,0 +1,170 @@
+namespace blood_esp32_web
+
+// Circuit solver tests: the example circuit, LED orientation, missing ground,
+// brightness/dimming, overcurrent, loops, and shorts.
+//
+// Reference numbers (3.3 V drive, 2.0 V LED forward drop, 20 mA rated):
+// - 220 ohm: I = 1300 mV / 220 = 5909 uA -> brightness 295 per-mille
+// - 1000 ohm: I = 1300 uA -> brightness 65 per-mille
+// - no resistor (1 ohm minimum): I = 1_300_000 uA -> overcurrent, clamped 1000
+
+priv fn drive_high(pin: u8) -> Map<u8, PinDrive> {
+    let d: Map<u8, PinDrive> = Map.new<u8, PinDrive>()
+    d.insert(pin, PinDrive.High)
+    d
+}
+
+test "example circuit lights the led" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_led_example()?
+    let result = evaluate_circuit(w, drive_high(2u8))
+    assert result.diagnostics.is_empty()
+    assert result.brightness_of(ex.led_id) == 295u64
+    assert result.brightness_of(ex.resistor_id) == 0u64
+    // no drive -> dark, still no diagnostics
+    let dark = evaluate_circuit(w, Map.new<u8, PinDrive>())
+    assert dark.brightness_of(ex.led_id) == 0u64
+    assert dark.diagnostics.is_empty()
+    // low drive sources no current in this model
+    let low: Map<u8, PinDrive> = Map.new<u8, PinDrive>()
+    low.insert(2u8, PinDrive.Low)
+    let low_result = evaluate_circuit(w, low)
+    assert low_result.brightness_of(ex.led_id) == 0u64
+    assert low_result.diagnostics.is_empty()
+}
+
+test "example circuit works on c6 too" {
+    let w = Workbench.new(Chip.C6)
+    let ex = w.load_led_example()?
+    let result = evaluate_circuit(w, drive_high(2u8))
+    assert result.diagnostics.is_empty()
+    assert result.brightness_of(ex.led_id) == 295u64
+}
+
+test "reverse led blocks current and is diagnosed" {
+    let w = Workbench.new(Chip.C3)
+    let r = w.add_part(PartKind.Resistor, Point { x: 420, y: 140 })
+    let led = w.add_part(PartKind.Led, Point { x: 580, y: 140 })
+    // GPIO2 -> R.A, R.B -> LED cathode (reversed), LED anode -> GND
+    w.add_wire(TerminalRef.Board(BoardPin.Gpio(2u8)), TerminalRef.Part { part_id: r, terminal: Terminal.A })?
+    w.add_wire(TerminalRef.Part { part_id: r, terminal: Terminal.B }, TerminalRef.Part { part_id: led, terminal: Terminal.Cathode })?
+    w.add_wire(TerminalRef.Part { part_id: led, terminal: Terminal.Anode }, TerminalRef.Board(BoardPin.Gnd))?
+    let result = evaluate_circuit(w, drive_high(2u8))
+    assert result.brightness_of(led) == 0u64
+    assert result.has_diag(CircuitDiag.ReverseLed { part_id: led })
+    assert !result.has_diag(CircuitDiag.MissingGround { pin: 2u8 })
+}
+
+test "missing ground is diagnosed" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_led_example()?
+    // remove the LED cathode -> GND wire (wire id 3 in the example)
+    assert w.remove_wire(3u64)
+    let result = evaluate_circuit(w, drive_high(2u8))
+    assert result.brightness_of(ex.led_id) == 0u64
+    assert result.has_diag(CircuitDiag.MissingGround { pin: 2u8 })
+    // a driven pin with nothing connected stays silent
+    let empty = Workbench.new(Chip.C3)
+    let silent = evaluate_circuit(empty, drive_high(2u8))
+    assert silent.diagnostics.is_empty()
+}
+
+test "brightness dims with series resistance" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_led_example()?
+    let b220 = evaluate_circuit(w, drive_high(2u8)).brightness_of(ex.led_id)
+    assert b220 == 295u64
+    assert w.set_resistance(ex.resistor_id, 1000u64)
+    let b1000 = evaluate_circuit(w, drive_high(2u8)).brightness_of(ex.led_id)
+    assert b1000 == 65u64
+    assert b1000 < b220
+    // larger resistance still dims further
+    assert w.set_resistance(ex.resistor_id, 10_000u64)
+    let b10k = evaluate_circuit(w, drive_high(2u8)).brightness_of(ex.led_id)
+    assert b10k < b1000
+    assert b10k > 0u64
+    // restore
+    assert w.set_resistance(ex.resistor_id, 220u64)
+    assert evaluate_circuit(w, drive_high(2u8)).brightness_of(ex.led_id) == b220
+}
+
+test "overcurrent without a resistor" {
+    let w = Workbench.new(Chip.C3)
+    let led = w.add_part(PartKind.Led, Point { x: 580, y: 140 })
+    // GPIO2 -> LED anode directly, cathode -> GND (no series resistor)
+    w.add_wire(TerminalRef.Board(BoardPin.Gpio(2u8)), TerminalRef.Part { part_id: led, terminal: Terminal.Anode })?
+    w.add_wire(TerminalRef.Part { part_id: led, terminal: Terminal.Cathode }, TerminalRef.Board(BoardPin.Gnd))?
+    let result = evaluate_circuit(w, drive_high(2u8))
+    assert result.brightness_of(led) == 1000u64
+    assert result.has_diag(CircuitDiag.Overcurrent { part_id: led, current_ua: 1_300_000u64 })
+}
+
+test "overcurrent with a too-small resistor" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_led_example()?
+    assert w.set_resistance(ex.resistor_id, 10u64)
+    let result = evaluate_circuit(w, drive_high(2u8))
+    // I = 1300 mV / 10 ohm = 130_000 uA > 20_000 uA rated
+    assert result.has_diag(CircuitDiag.Overcurrent { part_id: ex.led_id, current_ua: 130_000u64 })
+    assert result.brightness_of(ex.led_id) == 1000u64
+}
+
+test "invalid loop is diagnosed" {
+    let w = Workbench.new(Chip.C3)
+    let r1 = w.add_part(PartKind.Resistor, Point { x: 420, y: 140 })
+    let r2 = w.add_part(PartKind.Resistor, Point { x: 520, y: 140 })
+    let gpio2 = TerminalRef.Board(BoardPin.Gpio(2u8))
+    let r1a = TerminalRef.Part { part_id: r1, terminal: Terminal.A }
+    let r1b = TerminalRef.Part { part_id: r1, terminal: Terminal.B }
+    let r2a = TerminalRef.Part { part_id: r2, terminal: Terminal.A }
+    let r2b = TerminalRef.Part { part_id: r2, terminal: Terminal.B }
+    // GPIO2 -> R1.A; R1.B -> R2.A; R2.B -> R1.A (cycle), no GND anywhere
+    w.add_wire(gpio2, r1a)?
+    w.add_wire(r1b, r2a)?
+    w.add_wire(r2b, r1a)?
+    let result = evaluate_circuit(w, drive_high(2u8))
+    assert result.has_diag(CircuitDiag.InvalidLoop)
+    assert result.has_diag(CircuitDiag.MissingGround { pin: 2u8 })
+}
+
+test "shorted part is an invalid loop" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_led_example()?
+    // short the resistor by wiring its A terminal to its B terminal
+    w.add_wire(TerminalRef.Part { part_id: ex.resistor_id, terminal: Terminal.A }, TerminalRef.Part { part_id: ex.resistor_id, terminal: Terminal.B })?
+    let result = evaluate_circuit(w, drive_high(2u8))
+    assert result.has_diag(CircuitDiag.InvalidLoop)
+}
+
+test "direct gpio to gnd short is diagnosed" {
+    let w = Workbench.new(Chip.C3)
+    w.add_wire(TerminalRef.Board(BoardPin.Gpio(2u8)), TerminalRef.Board(BoardPin.Gnd))?
+    let result = evaluate_circuit(w, drive_high(2u8))
+    assert result.has_diag(CircuitDiag.ShortCircuit { pin: 2u8 })
+    // high-Z pin shorted to GND is not a fault
+    let quiet = evaluate_circuit(w, Map.new<u8, PinDrive>())
+    assert quiet.diagnostics.is_empty()
+}
+
+test "two series leds share current" {
+    let w = Workbench.new(Chip.C3)
+    let r = w.add_part(PartKind.Resistor, Point { x: 420, y: 140 })
+    let l1 = w.add_part(PartKind.Led, Point { x: 580, y: 140 })
+    let l2 = w.add_part(PartKind.Led, Point { x: 700, y: 140 })
+    let gpio2 = TerminalRef.Board(BoardPin.Gpio(2u8))
+    w.add_wire(gpio2, TerminalRef.Part { part_id: r, terminal: Terminal.A })?
+    w.add_wire(TerminalRef.Part { part_id: r, terminal: Terminal.B }, TerminalRef.Part { part_id: l1, terminal: Terminal.Anode })?
+    w.add_wire(TerminalRef.Part { part_id: l1, terminal: Terminal.Cathode }, TerminalRef.Part { part_id: l2, terminal: Terminal.Anode })?
+    w.add_wire(TerminalRef.Part { part_id: l2, terminal: Terminal.Cathode }, TerminalRef.Board(BoardPin.Gnd))?
+    let result = evaluate_circuit(w, drive_high(2u8))
+    assert result.diagnostics.is_empty()
+    // 3.3 V - 2x2.0 V is below the forward drop, so both stay dark
+    assert result.brightness_of(l1) == 0u64
+    assert result.brightness_of(l2) == 0u64
+}
+
+test "diag text renders" {
+    assert diag_text(CircuitDiag.MissingGround { pin: 2u8 }) == "GPIO2: no path to GND (missing ground)"
+    assert diag_text(CircuitDiag.ShortCircuit { pin: 5u8 }) == "GPIO5 is shorted directly to GND"
+    assert diag_text(CircuitDiag.InvalidLoop) == "invalid loop: parts/wires form a cycle"
+}

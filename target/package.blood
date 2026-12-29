@@ -1,0 +1,33 @@
+Package {
+    name: "blood_esp32_target"
+    version: "0.1.0"
+    entry: "blood_esp32_target.c3.main"
+    caps: []
+    ffi: Ffi { symbols: [
+        "blood_esp32_target_*",
+        "blood_esp32_rt_*",
+        "_data_load",
+        "_data_start",
+        "_data_end",
+        "_bss_start",
+        "_bss_end",
+        "_blood_runtime_magic",
+        "_blood_runtime_tx_mask",
+        "_heap_start",
+        "memcpy",
+        "memmove",
+        "memset",
+        "memcmp",
+        "strlen",
+        "__blood_trap_integer_overflow_id",
+        "_blood_abi_probe",
+        "_blood_phase3_install",
+        "_blood_phase3_illegal",
+        "_blood_phase3_read_mepc",
+        "_blood_phase3_write_mepc",
+        "_blood_phase3_read_mcause",
+        "_blood_phase3_read_mtval",
+        "_blood_phase3_read_mstatus",
+        "@indirect",
+    ] }
+}

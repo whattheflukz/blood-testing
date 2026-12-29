@@ -1,0 +1,229 @@
+namespace blood_esp32_web
+
+// Button topology, solver-isolation, real-firmware, and Wasm boundary tests.
+
+priv fn input_diag_text(result: ButtonInputResult) -> str {
+    std.text.join(result.diagnostics, "; ")
+}
+
+test "button input topology supports either orientation and transient levels" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_input_example()?
+    let released = evaluate_button_inputs(w)
+    assert released.diagnostics.is_empty()
+    assert released.levels.len() == 1u64
+    assert released.levels[0].part_id == ex.button_id
+    assert released.levels[0].pin == 4u8
+    assert released.levels[0].high
+
+    assert w.set_button_pressed(ex.button_id, true)
+    let pressed = evaluate_button_inputs(w)
+    assert pressed.levels.len() == 1u64
+    assert !pressed.levels[0].high
+    let .Some(button_part) = w.find_part(ex.button_id) else { assert false }
+    assert button_part.pressed
+
+    let reversed = Workbench.new(Chip.C3)
+    let id = reversed.add_part(PartKind.Button, Point { x: 500, y: 300 })
+    reversed.add_wire(TerminalRef.Board(BoardPin.Gpio(4u8)), TerminalRef.Part { part_id: id, terminal: Terminal.B })?
+    reversed.add_wire(TerminalRef.Part { part_id: id, terminal: Terminal.A }, TerminalRef.Board(BoardPin.Gnd))?
+    let reversed_result = evaluate_button_inputs(reversed)
+    assert reversed_result.diagnostics.is_empty()
+    assert reversed_result.levels.len() == 1u64
+    assert reversed_result.levels[0].high
+}
+
+test "button input rejects incomplete indirect and extra GPIO topologies" {
+    let unconnected = Workbench.new(Chip.C3)
+    let _ = unconnected.add_part(PartKind.Button, Point { x: 500, y: 300 })
+    let missing = evaluate_button_inputs(unconnected)
+    assert missing.levels.is_empty()
+    assert input_diag_text(missing).contains("exactly one wire on A and one on B")
+
+    let indirect = Workbench.new(Chip.C3)
+    let resistor = indirect.add_part(PartKind.Resistor, Point { x: 420, y: 300 })
+    let button = indirect.add_part(PartKind.Button, Point { x: 580, y: 300 })
+    indirect.add_wire(TerminalRef.Board(BoardPin.Gpio(4u8)), TerminalRef.Part { part_id: resistor, terminal: Terminal.A })?
+    indirect.add_wire(TerminalRef.Part { part_id: resistor, terminal: Terminal.B }, TerminalRef.Part { part_id: button, terminal: Terminal.A })?
+    indirect.add_wire(TerminalRef.Part { part_id: button, terminal: Terminal.B }, TerminalRef.Board(BoardPin.Gnd))?
+    let indirect_result = evaluate_button_inputs(indirect)
+    assert indirect_result.levels.is_empty()
+    assert input_diag_text(indirect_result).contains("unsupported topology")
+
+    let extra = Workbench.new(Chip.C3)
+    let _ = extra.load_input_example()?
+    extra.add_wire(TerminalRef.Board(BoardPin.Gpio(4u8)), TerminalRef.Board(BoardPin.Gnd))?
+    let extra_result = evaluate_button_inputs(extra)
+    assert extra_result.levels.is_empty()
+    assert input_diag_text(extra_result).contains("non-button or indirect connection")
+}
+
+test "multiple buttons on one GPIO conflict and disable all button overrides" {
+    let w = Workbench.new(Chip.C3)
+    let first = w.add_part(PartKind.Button, Point { x: 450, y: 300 })
+    let second = w.add_part(PartKind.Button, Point { x: 600, y: 300 })
+    for id in [first, second] {
+        w.add_wire(TerminalRef.Board(BoardPin.Gpio(4u8)), TerminalRef.Part { part_id: id, terminal: Terminal.A })?
+        w.add_wire(TerminalRef.Part { part_id: id, terminal: Terminal.B }, TerminalRef.Board(BoardPin.Gnd))?
+    }
+    let result = evaluate_button_inputs(w)
+    assert result.levels.is_empty()
+    assert input_diag_text(result).contains("multiple buttons conflict")
+}
+
+test "button wires and high input levels never enter the LED current solver" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_input_example()?
+    let drives: Map<u8, PinDrive> = Map.new<u8, PinDrive>()
+    drives.insert(4u8, PinDrive.High)
+    let input_only = evaluate_circuit(w, drives)
+    assert input_only.diagnostics.is_empty()
+    assert input_only.brightness_of(ex.led_id) == 0u64
+
+    drives.insert(2u8, PinDrive.High)
+    let both = evaluate_circuit(w, drives)
+    assert both.diagnostics.is_empty()
+    assert both.brightness_of(ex.led_id) == 295u64
+}
+
+test "button containing diagram export fails explicitly" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_input_example()?
+    let result = export_diagram(w)
+    assert result.is_err()
+    assert result.err() == .Some(DiagramError.UnsupportedExportPart { part_id: ex.button_id })
+}
+
+test "sim button press release serial and reset use real input firmware" {
+    provide { std.sys.Host } {
+        for chip in [Chip.C3, Chip.C6] {
+            let dir = if chip is .C3 { "c3" } else { "c6" }
+            let data = load_input_elf(dir)?
+            let sim = Sim.new(chip)
+            let ex = sim.workbench.load_input_example()?
+            assert sim.set_button_pressed(ex.button_id, true)
+            assert sim.load_firmware(data.view_of()) // load releases momentary state
+            let initial = sim.snapshot(Point { x: 0, y: 0 })
+            assert !initial.parts[2].pressed
+            assert initial.pins[4].input_level == .Some(true)
+            assert step_until_uart_len(mut sim, 13u64, 500u64)
+            assert step_until_drive(mut sim, PinDrive.Low, 100u64, 100u64)
+            let before = sim.snapshot(Point { x: 0, y: 0 })
+            assert before.parts[1].brightness == 0u64
+
+            assert sim.set_button_pressed(ex.button_id, true)
+            let pressed = sim.snapshot(Point { x: 0, y: 0 })
+            assert pressed.parts[2].pressed
+            assert pressed.pins[4].input_level == .Some(false)
+            assert pressed.parts[1].brightness == before.parts[1].brightness
+            assert pressed.pins[2].drive == before.pins[2].drive
+
+            assert step_until_drive(mut sim, PinDrive.High, 100u64, 100u64)
+            let lit = sim.snapshot(Point { x: 0, y: 0 })
+            assert lit.parts[1].brightness == 295u64
+            assert lit.parts[2].pressed
+
+            let old_uart_len = sim.uart.len()
+            assert sim.inject_uart_rx([0x5au8])
+            assert sim.uart.len() == old_uart_len // no JavaScript/host local echo
+            assert step_until_uart_len(mut sim, old_uart_len + 1u64, 500u64)
+            assert sim.uart[old_uart_len] == 0x5au8
+
+            let binary_start = sim.uart.len()
+            assert sim.inject_uart_rx([0x00u8, 0x41u8, 0x80u8, 0xffu8])
+            let binary_immediate = sim.snapshot(Point { x: 0, y: 0 })
+            assert binary_immediate.uart_bytes.len() == binary_start
+            assert binary_immediate.uart.contains("PHASE3 INPUT")
+            assert step_until_uart_len(mut sim, binary_start + 4u64, 500u64)
+            let binary = sim.snapshot(Point { x: 0, y: 0 })
+            assert binary.uart_bytes.len() == binary_start + 4u64
+            assert binary.uart_bytes[binary_start] == 0x00u8
+            assert binary.uart_bytes[binary_start + 1u64] == 0x41u8
+            assert binary.uart_bytes[binary_start + 2u64] == 0x80u8
+            assert binary.uart_bytes[binary_start + 3u64] == 0xffu8
+            assert binary.uart.contains("PHASE3 INPUT")
+            assert !binary.uart.contains("not valid utf-8")
+
+            assert sim.set_button_pressed(ex.button_id, false)
+            let released = sim.snapshot(Point { x: 0, y: 0 })
+            assert !released.parts[2].pressed
+            assert released.pins[4].input_level == .Some(true)
+            assert released.parts[1].brightness == 295u64 // changes only after a step
+            assert step_until_drive(mut sim, PinDrive.Low, 100u64, 100u64)
+            assert sim.snapshot(Point { x: 0, y: 0 }).parts[1].brightness == 0u64
+
+            assert sim.set_button_pressed(ex.button_id, true)
+            assert sim.inject_uart_rx([0x58u8])
+            assert sim.reset()
+            let reset = sim.snapshot(Point { x: 0, y: 0 })
+            assert !reset.parts[2].pressed
+            assert reset.pins[4].input_level == .Some(true)
+            assert sim.uart_rx_count() == 0u32
+            assert sim.host_inputs.len() == 0u64
+            assert sim.uart_text() == ""
+        }
+    }
+}
+
+test "input API errors persist across snapshots and resolved topology clears" {
+    provide { std.sys.Host } {
+        let data = load_input_elf("c3")?
+        let sim = Sim.new(Chip.C3)
+        let _ = sim.workbench.load_input_example()?
+        assert sim.load_firmware(data.view_of())
+        let full = Vec.filled<u8>(128u64, 0x41u8)
+        assert sim.inject_uart_rx(full.view_of())
+        assert !sim.inject_uart_rx([0x42u8])
+        let first = sim.snapshot(Point { x: 0, y: 0 })
+        let second = sim.snapshot(Point { x: 0, y: 0 })
+        assert std.text.join(first.diagnostics, "; ").contains("FIFO full")
+        assert std.text.join(second.diagnostics, "; ").contains("FIFO full")
+        assert sim.inject_uart_rx([])
+        let cleared = sim.snapshot(Point { x: 0, y: 0 })
+        assert !std.text.join(cleared.diagnostics, "; ").contains("FIFO full")
+
+        assert sim.workbench.remove_wire(4u64)
+        let broken = sim.snapshot(Point { x: 0, y: 0 })
+        assert std.text.join(broken.diagnostics, "; ").contains("exactly one wire on A and one on B")
+        let _ = sim.workbench.add_wire(
+            TerminalRef.Board(BoardPin.Gpio(4u8)),
+            TerminalRef.Part { part_id: 3u64, terminal: Terminal.A },
+        )?
+        let fixed = sim.snapshot(Point { x: 0, y: 0 })
+        assert !std.text.join(fixed.diagnostics, "; ").contains("exactly one wire on A and one on B")
+    }
+}
+
+test "button wasm exports validate ids and reject diagram export" {
+    let slug = std.bytes.of_str("esp32-c3")
+    let h = wb_new(slug.view_of())
+    assert h != 0u64
+    assert wb_load_input_example(0u64) == -1
+    assert wb_load_input_demo(0u64, [0x00u8]) == -1
+    assert wb_set_button_pressed(0u64, 3u64, 1u64) == -1
+    assert wb_set_selected_button_pressed(0u64, 1u64) == -1
+    assert wb_hit_button(0u64, 500i64, 340i64) == -1
+    assert wb_load_input_example(h) == 0
+    assert wb_hit_button(h, 500i64, 340i64) == 3
+    assert wb_hit_button(h, 710i64, 140i64) == 0
+    assert wb_set_button_pressed(h, 999u64, 1u64) == 0
+    assert wb_set_selected_button_pressed(h, 1u64) == 1
+    assert wb_set_selected_button_pressed(h, 0u64) == 1
+    assert wb_select(h, 2u64) == 0
+    assert wb_set_selected_button_pressed(h, 1u64) == 0
+    assert wb_select(h, 3u64) == 0
+    assert wb_set_button_pressed(h, 3u64, 1u64) == 1
+    let empty = Vec.filled<u8>(0u64, 0u8)
+    assert wb_export_diagram(h, mut empty.items.slice_mut(0u64, 0u64)) == -2
+
+    let buf = Vec.filled<u8>(1_000_000u64, 0u8)
+    let needed = wb_snapshot_json(h, 0i64, 0i64, mut buf.items.slice_mut(0u64, 0u64))
+    assert needed < 0
+    let size = (0i64 - needed).to_u64()
+    let written = wb_snapshot_json(h, 0i64, 0i64, mut buf.items.slice_mut(0u64, size))
+    assert written == needed * -1
+    let json = std.text.from_utf8_slice(buf.view_of()[0..size])?
+    assert json.contains("not supported by this export subset")
+    assert json.contains("\"pressed\":true")
+    assert wb_free(h) == 1
+}

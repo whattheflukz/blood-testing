@@ -1,0 +1,35 @@
+namespace blood_esp32_target.c3
+
+/// ESP32-C3 entry point (RV32IMC).
+/// The builder's _blood_reset stub establishes SP from _stack_top and enters
+/// this function with a return trampoline. Reset copies .data from its LMA,
+/// zeroes .bss, and verifies the runtime state words before the app starts.
+/// The emulator's SP/ra initialization remains a fallback for legacy raw ELFs.
+pub fn main() -> u8 {
+    provide { std.Unsafe, blood_esp32_target.runtime.LinkerSymbols } {
+        let runtime_address = blood_esp32_target.runtime.reset(blood_esp32_target.chip.Chip.C3.uart_tx_fifo_mask())
+        blood_esp32_target.runtime.keepalive(runtime_address)
+        blood_esp32_target.app.run(blood_esp32_target.chip.Chip.C3)
+        0u8
+    }
+}
+
+namespace blood_esp32_target.c6
+
+/// ESP32-C6 entry point (RV32IMAC). Reset and export rooting match C3.
+///
+/// Blood only lets the package.blood `entry` root (here: c3.main) open
+/// `provide { std.Unsafe }` directly. `@export` also grants that right,
+/// so c6.main carries it; the builder always links the internal
+/// Blood-mangled symbol (`blood$...c6.main$<hash>`), never the C-ABI
+/// wrapper, and strips the wrapper + `@llvm.used` from the IR before
+/// compiling so no host-runtime symbols leak into the firmware.
+@export("blood_esp32_target_c6_main")
+pub fn main() -> u8 {
+    provide { std.Unsafe, blood_esp32_target.runtime.LinkerSymbols } {
+        let runtime_address = blood_esp32_target.runtime.reset(blood_esp32_target.chip.Chip.C6.uart_tx_fifo_mask())
+        blood_esp32_target.runtime.keepalive(runtime_address)
+        blood_esp32_target.app.run(blood_esp32_target.chip.Chip.C6)
+        0u8
+    }
+}

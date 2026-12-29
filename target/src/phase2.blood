@@ -1,0 +1,190 @@
+namespace blood_esp32_target.phase2
+
+// Firmware-only Phase 2 acceptance fixtures. These entries are selected
+// explicitly with builder --entry; the default blinky entries never reference
+// them. All test algorithms and expected values are Blood.
+
+/// Indirect calls through the actual linked C trampolines, not direct Blood
+/// calls to the implementations.
+pub extern service CRuntime {
+    @c_symbol("memcpy")
+    fn memcpy_addr() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>, std.ffi.Ptr<u8>, u32) -> std.ffi.MutPtr<u8>>;
+    @indirect fn memcpy_call(fp: u64, dst: std.ffi.MutPtr<u8>, src: std.ffi.Ptr<u8>, n: u32) -> std.ffi.MutPtr<u8>;
+
+    @c_symbol("memmove")
+    fn memmove_addr() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>, std.ffi.Ptr<u8>, u32) -> std.ffi.MutPtr<u8>>;
+    @indirect fn memmove_call(fp: u64, dst: std.ffi.MutPtr<u8>, src: std.ffi.Ptr<u8>, n: u32) -> std.ffi.MutPtr<u8>;
+
+    @c_symbol("memset")
+    fn memset_addr() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>, i32, u32) -> std.ffi.MutPtr<u8>>;
+    @indirect fn memset_call(fp: u64, dst: std.ffi.MutPtr<u8>, value: i32, n: u32) -> std.ffi.MutPtr<u8>;
+
+    @c_symbol("memcmp")
+    fn memcmp_addr() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<u8>, u32) -> i32>;
+    @indirect fn memcmp_call(fp: u64, lhs: std.ffi.Ptr<u8>, rhs: std.ffi.Ptr<u8>, n: u32) -> i32;
+
+    @c_symbol("strlen")
+    fn strlen_addr() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> u32>;
+    @indirect fn strlen_call(fp: u64, src: std.ffi.Ptr<u8>) -> u32;
+
+    @c_symbol("_blood_abi_probe")
+    fn abi_probe_addr() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) -> u32>;
+    @indirect fn abi_probe_call(fp: u64, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32,
+        a5: u32, a6: u32, a7: u32, a8: u32, a9: u32) -> u32;
+
+    @c_symbol("__blood_trap_integer_overflow_id")
+    fn trap_addr() -> std.ffi.CFn<fn(i32, i32)>;
+    @indirect fn trap_call(fp: u64, fn_id: i32, expr_id: i32);
+}
+
+priv fn read8(addr: u32) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(addr.to_u64()).read()
+}
+
+priv fn write8(addr: u32, value: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(addr.to_u64()).write(value)
+}
+
+priv fn mut_ptr(addr: u32) -> std.ffi.MutPtr<u8> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(addr.to_u64())
+}
+
+priv fn const_ptr(addr: u32) -> std.ffi.Ptr<u8> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(addr.to_u64())
+}
+
+@overflow(wrap)
+priv fn run_tests(chip: blood_esp32_target.chip.Chip) -> u8
+    needs { std.Unsafe, blood_esp32_target.runtime.LinkerSymbols, CRuntime }
+{
+    // Reset must have copied the initialized word and cleared then installed
+    // the BSS word. The host poisons both before stepping this firmware.
+    if blood_esp32_target.runtime.LinkerSymbols.runtime_magic().read() != blood_esp32_target.runtime.RUNTIME_MAGIC {
+        return 10u8
+    }
+    if blood_esp32_target.runtime.LinkerSymbols.runtime_tx_mask().read() != chip.uart_tx_fifo_mask() {
+        return 11u8
+    }
+
+    let base = blood_esp32_target.runtime.LinkerSymbols.heap_start().raw().to_u32()
+    let memcpy_fp = std.ffi.CFn.raw(CRuntime.memcpy_addr())
+    let memmove_fp = std.ffi.CFn.raw(CRuntime.memmove_addr())
+    let memset_fp = std.ffi.CFn.raw(CRuntime.memset_addr())
+    let memcmp_fp = std.ffi.CFn.raw(CRuntime.memcmp_addr())
+    let strlen_fp = std.ffi.CFn.raw(CRuntime.strlen_addr())
+
+    // Zero-length operations return the original pointer without accessing it.
+    if CRuntime.memcpy_call(memcpy_fp, mut_ptr(base), const_ptr(base), 0u32).raw().to_u32() != base { return 20u8 }
+    if CRuntime.memmove_call(memmove_fp, mut_ptr(base), const_ptr(base), 0u32).raw().to_u32() != base { return 21u8 }
+    if CRuntime.memset_call(memset_fp, mut_ptr(base), 0i32, 0u32).raw().to_u32() != base { return 22u8 }
+    if CRuntime.memcmp_call(memcmp_fp, const_ptr(base), const_ptr(base), 0u32) != 0i32 { return 23u8 }
+
+    if CRuntime.memset_call(memset_fp, mut_ptr(base), 0xa5i32, 32u32).raw().to_u32() != base { return 24u8 }
+    for i in 0..32u32 {
+        if read8(base + i) != 0xa5u8 { return 25u8 }
+    }
+
+    let src = base + 0x40u32
+    let dst = base + 0x80u32
+    for i in 0..16u32 { write8(src + i, i.to_u8()) }
+    if CRuntime.memcpy_call(memcpy_fp, mut_ptr(dst), const_ptr(src), 16u32).raw().to_u32() != dst { return 26u8 }
+    for i in 0..16u32 {
+        if read8(dst + i) != i.to_u8() || read8(src + i) != i.to_u8() { return 27u8 }
+    }
+
+    // Overlap in both directions, checked against the original byte index.
+    let overlap = base + 0x100u32
+    for i in 0..32u32 { write8(overlap + i, i.to_u8()) }
+    if CRuntime.memmove_call(memmove_fp, mut_ptr(overlap + 4u32), const_ptr(overlap), 24u32).raw().to_u32() != overlap + 4u32 { return 28u8 }
+    for i in 0..24u32 {
+        if read8(overlap + 4u32 + i) != i.to_u8() { return 29u8 }
+    }
+    if CRuntime.memmove_call(memmove_fp, mut_ptr(overlap), const_ptr(overlap + 4u32), 24u32).raw().to_u32() != overlap { return 30u8 }
+    for i in 0..24u32 {
+        if read8(overlap + i) != i.to_u8() { return 31u8 }
+    }
+
+    if CRuntime.memcmp_call(memcmp_fp, const_ptr(src), const_ptr(dst), 16u32) != 0i32 { return 32u8 }
+    write8(dst + 7u32, 8u8)
+    if CRuntime.memcmp_call(memcmp_fp, const_ptr(src), const_ptr(dst), 16u32) != -1i32 { return 33u8 }
+    if CRuntime.memcmp_call(memcmp_fp, const_ptr(dst), const_ptr(src), 16u32) != 1i32 { return 34u8 }
+
+    let text = base + 0x180u32
+    write8(text, 65u8)
+    write8(text + 1u32, 66u8)
+    write8(text + 2u32, 67u8)
+    write8(text + 3u32, 0u8)
+    write8(text + 4u32, 88u8)
+    if CRuntime.strlen_call(strlen_fp, const_ptr(text)) != 3u32 { return 35u8 }
+    write8(text, 0u8)
+    if CRuntime.strlen_call(strlen_fp, const_ptr(text)) != 0u32 { return 36u8 }
+
+    // Ten scalar arguments: a0..a7 in registers and a8/a9 on the RV32 stack.
+    let abi_fp = std.ffi.CFn.raw(CRuntime.abi_probe_addr())
+    if CRuntime.abi_probe_call(abi_fp, 1u32, 2u32, 3u32, 4u32, 5u32,
+        6u32, 7u32, 8u32, 9u32, 10u32) != 385u32 { return 37u8 }
+
+    let uart = blood_esp32_target.hal.uart.Uart0.new(
+        chip.uart0_base(),
+        chip.uart_rx_fifo_mask(),
+        chip.uart_tx_fifo_mask(),
+    )
+    let message: [u8; 10] = b"PHASE2 OK\n"
+    uart.write_bytes(message[0..])
+    42u8
+}
+
+priv fn run_trap() needs { std.Unsafe, CRuntime } {
+    let fp = std.ffi.CFn.raw(CRuntime.trap_addr())
+    CRuntime.trap_call(fp, 0x1234i32, 0x5678i32)
+}
+
+@export("blood_esp32_target_phase2_c3_main")
+pub fn c3_main() -> u8 {
+    provide { std.Unsafe } {
+        provide { blood_esp32_target.runtime.LinkerSymbols } {
+            let runtime_address = blood_esp32_target.runtime.reset(blood_esp32_target.chip.Chip.C3.uart_tx_fifo_mask())
+            blood_esp32_target.runtime.keepalive(runtime_address)
+            provide { CRuntime } { run_tests(blood_esp32_target.chip.Chip.C3) }
+        }
+    }
+}
+
+@export("blood_esp32_target_phase2_c6_main")
+pub fn c6_main() -> u8 {
+    provide { std.Unsafe } {
+        provide { blood_esp32_target.runtime.LinkerSymbols } {
+            let runtime_address = blood_esp32_target.runtime.reset(blood_esp32_target.chip.Chip.C6.uart_tx_fifo_mask())
+            blood_esp32_target.runtime.keepalive(runtime_address)
+            provide { CRuntime } { run_tests(blood_esp32_target.chip.Chip.C6) }
+        }
+    }
+}
+
+@export("blood_esp32_target_phase2_c3_trap")
+pub fn c3_trap() -> u8 {
+    provide { std.Unsafe } {
+        provide { blood_esp32_target.runtime.LinkerSymbols } {
+            let runtime_address = blood_esp32_target.runtime.reset(blood_esp32_target.chip.Chip.C3.uart_tx_fifo_mask())
+            blood_esp32_target.runtime.keepalive(runtime_address)
+            provide { CRuntime } {
+                run_trap()
+                0u8
+            }
+        }
+    }
+}
+
+@export("blood_esp32_target_phase2_c6_trap")
+pub fn c6_trap() -> u8 {
+    provide { std.Unsafe } {
+        provide { blood_esp32_target.runtime.LinkerSymbols } {
+            let runtime_address = blood_esp32_target.runtime.reset(blood_esp32_target.chip.Chip.C6.uart_tx_fifo_mask())
+            blood_esp32_target.runtime.keepalive(runtime_address)
+            provide { CRuntime } {
+                run_trap()
+                0u8
+            }
+        }
+    }
+}

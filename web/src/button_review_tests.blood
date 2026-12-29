@@ -1,0 +1,167 @@
+namespace blood_esp32_web
+
+// Regressions for independent review findings: source aggregation, atomic
+// load/reset failure, and global wire scanning with suppression scoped per GPIO.
+
+test "button sources remain pressed until the last source releases" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_input_example()?
+    let id = ex.button_id
+    assert w.set_button_source(id, 101u64, true)
+    assert w.set_button_source(id, 202u64, true)
+    assert w.set_button_source(id, 101u64, true) // duplicate source is idempotent
+    let .Some(part) = w.find_part(id) else { assert false }
+    assert part.pressed
+
+    assert w.set_button_source(id, 101u64, false)
+    let .Some(still_pressed) = w.find_part(id) else { assert false }
+    assert still_pressed.pressed
+    let levels = evaluate_button_inputs(w)
+    assert levels.levels.len() == 1u64
+    assert !levels.levels[0].high
+
+    assert w.set_button_source(id, 101u64, false) // idempotent release
+    let .Some(still_pressed_again) = w.find_part(id) else { assert false }
+    assert still_pressed_again.pressed
+    assert w.set_button_source(id, 202u64, false)
+    let .Some(released) = w.find_part(id) else { assert false }
+    assert !released.pressed
+    let released_levels = evaluate_button_inputs(w)
+    assert released_levels.levels[0].high
+
+    assert w.set_button_source(id, 303u64, true)
+    assert w.set_button_source(id, 404u64, true)
+    w.release_buttons()
+    let .Some(reset) = w.find_part(id) else { assert false }
+    assert !reset.pressed
+    assert w.button_sources.len() == 0u64
+}
+
+test "failed load and reset preserve press ownership and retry state" {
+    provide { std.sys.Host } {
+        let data = load_input_elf("c3")?
+        let sim = Sim.new(Chip.C3)
+        let ex = sim.workbench.load_input_example()?
+        let id = ex.button_id
+        assert sim.load_firmware(data.view_of())
+        assert sim.set_button_source(id, 111u64, true)
+        assert sim.set_button_source(id, 222u64, true)
+        let firmware_len = sim.firmware.len()
+
+        assert !sim.load_firmware([0x00u8])
+        let .Some(after_failed_load) = sim.workbench.find_part(id) else { assert false }
+        assert after_failed_load.pressed
+        let .Some(sources) = sim.workbench.button_sources.lookup(id) else { assert false }
+        assert sources.len() == 2u64
+        assert sim.firmware.len() == firmware_len
+
+        // One source can still be released after the failed operation; the
+        // other remains effective until it is released too.
+        assert sim.set_button_source(id, 111u64, false)
+        let .Some(after_one_release) = sim.workbench.find_part(id) else { assert false }
+        assert after_one_release.pressed
+        assert sim.set_button_source(id, 222u64, false)
+        let .Some(after_both_release) = sim.workbench.find_part(id) else { assert false }
+        assert !after_both_release.pressed
+
+        // Corrupt the saved image to force reset failure. Reset must restore
+        // the bytes for retry and leave a new press owned and releaseable.
+        assert sim.set_button_source(id, 333u64, true)
+        sim.firmware[0] = 0u8
+        assert !sim.reset()
+        assert sim.firmware.len() == firmware_len
+        assert sim.firmware[0] == 0u8
+        let .Some(after_failed_reset) = sim.workbench.find_part(id) else { assert false }
+        assert after_failed_reset.pressed
+
+        sim.firmware[0] = 0x7fu8
+        assert sim.reset()
+        let .Some(after_successful_retry) = sim.workbench.find_part(id) else { assert false }
+        assert !after_successful_retry.pressed
+        assert sim.workbench.button_sources.len() == 0u64
+        assert sim.last_error == ""
+    }
+}
+
+test "valid plus invalid button on shared GPIO disables every override" {
+    let w = Workbench.new(Chip.C3)
+    let valid = w.add_part(PartKind.Button, Point { x: 450, y: 300 })
+    let invalid = w.add_part(PartKind.Button, Point { x: 600, y: 300 })
+    w.add_wire(TerminalRef.Board(BoardPin.Gpio(4u8)), TerminalRef.Part { part_id: valid, terminal: Terminal.A })?
+    w.add_wire(TerminalRef.Part { part_id: valid, terminal: Terminal.B }, TerminalRef.Board(BoardPin.Gnd))?
+    // The second Button shares GPIO4 but has no ground connection on B.
+    w.add_wire(TerminalRef.Board(BoardPin.Gpio(4u8)), TerminalRef.Part { part_id: invalid, terminal: Terminal.A })?
+
+    let result = evaluate_button_inputs(w)
+    assert result.levels.is_empty()
+    let diagnostics = input_diag_text(result)
+    assert diagnostics.contains("invalid button #${invalid} disables all button overrides")
+}
+
+test "invalid button on another GPIO does not suppress the valid GPIO override" {
+    let w = Workbench.new(Chip.C3)
+    let valid = w.add_part(PartKind.Button, Point { x: 450, y: 300 })
+    let invalid = w.add_part(PartKind.Button, Point { x: 600, y: 300 })
+    w.add_wire(TerminalRef.Board(BoardPin.Gpio(4u8)), TerminalRef.Part { part_id: valid, terminal: Terminal.A })?
+    w.add_wire(TerminalRef.Part { part_id: valid, terminal: Terminal.B }, TerminalRef.Board(BoardPin.Gnd))?
+    // GPIO5 is independently invalid: only A is connected and B has no GND.
+    w.add_wire(TerminalRef.Board(BoardPin.Gpio(5u8)), TerminalRef.Part { part_id: invalid, terminal: Terminal.A })?
+
+    let result = evaluate_button_inputs(w)
+    assert result.levels.len() == 1u64
+    assert result.levels[0].pin == 4u8
+    assert result.levels[0].high
+    let diagnostics = input_diag_text(result)
+    assert diagnostics.contains("invalid button #${invalid} disables all button overrides")
+}
+
+test "combined input demo load is atomic and preserves independent channels" {
+    provide { std.sys.Host } {
+        let data = load_input_elf("c3")?
+        let sim = Sim.new(Chip.C3)
+        let ex = sim.workbench.load_input_example()?
+        let id = ex.button_id
+        assert sim.load_firmware(data.view_of())
+        assert sim.set_button_source(id, 111u64, true)
+        assert sim.set_button_source(id, 222u64, true)
+        sim.running = true
+        sim.instructions_per_frame = 123u64
+        sim.diagram_error = "diagram sentinel"
+        let old_parts = sim.workbench.parts.len()
+        let old_wires = sim.workbench.wires.len()
+        let old_firmware_len = sim.firmware.len()
+        let old_instructions = sim.run_state().instructions
+
+        assert !sim.load_input_demo([0x00u8])
+        assert sim.running
+        assert sim.instructions_per_frame == 123u64
+        assert sim.diagram_error == "diagram sentinel"
+        assert sim.workbench.parts.len() == old_parts
+        assert sim.workbench.wires.len() == old_wires
+        assert sim.firmware.len() == old_firmware_len
+        assert sim.run_state().instructions == old_instructions
+        assert sim.last_error == "ELF load failed"
+        let .Some(pressed) = sim.workbench.find_part(id) else { assert false }
+        assert pressed.pressed
+        let .Some(sources) = sim.workbench.button_sources.lookup(id) else { assert false }
+        assert sources.len() == 2u64
+        assert sim.set_button_source(id, 111u64, false)
+        let .Some(still_pressed) = sim.workbench.find_part(id) else { assert false }
+        assert still_pressed.pressed
+        assert sim.set_button_source(id, 222u64, false)
+
+        // Successful commit replaces both scene and machine, preserves the
+        // budget/diagram channel, and starts paused with no momentary sources.
+        let _ = sim.workbench.load_led_example()?
+        assert sim.workbench.parts.len() == 2u64
+        assert sim.load_input_demo(data.view_of())
+        assert !sim.running
+        assert sim.instructions_per_frame == 123u64
+        assert sim.diagram_error == "diagram sentinel"
+        assert sim.workbench.parts.len() == 3u64
+        assert sim.workbench.wires.len() == 5u64
+        assert sim.workbench.button_sources.len() == 0u64
+        assert sim.last_error == ""
+        assert sim.step_budget(100u64) > 0u64
+    }
+}

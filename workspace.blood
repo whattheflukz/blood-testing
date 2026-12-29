@@ -1,0 +1,3 @@
+Workspace {
+    members: ["builder", "core", "emulator", "target", "web"]
+}

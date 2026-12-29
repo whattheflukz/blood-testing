@@ -1,0 +1,116 @@
+namespace blood_esp32_builder
+
+// Real Phase 3 synchronous-trap firmware acceptance. The firmware validates
+// its recorded trap frame; these host checks independently inspect the final
+// architectural CSR state after the handler resumes through mret.
+
+struct Phase3TrapResult {
+    clean: bool,
+    code: u8,
+    instructions: u64,
+    uart: Vec<u8>,
+    cause: u32,
+    mepc: u32,
+    mtval: u32,
+    mtvec: u32,
+    mstatus: u32,
+}
+
+priv fn execute_phase3_trap(chip: blood_esp32_core.Chip, elf_path: str, max_instructions: u64) -> Phase3TrapResult
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, blood_esp32_core.ElfError, blood_esp32_core.AccessFault, blood_esp32_core.CpuError }
+{
+    let data = std.sys.Fs.read(elf_path)?
+    let profile = blood_esp32_core.ChipProfile.for_chip(chip)
+    let machine = blood_esp32_core.Machine.new(profile, 0u32)
+    let _ = machine.load_elf_and_reset(data.view_of())?
+    let clean: bool = false
+    let exit_code: u8 = 0u8
+    let i: u64 = 0u64
+    while i < max_instructions {
+        if machine.is_halted() {
+            clean = true
+            exit_code = (machine.reg(10u32) & 0xffu32).to_u8()
+            break
+        }
+        let outcome = machine.step_once()?
+        if outcome.status is .Halted { exit_code: code } {
+            clean = true
+            exit_code = code
+            break
+        }
+        i = i + 1u64
+    }
+    let csrs = machine.csrs()
+    Phase3TrapResult {
+        clean: clean,
+        code: exit_code,
+        instructions: machine.instructions_executed(),
+        uart: machine.take_uart_out(),
+        cause: csrs.read(blood_esp32_core.CSR_MCAUSE) ?? 0xffff_ffffu32,
+        mepc: csrs.read(blood_esp32_core.CSR_MEPC) ?? 0xffff_ffffu32,
+        mtval: csrs.read(blood_esp32_core.CSR_MTVAL) ?? 0xffff_ffffu32,
+        mtvec: csrs.read(blood_esp32_core.CSR_MTVEC) ?? 0xffff_ffffu32,
+        mstatus: csrs.read(blood_esp32_core.CSR_MSTATUS) ?? 0xffff_ffffu32,
+    }
+}
+
+test "phase3 illegal instruction handler resumes through mret matrix" {
+    provide { std.sys.Host } {
+        for chip in [blood_esp32_builder.chip.Chip.C3, blood_esp32_builder.chip.Chip.C6] {
+            for opt in ["0", "1"] {
+                let out = "/tmp/blood-esp32-phase3-acceptance/trap-${chip.name()}-o$opt"
+                let entry = "blood_esp32_target.phase3.${chip.name()}_main"
+                let cfg = fixture_config(chip, opt, entry, out)?
+                assert build(cfg)? == 0u8
+                let elf = "$out/firmware.elf"
+                assert_artifact(elf)?
+                if opt == "1" {
+                    assert_shipped_elf_fresh(chip, "trap", elf)?
+                }
+                let defined = run_nm(elf, "--defined-only")?
+                // Blood's symbol length limit truncates the final "y"; the
+                // distinct non-leaf canary activation must remain present.
+                assert defined.contains(".phase3.trap_register_canar")
+                for symbol in [
+                    "_blood_phase3_install",
+                    "_blood_phase3_illegal",
+                    "_blood_phase3_handler",
+                    "_blood_phase3_read_mepc",
+                    "_blood_phase3_write_mepc",
+                    "_blood_phase3_read_mcause",
+                    "_blood_phase3_read_mtval",
+                    "_blood_phase3_read_mstatus",
+                ] {
+                    assert symbol_count(defined, symbol) == 1u64
+                }
+                let illegal = symbol_address(elf, "_blood_phase3_illegal")?
+                let handler = symbol_address(elf, "_blood_phase3_handler")?
+                let result = execute_phase3_trap(core_chip(chip), elf, 500_000u64)?
+                assert result.clean
+                assert result.code == 42u8
+                assert result.instructions > 0u64 && result.instructions < 500_000u64
+                assert bytes_equal(result.uart, "PHASE3 OK\n")
+                assert result.cause == 2u32
+                assert result.mepc == illegal + 4u32
+                assert result.mtval == 0xffff_ffffu32
+                assert result.mtvec == handler
+                assert result.mstatus & blood_esp32_core.MSTATUS_MPP_M == blood_esp32_core.MSTATUS_MPP_M
+                assert result.mstatus & blood_esp32_core.MSTATUS_MIE == 0u32
+            }
+        }
+    }
+}
+
+test "phase3 glue is absent from input and default firmware" {
+    provide { std.sys.Host } {
+        for entry in ["blood_esp32_target.phase3.c3_input", ""] {
+            let suffix = if entry.is_empty() { "default" } else { "input" }
+            let out = "/tmp/blood-esp32-phase3-acceptance/no-glue-$suffix"
+            let cfg = fixture_config(blood_esp32_builder.chip.Chip.C3, "1", entry, out)?
+            assert build(cfg)? == 0u8
+            let defined = run_nm("$out/firmware.elf", "--defined-only")?
+            assert !defined.contains("_blood_phase3_")
+        }
+    }
+}

@@ -1,0 +1,396 @@
+namespace blood_esp32_web
+
+// --- Wasm export layer ---
+//
+// Thin @export wrapper around Sim + Workbench for the browser shell. State
+// lives in std.hot behind an opaque u64 handle (no mutable globals). All
+// functions are non-generic and never fail: errors are returned as negative
+// or non-zero codes and recorded in the Sim (surfaced via snapshot
+// diagnostics).
+//
+// JS calling conventions (blood 0.0.26, wasm32-unknown-unknown cdylib):
+// - [u8] params are (ptr, len) pairs; pass (0, 0) for empty.
+// - u64/i64 params and returns are BigInt in JS; i32 returns are numbers.
+// - Strings cross as UTF-8 bytes in caller-allocated buffers (blood_alloc).
+// - `wb_snapshot_json` returns the byte count written, or the negated needed
+//   size when `out` is too small (call once with (0,0) to size the buffer).
+//
+// Return code conventions:
+// - handle-taking functions: -1 = invalid/expired handle
+// - ref/kind string params: -2 = malformed string
+// - wire operations: -3 = validation failure (see snapshot diagnostics)
+// - wb_load_firmware / wb_reset: 0 ok, 2 load/reset failure, -1 bad handle
+
+priv fn bytes_to_str(data: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_slice(data) catch {
+        _ => return .None
+    }
+    .Some(text.clone())
+}
+
+@export("wb_new")
+pub fn wb_new(chip: [u8]) -> u64 {
+    let .Some(slug) = bytes_to_str(chip) else { return 0u64 }
+    let .Some(c) = chip_from_slug(slug) else { return 0u64 }
+    let sim = Sim.new(c)
+    let r = std.hot.try_box_new(move sim)
+    r.ok() ?? 0u64
+}
+
+@export("wb_free")
+pub fn wb_free(h: u64) -> i32 {
+    if std.hot.try_box_drop<Sim>(h) { 1 } else { 0 }
+}
+
+@export("wb_load_firmware")
+pub fn wb_load_firmware(h: u64, data: [u8]) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s => s.load_firmware(data) })
+    let .Some(ok) = r else { return -1 }
+    if ok { 0 } else { 2 }
+}
+
+/// Executes up to `budget` instructions. Returns instructions executed, or
+/// -1 for an invalid handle. Step errors are recorded in the Sim.
+@export("wb_step")
+pub fn wb_step(h: u64, budget: u64) -> i64 {
+    let r = std.hot.try_with_box_mut<Sim, u64>(h, { s => s.step_budget(budget) })
+    let .Some(n) = r else { return -1 }
+    n.to_i64()
+}
+
+/// Plain Blood implementation shared by the Wasm export and native tests.
+pub fn snapshot_json_handle(h: u64, cursor_x: i64, cursor_y: i64, mut out: [u8]) -> i64 {
+    let r = std.hot.try_with_box_mut<Sim, str>(h, { s =>
+        snapshot_to_json(s.snapshot(Point { x: cursor_x, y: cursor_y }))
+    })
+    let .Some(json) = r else { return -1 }
+    let bytes = std.bytes.of_str(json)
+    let n = bytes.len()
+    if out.len() < n {
+        return 0 - n.to_i64()
+    }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_i64()
+}
+
+/// Writes the current render snapshot JSON into `out`. Returns bytes written,
+/// the negated needed size when `out` is too small, or -1 for a bad handle.
+@export("wb_snapshot_json")
+pub fn wb_snapshot_json(h: u64, cursor_x: i64, cursor_y: i64, mut out: [u8]) -> i64 {
+    snapshot_json_handle(h, cursor_x, cursor_y, mut out)
+}
+
+@export("wb_add_part")
+pub fn wb_add_part(h: u64, kind: [u8], x: i64, y: i64) -> i64 {
+    let .Some(slug) = bytes_to_str(kind) else { return -2 }
+    let .Some(k) = kind_from_slug(slug) else { return -2 }
+    let r = std.hot.try_with_box_mut<Sim, u64>(h, { s => s.workbench.add_part(k, Point { x, y }) })
+    let .Some(id) = r else { return -1 }
+    id.to_i64()
+}
+
+@export("wb_move_part")
+pub fn wb_move_part(h: u64, id: u64, x: i64, y: i64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s => s.workbench.move_part(id, Point { x, y }) })
+    let .Some(ok) = r else { return -1 }
+    if ok { 1 } else { 0 }
+}
+
+@export("wb_remove_part")
+pub fn wb_remove_part(h: u64, id: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s => s.workbench.remove_part(id) })
+    let .Some(ok) = r else { return -1 }
+    if ok { 1 } else { 0 }
+}
+
+@export("wb_set_resistance")
+pub fn wb_set_resistance(h: u64, id: u64, ohms: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s => s.workbench.set_resistance(id, ohms) })
+    let .Some(ok) = r else { return -1 }
+    if ok { 1 } else { 0 }
+}
+
+/// Selects a part (id 0 clears the selection).
+@export("wb_select")
+pub fn wb_select(h: u64, id: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        s.workbench.select(if id == 0u64 { .None } else { .Some(id) })
+        true
+    })
+    if r == .Some(true) { 0 } else { -1 }
+}
+
+@export("wb_begin_wire")
+pub fn wb_begin_wire(h: u64, from_ref: [u8]) -> i32 {
+    let .Some(text) = bytes_to_str(from_ref) else { return -2 }
+    let .Some(t) = parse_terminal_ref(text) else { return -2 }
+    let r = std.hot.try_with_box_mut<Sim, i32>(h, { s =>
+        let res = try s.workbench.begin_wire(t)
+        if res.is_ok() { 0 } else { -3 }
+    })
+    let .Some(code) = r else { return -1 }
+    code
+}
+
+/// Completes the pending wire. Returns the new wire id, -3 on validation
+/// failure, -2 on a malformed ref, -1 on a bad handle.
+@export("wb_complete_wire")
+pub fn wb_complete_wire(h: u64, to_ref: [u8]) -> i64 {
+    let .Some(text) = bytes_to_str(to_ref) else { return -2 }
+    let .Some(t) = parse_terminal_ref(text) else { return -2 }
+    let r = std.hot.try_with_box_mut<Sim, i64>(h, { s =>
+        let res = try s.workbench.complete_wire(t)
+        match res.ok() {
+            .Some(id) => id.to_i64(),
+            .None => -3,
+        }
+    })
+    let .Some(code) = r else { return -1 }
+    code
+}
+
+@export("wb_cancel_wire")
+pub fn wb_cancel_wire(h: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        s.workbench.cancel_wire()
+        true
+    })
+    if r == .Some(true) { 0 } else { -1 }
+}
+
+@export("wb_load_led_example")
+pub fn wb_load_led_example(h: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        let res = try s.workbench.load_led_example()
+        res.is_ok()
+    })
+    if r == .Some(true) { 0 } else { -1 }
+}
+
+@export("wb_load_input_example")
+pub fn wb_load_input_example(h: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        let res = try s.workbench.load_input_example()
+        res.is_ok()
+    })
+    if r == .Some(true) { 0 } else { -1 }
+}
+
+/// Transactional input-scene + firmware load. Returns 0 only when both commit,
+/// 2 when either fails without changing the current scene/machine, -1 bad handle.
+@export("wb_load_input_demo")
+pub fn wb_load_input_demo(h: u64, data: [u8]) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s => s.load_input_demo(data) })
+    let .Some(ok) = r else { return -1 }
+    if ok { 0 } else { 2 }
+}
+
+/// Sets transient momentary button state. Returns 1 on success, 0 for an
+/// unknown/non-button id, and -1 for a bad handle. Electrical input levels
+/// are derived by Blood during the next input synchronization.
+@export("wb_set_button_pressed")
+pub fn wb_set_button_pressed(h: u64, id: u64, pressed: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        s.set_button_pressed(id, pressed != 0u64)
+    })
+    let .Some(ok) = r else { return -1 }
+    if ok { 1 } else { 0 }
+}
+
+/// Source-aware variant: independent pointer/key ids aggregate in Blood until
+/// the last source releases. Source ids are opaque event identity, not levels.
+@export("wb_set_button_source")
+pub fn wb_set_button_source(h: u64, id: u64, source: u64, pressed: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        s.set_button_source(id, source, pressed != 0u64)
+    })
+    let .Some(ok) = r else { return -1 }
+    if ok { 1 } else { 0 }
+}
+
+/// Keyboard-friendly variant that resolves the current selection in Blood.
+/// Returns 0 without changing diagnostics when the selection is not a button.
+@export("wb_set_selected_button_pressed")
+pub fn wb_set_selected_button_pressed(h: u64, pressed: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        let selected = s.workbench.selected_button_id()
+        if selected is .Some(id) {
+            s.set_button_pressed(id, pressed != 0u64)
+        } else {
+            false
+        }
+    })
+    let .Some(ok) = r else { return -1 }
+    if ok { 1 } else { 0 }
+}
+
+/// Source-aware keyboard variant resolving the current selection in Blood.
+@export("wb_set_selected_button_source")
+pub fn wb_set_selected_button_source(h: u64, source: u64, pressed: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        let selected = s.workbench.selected_button_id()
+        if selected is .Some(id) {
+            s.set_button_source(id, source, pressed != 0u64)
+        } else {
+            false
+        }
+    })
+    let .Some(ok) = r else { return -1 }
+    if ok { 1 } else { 0 }
+}
+
+/// Reloads the last firmware and clears outputs; keeps the wiring.
+@export("wb_reset")
+pub fn wb_reset(h: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s => s.reset() })
+    let .Some(ok) = r else { return -1 }
+    if ok { 0 } else { 2 }
+}
+
+/// Sets the run/pause flag reflected in the snapshot run state (0/1).
+@export("wb_set_running")
+pub fn wb_set_running(h: u64, running: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        if s.failure is .Some(_) {
+            s.running = false
+        } else {
+            s.running = running != 0u64
+        }
+        true
+    })
+    if r == .Some(true) { 0 } else { -1 }
+}
+
+/// Sets the per-frame instruction budget used by the shell's animation loop.
+@export("wb_set_budget")
+pub fn wb_set_budget(h: u64, instructions: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        s.instructions_per_frame = instructions
+        true
+    })
+    if r == .Some(true) { 0 } else { -1 }
+}
+
+/// Injects a direct host GPIO fallback level. Returns 1 on success, 0 for an
+/// invalid pin or missing machine, and -1 for a bad handle.
+@export("wb_set_gpio_input")
+pub fn wb_set_gpio_input(h: u64, pin: u64, high: u64) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+        s.set_gpio_input(pin, high != 0u64)
+    })
+    let .Some(ok) = r else { return -1 }
+    if ok { 1 } else { 0 }
+}
+
+/// Injects an entire UART RX buffer. Returns 0 on success, 2 on overflow or a
+/// missing machine, and -1 for a bad handle. TX console text is unchanged.
+@export("wb_uart_rx")
+pub fn wb_uart_rx(h: u64, data: [u8]) -> i32 {
+    let r = std.hot.try_with_box_mut<Sim, bool>(h, { s => s.inject_uart_rx(data) })
+    let .Some(ok) = r else { return -1 }
+    if ok { 0 } else { 2 }
+}
+
+/// Hit-tests a part body at canvas point (x, y). Returns the part id,
+/// 0 when no part is hit, -1 for a bad handle. Hit-testing stays in Blood.
+@export("wb_hit_part")
+pub fn wb_hit_part(h: u64, x: i64, y: i64) -> i64 {
+    let r = std.hot.try_with_box<Sim, u64>(h, { s =>
+        s.workbench.hit_test_part(Point { x, y }) ?? 0u64
+    })
+    let .Some(id) = r else { return -1 }
+    id.to_i64()
+}
+
+/// Hit-tests only button bodies, keeping pointer routing decisions in Blood.
+@export("wb_hit_button")
+pub fn wb_hit_button(h: u64, x: i64, y: i64) -> i64 {
+    let r = std.hot.try_with_box<Sim, u64>(h, { s =>
+        s.workbench.hit_test_button(Point { x, y }) ?? 0u64
+    })
+    let .Some(id) = r else { return -1 }
+    id.to_i64()
+}
+
+/// Hit-tests a terminal (part terminal or board pin) at canvas point (x, y)
+/// and writes its ref string into `out`. Returns: >0 = bytes written,
+/// 0 = no terminal at that point, -1 = bad handle, <= -2 = buffer too small
+/// (needed size = -ret - 1; call once with (0, 0) to size the buffer).
+@export("wb_hit_terminal")
+pub fn wb_hit_terminal(h: u64, x: i64, y: i64, mut out: [u8]) -> i64 {
+    let r = std.hot.try_with_box<Sim, str>(h, { s =>
+        let hit = s.workbench.hit_test_terminal(Point { x, y })
+        if hit is .Some(t) { terminal_ref_id(t) } else { "" }
+    })
+    let .Some(ref) = r else { return -1 }
+    let bytes = std.bytes.of_str(ref)
+    let n = bytes.len()
+    if n == 0u64 {
+        return 0
+    }
+    if out.len() < n {
+        return 0 - n.to_i64() - 1
+    }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_i64()
+}
+
+/// Imports a diagram.json subset document, replacing the workbench scene on
+/// success. Returns 0 on success, -1 on a bad handle, -2 when the document is
+/// rejected (reason recorded in Sim.diagram_error, surfaced via snapshot
+/// diagnostics). The current workbench is never corrupted by a failed import.
+@export("wb_import_diagram")
+pub fn wb_import_diagram(h: u64, data: [u8]) -> i64 {
+    let r = std.hot.try_with_box_mut<Sim, i64>(h, { s =>
+        match import_diagram(s.workbench, data) {
+            .Ok(new_wb) => {
+                s.workbench = new_wb
+                s.diagram_error = ""
+                0
+            }
+            .Err(e) => {
+                s.diagram_error = diagram_error_text(e)
+                -2
+            }
+        }
+    })
+    let .Some(code) = r else { return -1 }
+    code
+}
+
+/// Exports the current workbench as a canonical diagram.json subset document.
+/// Returns bytes written, the negated needed size when `out` is too small
+/// (call once with (0, 0) to size the buffer), -2 for an unsupported scene
+/// (reason recorded in Sim.diagram_error), or -1 for a bad handle.
+@export("wb_export_diagram")
+pub fn wb_export_diagram(h: u64, mut out: [u8]) -> i64 {
+    let r = std.hot.try_with_box_mut<Sim, Result<str, DiagramError>>(h, { s =>
+        let result = export_diagram(s.workbench)
+        if result.is_ok() { s.diagram_error = "" }
+        result
+    })
+    let .Some(result) = r else { return -1 }
+    let json = match result {
+        .Ok(text) => text,
+        .Err(e) => {
+            let _ = std.hot.try_with_box_mut<Sim, bool>(h, { s =>
+                s.diagram_error = diagram_error_text(e)
+                true
+            })
+            return -2
+        }
+    }
+    let bytes = std.bytes.of_str(json)
+    let n = bytes.len()
+    if out.len() < n {
+        return 0 - n.to_i64()
+    }
+    for i in 0..n {
+        out[i] = bytes[i]
+    }
+    n.to_i64()
+}

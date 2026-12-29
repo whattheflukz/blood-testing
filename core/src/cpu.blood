@@ -1,0 +1,871 @@
+namespace blood_esp32_core
+
+/// CPU execution errors.
+@derive(Copy, Show)
+pub enum CpuError {
+    IllegalInstruction { pc: u32, insn: u32 },
+    /// Atomic instruction executed on a chip without the A extension (C3).
+    AtomicOnC3 { pc: u32, insn: u32 },
+    /// Exact ECALL/EBREAK encodings encountered during execution.
+    SystemCall { pc: u32, insn: u32 },
+    /// Trap state was recorded, but the synchronous vector is outside RAM.
+    TrapVector { pc: u32 },
+    /// A second exception occurred before MRET; nested traps are not modelled.
+    NestedTrap { pc: u32 },
+    /// Initial read of an AMO read-modify-write failed. RISC-V reports these
+    /// as store/AMO faults (causes 6/7), not ordinary load faults (4/5).
+    AtomicAccessFault { addr: u32, kind: FaultKind },
+}
+
+/// Result of a single instruction step.
+@derive(Copy, Show)
+pub enum StepResult {
+    Continue,
+    Halted { exit_code: u8 },
+}
+
+/// RISC-V RV32 CPU state.
+pub struct Cpu {
+    regs: [u32; 32],
+    pc: u32,
+    /// LR/SC reservation state (single-hart model).
+    reservation_valid: bool,
+    reservation_addr: u32,
+    /// Machine CSR file (counters plus synchronous M-mode trap state).
+    csrs: CsrFile,
+    /// Only machine privilege is implemented in this subset.
+    privilege: u32,
+    /// True between synchronous trap entry and MRET; nested traps are fatal.
+    in_trap: bool,
+}
+
+pub fn Cpu.new(entry: u32, stack_top: u32) -> Cpu {
+    let regs: [u32; 32] = [0u32; 32]
+    regs[2] = stack_top // sp
+    regs[1] = 0xffff_ffffu32 // ra: halt sentinel
+    Cpu {
+        regs,
+        pc: entry,
+        reservation_valid: false,
+        reservation_addr: 0u32,
+        csrs: CsrFile.new(),
+        privilege: 3u32,
+        in_trap: false,
+    }
+}
+
+/// Register read (x0 always reads as zero).
+priv fn Cpu.r(cpu: Cpu, idx: u32) -> u32 {
+    if idx == 0u32 { 0u32 } else { cpu.regs[idx] }
+}
+
+/// Register write (x0 ignores writes).
+priv fn Cpu.set_r(mut cpu: Cpu, idx: u32, value: u32) {
+    if idx != 0u32 { cpu.regs[idx] = value }
+}
+
+/// Current pc.
+pub fn Cpu.pc(cpu: Cpu) -> u32 {
+    cpu.pc
+}
+
+/// Register value for inspection/tests.
+pub fn Cpu.reg(cpu: Cpu, idx: u32) -> u32 {
+    cpu.r(idx)
+}
+
+/// Sets a register (for tests).
+pub fn Cpu.set_reg(mut cpu: Cpu, idx: u32, value: u32) {
+    cpu.set_r(idx, value)
+}
+
+/// CSR file access (for tests/inspection).
+pub fn Cpu.csrs(cpu: Cpu) -> CsrFile {
+    cpu.csrs
+}
+
+/// True while executing a synchronous handler before MRET.
+pub fn Cpu.in_trap(cpu: Cpu) -> bool {
+    cpu.in_trap
+}
+
+// --- Opcode constants ---
+
+priv const OP_LUI: u32 = 0x37u32
+priv const OP_AUIPC: u32 = 0x17u32
+priv const OP_JAL: u32 = 0x6fu32
+priv const OP_JALR: u32 = 0x67u32
+priv const OP_BRANCH: u32 = 0x63u32
+priv const OP_LOAD: u32 = 0x03u32
+priv const OP_STORE: u32 = 0x23u32
+priv const OP_OP_IMM: u32 = 0x13u32
+priv const OP_OP: u32 = 0x33u32
+priv const OP_MISC_MEM: u32 = 0x0fu32
+priv const OP_SYSTEM: u32 = 0x73u32
+priv const OP_ATOMIC: u32 = 0x2fu32
+
+// --- Main step ---
+
+/// Executes one instruction. Returns the step result.
+/// `profile` gates ISA extensions (A on C3 is rejected).
+///
+/// On successful completion, `CsrFile.tick` advances the CSR counters. If the
+/// instruction explicitly wrote `mcycle`/`mcycleh` or `minstret`/`minstreth`,
+/// that counter's increment is skipped for this tick (the written value takes
+/// precedence, matching Spike's `wide_counter_csr_t::bump`); the other counter
+/// still advances. A CSR read within the instruction observes the prior count.
+pub fn Cpu.step(mut cpu: Cpu, mut mmu: Mmu, profile: ChipProfile) -> StepResult
+    fails { AccessFault, CpuError }
+{
+    let pc: u32 = cpu.pc
+    let parcel: u32 = mmu.fetch16(pc) catch {
+        AccessFault { addr, kind, .. } => {
+            let cause: u32 = if kind is .Misaligned { 0u32 } else { 1u32 }
+            return cpu.enter_trap(profile, pc, cause, addr)?
+        }
+    }
+    let insn: u32 = parcel
+    if parcel & 0x3u32 == 0x3u32 {
+        insn = mmu.fetch32(pc) catch {
+            AccessFault { addr, kind, .. } => {
+                let cause: u32 = if kind is .Misaligned { 0u32 } else { 1u32 }
+                return cpu.enter_trap(profile, pc, cause, addr)?
+            }
+        }
+    }
+    let next: u32 = exec_current(mut cpu, mut mmu, profile, pc, parcel, insn) catch {
+        AccessFault { addr, kind, is_write, .. } => {
+            let cause: u32 = if kind is .Misaligned {
+                if is_write { 6u32 } else { 4u32 }
+            } else {
+                if is_write { 7u32 } else { 5u32 }
+            }
+            return cpu.enter_trap(profile, pc, cause, addr)?
+        }
+        CpuError.IllegalInstruction { pc: fault_pc, insn: fault_insn } => {
+            return cpu.enter_trap(profile, fault_pc, 2u32, fault_insn)?
+        }
+        CpuError.AtomicOnC3 { pc: fault_pc, insn: fault_insn } => {
+            return cpu.enter_trap(profile, fault_pc, 2u32, fault_insn)?
+        }
+        CpuError.AtomicAccessFault { addr, kind } => {
+            let cause: u32 = if kind is .Misaligned { 6u32 } else { 7u32 }
+            return cpu.enter_trap(profile, pc, cause, addr)?
+        }
+        CpuError.SystemCall { pc: fault_pc, insn: fault_insn } => {
+            let cause: u32 = if fault_insn == 0x0000_0073u32 { 11u32 } else { 3u32 }
+            let tval: u32 = if cause == 3u32 { fault_pc } else { 0u32 }
+            return cpu.enter_trap(profile, fault_pc, cause, tval)?
+        }
+        _ => ?,
+    }
+    cpu.pc = next
+    cpu.regs[0] = 0u32
+    cpu.csrs.tick()
+    .Continue
+}
+
+/// Executes an already-fetched parcel, preserving fetch versus data-fault
+/// context for the outer trap boundary.
+priv fn exec_current(mut cpu: Cpu, mut mmu: Mmu, profile: ChipProfile, pc: u32, parcel: u32, insn: u32) -> u32
+    fails { AccessFault, CpuError }
+{
+    if parcel & 0x3u32 != 0x3u32 {
+        exec_compressed(mut cpu, mut mmu, profile, pc, parcel)?
+    } else {
+        exec_32(mut cpu, mut mmu, profile, pc, insn)?
+    }
+}
+
+/// Records a synchronous exception and enters its vector. Invalid vectors and
+/// nested traps are explicit fatal host errors outside this M-mode subset.
+/// The faulting instruction does not tick CSR counters or retire.
+priv fn Cpu.enter_trap(mut cpu: Cpu, profile: ChipProfile, pc: u32, cause: u32, tval: u32) -> StepResult
+    fails { CpuError }
+{
+    if cpu.in_trap { fail .NestedTrap { pc } }
+    let vector: u32 = cpu.csrs.trap_entry(pc, cause, tval, cpu.privilege)
+    cpu.in_trap = true
+    if profile.physical_range(vector, 2u64) is .None {
+        fail .TrapVector { pc: vector }
+    }
+    cpu.pc = vector
+    cpu.regs[0] = 0u32
+    .Continue
+}
+
+// --- 32-bit instruction dispatch ---
+
+priv fn exec_32(mut cpu: Cpu, mut mmu: Mmu, profile: ChipProfile, pc: u32, insn: u32) -> u32
+    fails { AccessFault, CpuError }
+{
+    let opcode: u32 = f_opcode(insn)
+    match opcode {
+        OP_LUI => {
+            cpu.set_r(f_rd(insn), imm_u(insn))
+            pc.wrapping_add(4u32)
+        }
+        OP_AUIPC => {
+            cpu.set_r(f_rd(insn), pc.wrapping_add(imm_u(insn)))
+            pc.wrapping_add(4u32)
+        }
+        OP_JAL => {
+            let rd: u32 = f_rd(insn)
+            let offset: u32 = imm_j(insn)
+            cpu.set_r(rd, pc.wrapping_add(4u32))
+            pc.wrapping_add(offset)
+        }
+        OP_JALR => {
+            if f_funct3(insn) != 0u32 {
+                fail .IllegalInstruction { pc, insn }
+            }
+            let rd: u32 = f_rd(insn)
+            let rs1: u32 = f_rs1(insn)
+            let offset: u32 = imm_i(insn)
+            let target: u32 = cpu.r(rs1).wrapping_add(offset) & ~1u32
+            cpu.set_r(rd, pc.wrapping_add(4u32))
+            target
+        }
+        OP_BRANCH => exec_branch(mut cpu, pc, insn)?,
+        OP_LOAD => exec_load(mut cpu, mut mmu, pc, insn)?,
+        OP_STORE => exec_store(mut cpu, mut mmu, pc, insn)?,
+        OP_OP_IMM => exec_op_imm(mut cpu, pc, insn)?,
+        OP_OP => exec_op(mut cpu, mut mmu, profile, pc, insn)?,
+        OP_MISC_MEM => {
+            // FENCE / FENCE.I: no-op in this single-hart emulator.
+            pc.wrapping_add(4u32)
+        }
+        OP_SYSTEM => {
+            let funct3: u32 = f_funct3(insn)
+            if funct3 == 0u32 {
+                match insn {
+                    0x0000_0073u32 => fail .SystemCall { pc, insn }, // ECALL
+                    0x0010_0073u32 => fail .SystemCall { pc, insn }, // EBREAK
+                    0x3020_0073u32 => { // MRET
+                        if cpu.privilege != 3u32 { fail .IllegalInstruction { pc, insn } }
+                        let (next, privilege) = cpu.csrs.mret()
+                        cpu.privilege = privilege
+                        cpu.in_trap = false
+                        next
+                    }
+                    _ => fail .IllegalInstruction { pc, insn }, // WFI/reserved SYSTEM
+                }
+            } else {
+                exec_csr(mut cpu, pc, insn, funct3)?
+            }
+        }
+        OP_ATOMIC => {
+            if !profile.has_atomic {
+                fail .AtomicOnC3 { pc, insn }
+            }
+            exec_atomic(mut cpu, mut mmu, pc, insn)?
+        }
+        _ => fail .IllegalInstruction { pc, insn },
+    }
+}
+
+// --- Branches ---
+
+priv fn exec_branch(mut cpu: Cpu, pc: u32, insn: u32) -> u32 fails { CpuError } {
+    let funct3: u32 = f_funct3(insn)
+    let rs1: u32 = cpu.r(f_rs1(insn))
+    let rs2: u32 = cpu.r(f_rs2(insn))
+    let offset: u32 = imm_b(insn)
+    let taken: bool = match funct3 {
+        0u32 => rs1 == rs2, // BEQ
+        1u32 => rs1 != rs2, // BNE
+        4u32 => rs1.to_i32() < rs2.to_i32(), // BLT
+        5u32 => rs1.to_i32() >= rs2.to_i32(), // BGE
+        6u32 => rs1 < rs2, // BLTU
+        7u32 => rs1 >= rs2, // BGEU
+        _ => fail .IllegalInstruction { pc, insn },
+    }
+    if taken { pc.wrapping_add(offset) } else { pc.wrapping_add(4u32) }
+}
+
+// --- Loads ---
+
+priv fn exec_load(mut cpu: Cpu, mut mmu: Mmu, pc: u32, insn: u32) -> u32
+    fails { AccessFault, CpuError }
+{
+    let funct3: u32 = f_funct3(insn)
+    let rd: u32 = f_rd(insn)
+    let rs1: u32 = f_rs1(insn)
+    let addr: u32 = cpu.r(rs1).wrapping_add(imm_i(insn))
+    let value: u32 = match funct3 {
+        0u32 => sext(mmu.read(addr, 1u32)?, 8u32), // LB
+        1u32 => sext(mmu.read(addr, 2u32)?, 16u32), // LH
+        2u32 => mmu.read(addr, 4u32)?, // LW
+        4u32 => mmu.read(addr, 1u32)?, // LBU
+        5u32 => mmu.read(addr, 2u32)?, // LHU
+        _ => fail .IllegalInstruction { pc, insn },
+    }
+    cpu.set_r(rd, value)
+    pc.wrapping_add(4u32)
+}
+
+// --- Stores ---
+
+priv fn exec_store(mut cpu: Cpu, mut mmu: Mmu, pc: u32, insn: u32) -> u32
+    fails { AccessFault, CpuError }
+{
+    let funct3: u32 = f_funct3(insn)
+    let rs1: u32 = f_rs1(insn)
+    let rs2: u32 = f_rs2(insn)
+    let addr: u32 = cpu.r(rs1).wrapping_add(imm_s(insn))
+    let value: u32 = cpu.r(rs2)
+    match funct3 {
+        0u32 => mmu.write( addr, 1u32, value)?, // SB
+        1u32 => mmu.write( addr, 2u32, value)?, // SH
+        2u32 => mmu.write( addr, 4u32, value)?, // SW
+        _ => fail .IllegalInstruction { pc, insn },
+    }
+    // Any store clears the LR/SC reservation (single-hart conservative model).
+    cpu.reservation_valid = false
+    pc.wrapping_add(4u32)
+}
+
+// --- OP-IMM (immediate ALU) ---
+
+priv fn exec_op_imm(mut cpu: Cpu, pc: u32, insn: u32) -> u32 fails { CpuError } {
+    let funct3: u32 = f_funct3(insn)
+    let rd: u32 = f_rd(insn)
+    let rs1: u32 = f_rs1(insn)
+    let a: u32 = cpu.r(rs1)
+    let result: u32 = match funct3 {
+        0u32 => a.wrapping_add(imm_i(insn)), // ADDI
+        2u32 => if a.to_i32() < imm_i(insn).to_i32() { 1u32 } else { 0u32 }, // SLTI
+        3u32 => if a < imm_i(insn) { 1u32 } else { 0u32 }, // SLTIU
+        4u32 => a ^ imm_i(insn), // XORI
+        6u32 => a | imm_i(insn), // ORI
+        7u32 => a & imm_i(insn), // ANDI
+        1u32 => {
+            // SLLI
+            if f_funct7(insn) != 0u32 { fail .IllegalInstruction { pc, insn } }
+            a << f_shamt(insn)
+        }
+        5u32 => {
+            let funct7: u32 = f_funct7(insn)
+            let shamt: u32 = f_shamt(insn)
+            if funct7 == 0u32 {
+                a >> shamt // SRLI
+            } else if funct7 == 0x20u32 {
+                (a.to_i32() >> shamt.to_i32()).to_u32() // SRAI
+            } else {
+                fail .IllegalInstruction { pc, insn }
+            }
+        }
+        _ => fail .IllegalInstruction { pc, insn },
+    }
+    cpu.set_r(rd, result)
+    pc.wrapping_add(4u32)
+}
+
+// --- OP (register-register ALU + M extension) ---
+
+priv fn exec_op(mut cpu: Cpu, mut mmu: Mmu, profile: ChipProfile, pc: u32, insn: u32) -> u32
+    fails { CpuError }
+{
+    let funct3: u32 = f_funct3(insn)
+    let funct7: u32 = f_funct7(insn)
+    let rd: u32 = f_rd(insn)
+    let rs1: u32 = f_rs1(insn)
+    let rs2: u32 = f_rs2(insn)
+    let a: u32 = cpu.r(rs1)
+    let b: u32 = cpu.r(rs2)
+    if funct7 == 0x01u32 {
+        // M extension.
+        let result: u32 = exec_m(pc, insn, funct3, a, b)?
+        cpu.set_r(rd, result)
+        return pc.wrapping_add(4u32)
+    }
+    let result: u32 = match (funct7, funct3) {
+        (0x00u32, 0u32) => a.wrapping_add(b), // ADD
+        (0x20u32, 0u32) => a.wrapping_sub(b), // SUB
+        (0x00u32, 1u32) => a << (b & 0x1fu32), // SLL
+        (0x00u32, 2u32) => if a.to_i32() < b.to_i32() { 1u32 } else { 0u32 }, // SLT
+        (0x00u32, 3u32) => if a < b { 1u32 } else { 0u32 }, // SLTU
+        (0x00u32, 4u32) => a ^ b, // XOR
+        (0x00u32, 5u32) => a >> (b & 0x1fu32), // SRL
+        (0x20u32, 5u32) => (a.to_i32() >> (b & 0x1fu32).to_i32()).to_u32(), // SRA
+        (0x00u32, 6u32) => a | b, // OR
+        (0x00u32, 7u32) => a & b, // AND
+        _ => fail .IllegalInstruction { pc, insn },
+    }
+    cpu.set_r(rd, result)
+    pc.wrapping_add(4u32)
+}
+
+// --- M extension ---
+
+priv fn exec_m(pc: u32, insn: u32, funct3: u32, a: u32, b: u32) -> u32 fails { CpuError } {
+    match funct3 {
+        0u32 => a.wrapping_mul(b), // MUL
+        1u32 => mulh(a, b), // MULH (signed x signed)
+        2u32 => mulhsu(a, b), // MULHSU (signed x unsigned)
+        3u32 => a.mul_hi(b), // MULHU (unsigned x unsigned)
+        4u32 => div_signed(a, b), // DIV
+        5u32 => div_unsigned(a, b), // DIVU
+        6u32 => rem_signed(a, b), // REM
+        7u32 => rem_unsigned(a, b), // REMU
+        _ => fail .IllegalInstruction { pc, insn },
+    }
+}
+
+/// MULH: upper 32 bits of signed x signed product.
+priv fn mulh(a: u32, b: u32) -> u32 {
+    let product: i64 = a.to_i32().to_i64() * b.to_i32().to_i64()
+    (product >> 32i64).to_u32()
+}
+
+/// MULHSU: upper 32 bits of signed x unsigned product.
+priv fn mulhsu(a: u32, b: u32) -> u32 {
+    let product: i64 = a.to_i32().to_i64() * b.to_i64()
+    (product >> 32i64).to_u32()
+}
+
+/// DIV: signed division. DIV by zero = -1; overflow (MIN / -1) = MIN.
+priv fn div_signed(a: u32, b: u32) -> u32 {
+    let sa: i32 = a.to_i32()
+    let sb: i32 = b.to_i32()
+    if sb == 0i32 { return 0xffff_ffffu32 }
+    if sa == std.i32.MIN && sb == -1i32 { return a }
+    (sa / sb).to_u32()
+}
+
+/// DIVU: unsigned division. DIVU by zero = all ones.
+priv fn div_unsigned(a: u32, b: u32) -> u32 {
+    if b == 0u32 { return 0xffff_ffffu32 }
+    a / b
+}
+
+/// REM: signed remainder. REM by zero = dividend; overflow (MIN % -1) = 0.
+priv fn rem_signed(a: u32, b: u32) -> u32 {
+    let sa: i32 = a.to_i32()
+    let sb: i32 = b.to_i32()
+    if sb == 0i32 { return a }
+    if sa == std.i32.MIN && sb == -1i32 { return 0u32 }
+    (sa % sb).to_u32()
+}
+
+/// REMU: unsigned remainder. REMU by zero = dividend.
+priv fn rem_unsigned(a: u32, b: u32) -> u32 {
+    if b == 0u32 { return a }
+    a % b
+}
+
+// --- A extension (atomics) ---
+
+/// AMO read-modify-write instructions report an initial-read failure using
+/// the store/AMO exception class, even though the MMU operation is a read.
+priv fn amo_read(mut mmu: Mmu, addr: u32) -> u32 fails { CpuError } {
+    let value: u32 = mmu.read(addr, 4u32) catch {
+        AccessFault { addr: fault_addr, kind, .. } => {
+            fail CpuError.AtomicAccessFault { addr: fault_addr, kind }
+        }
+    }
+    value
+}
+
+priv fn exec_atomic(mut cpu: Cpu, mut mmu: Mmu, pc: u32, insn: u32) -> u32
+    fails { AccessFault, CpuError }
+{
+    let funct3: u32 = f_funct3(insn)
+    if funct3 != 2u32 {
+        // Only .W (word) variants are supported.
+        fail .IllegalInstruction { pc, insn }
+    }
+    let rd: u32 = f_rd(insn)
+    let rs1: u32 = f_rs1(insn)
+    let rs2: u32 = f_rs2(insn)
+    let addr: u32 = cpu.r(rs1)
+    let funct5: u32 = (insn >> 27u32) & 0x1fu32
+    let aq_rl: u32 = (insn >> 25u32) & 0x3u32
+    let _ = aq_rl // ignored in single-hart model
+    match funct5 {
+        0x02u32 => {
+            // LR.W
+            if rs2 != 0u32 { fail .IllegalInstruction { pc, insn } }
+            let value: u32 = mmu.read(addr, 4u32)?
+            cpu.reservation_valid = true
+            cpu.reservation_addr = addr
+            cpu.set_r(rd, value)
+        }
+        0x03u32 => {
+            // SC.W must report store/AMO misalignment even when no reservation
+            // exists; it may not hide the exception behind an rd=1 failure.
+            if addr & 0x3u32 != 0u32 {
+                fail AccessFault { addr, size: 4u32, is_write: true, kind: .Misaligned }
+            }
+            let value: u32 = cpu.r(rs2)
+            let success: bool = cpu.reservation_valid && cpu.reservation_addr == addr
+            cpu.reservation_valid = false
+            if success {
+                mmu.write( addr, 4u32, value)?
+                cpu.set_r(rd, 0u32)
+            } else {
+                cpu.set_r(rd, 1u32)
+            }
+        }
+        0x01u32 => { // AMOSWAP.W
+            let old: u32 = amo_read(mut mmu, addr)?
+            mmu.write( addr, 4u32, cpu.r(rs2))?
+            cpu.set_r(rd, old)
+        }
+        0x00u32 => { // AMOADD.W
+            let old: u32 = amo_read(mut mmu, addr)?
+            mmu.write( addr, 4u32, old.wrapping_add(cpu.r(rs2)))?
+            cpu.set_r(rd, old)
+        }
+        0x04u32 => { // AMOXOR.W
+            let old: u32 = amo_read(mut mmu, addr)?
+            mmu.write( addr, 4u32, old ^ cpu.r(rs2))?
+            cpu.set_r(rd, old)
+        }
+        0x0cu32 => { // AMOAND.W
+            let old: u32 = amo_read(mut mmu, addr)?
+            mmu.write( addr, 4u32, old & cpu.r(rs2))?
+            cpu.set_r(rd, old)
+        }
+        0x08u32 => { // AMOOR.W
+            let old: u32 = amo_read(mut mmu, addr)?
+            mmu.write( addr, 4u32, old | cpu.r(rs2))?
+            cpu.set_r(rd, old)
+        }
+        0x10u32 => { // AMOMIN.W
+            let old: u32 = amo_read(mut mmu, addr)?
+            let src: u32 = cpu.r(rs2)
+            let new: u32 = if old.to_i32() < src.to_i32() { old } else { src }
+            mmu.write( addr, 4u32, new)?
+            cpu.set_r(rd, old)
+        }
+        0x14u32 => { // AMOMAX.W
+            let old: u32 = amo_read(mut mmu, addr)?
+            let src: u32 = cpu.r(rs2)
+            let new: u32 = if old.to_i32() > src.to_i32() { old } else { src }
+            mmu.write( addr, 4u32, new)?
+            cpu.set_r(rd, old)
+        }
+        0x18u32 => { // AMOMINU.W
+            let old: u32 = amo_read(mut mmu, addr)?
+            let src: u32 = cpu.r(rs2)
+            let new: u32 = if old < src { old } else { src }
+            mmu.write( addr, 4u32, new)?
+            cpu.set_r(rd, old)
+        }
+        0x1cu32 => { // AMOMAXU.W
+            let old: u32 = amo_read(mut mmu, addr)?
+            let src: u32 = cpu.r(rs2)
+            let new: u32 = if old > src { old } else { src }
+            mmu.write( addr, 4u32, new)?
+            cpu.set_r(rd, old)
+        }
+        _ => fail .IllegalInstruction { pc, insn },
+    }
+    pc.wrapping_add(4u32)
+}
+
+// --- Zicsr: CSR instructions ---
+
+/// Executes a CSR instruction (CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI).
+///
+/// Semantics follow the RISC-V spec:
+/// - The old CSR value is always written to `rd` (unless rd=x0).
+/// - CSRRW/CSRRWI always write the CSR (even when rs1=x0 / zimm=0).
+/// - CSRRS/CSRRC write only when rs1!=x0; CSRRSI/CSRRCI write only when zimm!=0.
+/// - Immediate forms use the 5-bit zimm field (the rs1 field position), not a
+///   register value.
+/// - Unsupported CSR addresses and writes to read-only CSRs raise
+///   IllegalInstruction.
+/// - funct3=0 (ECALL/EBREAK) is handled by the caller, not here.
+priv fn exec_csr(mut cpu: Cpu, pc: u32, insn: u32, funct3: u32) -> u32 fails { CpuError } {
+    let csr_addr: u32 = (insn >> 20u32) & 0xfffu32
+    let rd: u32 = f_rd(insn)
+    let rs1: u32 = f_rs1(insn)
+    // For immediate variants, the rs1 field encodes zimm[4:0].
+    let zimm: u32 = rs1
+
+    if !CsrFile.is_supported(csr_addr) {
+        fail .IllegalInstruction { pc, insn }
+    }
+
+    // Read the old CSR value (observes the prior counter count).
+    let old_value: u32 = cpu.csrs.read(csr_addr) ?? 0u32
+
+    // Determine the write value and whether this instruction writes the CSR.
+    let (write_value, do_write) = match funct3 {
+        1u32 => {
+            // CSRRW: rd = old; csr = rs1. Always writes, even rs1=x0.
+            (cpu.r(rs1), true)
+        }
+        2u32 => {
+            // CSRRS: rd = old; if rs1!=x0: csr = old | rs1.
+            (old_value | cpu.r(rs1), rs1 != 0u32)
+        }
+        3u32 => {
+            // CSRRC: rd = old; if rs1!=x0: csr = old & ~rs1.
+            (old_value & ~cpu.r(rs1), rs1 != 0u32)
+        }
+        5u32 => {
+            // CSRRWI: rd = old; csr = zimm. Always writes, even zimm=0.
+            (zimm, true)
+        }
+        6u32 => {
+            // CSRRSI: rd = old; if zimm!=0: csr = old | zimm.
+            (old_value | zimm, zimm != 0u32)
+        }
+        7u32 => {
+            // CSRRCI: rd = old; if zimm!=0: csr = old & ~zimm.
+            (old_value & ~zimm, zimm != 0u32)
+        }
+        _ => fail .IllegalInstruction { pc, insn }, // funct3=4 is reserved
+    }
+
+    // Writes to read-only CSRs are illegal.
+    if do_write && CsrFile.is_read_only(csr_addr) {
+        fail .IllegalInstruction { pc, insn }
+    }
+
+    if do_write {
+        let _ = cpu.csrs.write(csr_addr, write_value)
+    }
+
+    // Old value goes to rd (x0 write is ignored by set_r).
+    cpu.set_r(rd, old_value)
+
+    pc.wrapping_add(4u32)
+}
+
+// --- Compressed instructions ---
+
+priv fn exec_compressed(mut cpu: Cpu, mut mmu: Mmu, profile: ChipProfile, pc: u32, parcel: u32) -> u32
+    fails { AccessFault, CpuError }
+{
+    let quadrant: u32 = c_quadrant(parcel)
+    let funct3: u32 = c_funct3(parcel)
+    match quadrant {
+        0u32 => exec_c0(mut cpu, mut mmu, pc, parcel, funct3)?,
+        1u32 => exec_c1(mut cpu, mut mmu, pc, parcel, funct3)?,
+        2u32 => exec_c2(mut cpu, mut mmu, pc, parcel, funct3)?,
+        _ => fail .IllegalInstruction { pc, insn: parcel },
+    }
+}
+
+/// Quadrant 0: C.ADDI4SPN, C.LW, C.SW.
+priv fn exec_c0(mut cpu: Cpu, mut mmu: Mmu, pc: u32, parcel: u32, funct3: u32) -> u32
+    fails { AccessFault, CpuError }
+{
+    match funct3 {
+        0u32 => {
+            // C.ADDI4SPN: rd' = sp + imm. CIW places rd' in parcel[4:2]
+            // (the c_rs2p position), unlike CL/CB instructions whose rs1' is
+            // in parcel[9:7].
+            let rd: u32 = c_rs2p(parcel)
+            let imm: u32 = c_imm_ciw_addi4spn(parcel)
+            if imm == 0u32 { fail .IllegalInstruction { pc, insn: parcel } }
+            cpu.set_r(rd, cpu.r(2u32).wrapping_add(imm))
+        }
+        2u32 => {
+            // C.LW: rd' = mem[rs1' + imm]
+            let rd: u32 = c_rdp(parcel)
+            let rs1: u32 = c_rs2p(parcel) // rs1' is in the rs2' field position for CL format
+            // Actually for C.LW (CL format): rs1' is parcel[9:7], rd' is parcel[4:2]
+            let rs1p: u32 = 8u32 + ((parcel >> 7u32) & 0x7u32)
+            let rdp: u32 = 8u32 + ((parcel >> 2u32) & 0x7u32)
+            let imm: u32 = c_imm_cl_lw(parcel)
+            let addr: u32 = cpu.r(rs1p).wrapping_add(imm)
+            let value: u32 = mmu.read(addr, 4u32)?
+            cpu.set_r(rdp, value)
+            let _ = rd
+            let _ = rs1
+        }
+        6u32 => {
+            // C.SW: mem[rs1' + imm] = rs2'
+            let rs1p: u32 = 8u32 + ((parcel >> 7u32) & 0x7u32)
+            let rs2p: u32 = 8u32 + ((parcel >> 2u32) & 0x7u32)
+            let imm: u32 = c_imm_cl_lw(parcel)
+            let addr: u32 = cpu.r(rs1p).wrapping_add(imm)
+            mmu.write( addr, 4u32, cpu.r(rs2p))?
+            cpu.reservation_valid = false
+        }
+        _ => fail .IllegalInstruction { pc, insn: parcel },
+    }
+    pc.wrapping_add(2u32)
+}
+
+/// Quadrant 1: C.NOP/C.ADDI, C.JAL, C.LI, C.LUI/C.ADDI16SP, C.SRLI/C.SRAI/C.ANDI/C.SUB/C.XOR/C.OR/C.AND/C.J/C.BEQZ/C.BNEZ.
+priv fn exec_c1(mut cpu: Cpu, mut mmu: Mmu, pc: u32, parcel: u32, funct3: u32) -> u32
+    fails { CpuError }
+{
+    match funct3 {
+        0u32 => {
+            // C.NOP (rd=0, imm=0) or C.ADDI
+            let rd: u32 = c_rd(parcel)
+            let imm: u32 = c_imm_ci(parcel)
+            if rd == 0u32 && imm == 0u32 {
+                // C.NOP
+            } else {
+                cpu.set_r(rd, cpu.r(rd).wrapping_add(imm))
+            }
+            pc.wrapping_add(2u32)
+        }
+        1u32 => {
+            // C.JAL (RV32 only)
+            let offset: u32 = c_imm_cj(parcel)
+            cpu.set_r(1u32, pc.wrapping_add(2u32))
+            pc.wrapping_add(offset)
+        }
+        2u32 => {
+            // C.LI: rd = imm
+            let rd: u32 = c_rd(parcel)
+            let imm: u32 = c_imm_ci(parcel)
+            cpu.set_r(rd, imm)
+            pc.wrapping_add(2u32)
+        }
+        3u32 => {
+            let rd: u32 = c_rd(parcel)
+            if rd == 2u32 {
+                // C.ADDI16SP
+                let imm: u32 = c_imm_addi16sp(parcel)
+                if imm == 0u32 { fail .IllegalInstruction { pc, insn: parcel } }
+                cpu.set_r(2u32, cpu.r(2u32).wrapping_add(imm))
+            } else {
+                // C.LUI
+                let imm: u32 = c_imm_lui(parcel)
+                if imm == 0u32 { fail .IllegalInstruction { pc, insn: parcel } }
+                cpu.set_r(rd, imm)
+            }
+            pc.wrapping_add(2u32)
+        }
+        4u32 => {
+            // C.SRLI / C.SRAI / C.ANDI / C.SUB / C.XOR / C.OR / C.AND
+            let subop: u32 = (parcel >> 10u32) & 0x3u32
+            let rd_p: u32 = 8u32 + ((parcel >> 7u32) & 0x7u32)
+            match subop {
+                0u32 => {
+                    // C.SRLI
+                    let shamt: u32 = ((parcel >> 12u32) & 1u32) << 5u32 | ((parcel >> 2u32) & 0x1fu32)
+                    if shamt == 0u32 { fail .IllegalInstruction { pc, insn: parcel } }
+                    cpu.set_r(rd_p, cpu.r(rd_p) >> shamt)
+                }
+                1u32 => {
+                    // C.SRAI
+                    let shamt: u32 = ((parcel >> 12u32) & 1u32) << 5u32 | ((parcel >> 2u32) & 0x1fu32)
+                    if shamt == 0u32 { fail .IllegalInstruction { pc, insn: parcel } }
+                    cpu.set_r(rd_p, (cpu.r(rd_p).to_i32() >> shamt.to_i32()).to_u32())
+                }
+                2u32 => {
+                    // C.ANDI
+                    let imm: u32 = c_imm_ci(parcel)
+                    cpu.set_r(rd_p, cpu.r(rd_p) & imm)
+                }
+                _ => {
+                    // C.SUB / C.XOR / C.OR / C.AND (register-register)
+                    let op: u32 = (parcel >> 5u32) & 0x3u32
+                    let bit12: u32 = (parcel >> 12u32) & 1u32
+                    let rs2_p: u32 = 8u32 + ((parcel >> 2u32) & 0x7u32)
+                    if bit12 != 0u32 {
+                        // RV64-only ops (C.SUBW/C.ADDW): illegal on RV32.
+                        fail .IllegalInstruction { pc, insn: parcel }
+                    }
+                    let a: u32 = cpu.r(rd_p)
+                    let b: u32 = cpu.r(rs2_p)
+                    let result: u32 = match op {
+                        0u32 => a.wrapping_sub(b), // C.SUB
+                        1u32 => a ^ b, // C.XOR
+                        2u32 => a | b, // C.OR
+                        _ => a & b, // C.AND
+                    }
+                    cpu.set_r(rd_p, result)
+                }
+            }
+            pc.wrapping_add(2u32)
+        }
+        5u32 => {
+            // C.J
+            let offset: u32 = c_imm_cj(parcel)
+            pc.wrapping_add(offset)
+        }
+        6u32 => {
+            // C.BEQZ
+            let rs1_p: u32 = 8u32 + ((parcel >> 7u32) & 0x7u32)
+            let offset: u32 = c_imm_cb(parcel)
+            if cpu.r(rs1_p) == 0u32 { pc.wrapping_add(offset) } else { pc.wrapping_add(2u32) }
+        }
+        7u32 => {
+            // C.BNEZ
+            let rs1_p: u32 = 8u32 + ((parcel >> 7u32) & 0x7u32)
+            let offset: u32 = c_imm_cb(parcel)
+            if cpu.r(rs1_p) != 0u32 { pc.wrapping_add(offset) } else { pc.wrapping_add(2u32) }
+        }
+        _ => fail .IllegalInstruction { pc, insn: parcel },
+    }
+}
+
+/// Quadrant 2: C.SLLI, C.LWSP, C.JR/C.MV/C.EBREAK/C.JALR/C.ADD, C.SWSP.
+priv fn exec_c2(mut cpu: Cpu, mut mmu: Mmu, pc: u32, parcel: u32, funct3: u32) -> u32
+    fails { AccessFault, CpuError }
+{
+    match funct3 {
+        0u32 => {
+            // C.SLLI
+            let rd: u32 = c_rd(parcel)
+            let shamt: u32 = ((parcel >> 12u32) & 1u32) << 5u32 | ((parcel >> 2u32) & 0x1fu32)
+            if rd == 0u32 { fail .IllegalInstruction { pc, insn: parcel } }
+            cpu.set_r(rd, cpu.r(rd) << shamt)
+            pc.wrapping_add(2u32)
+        }
+        2u32 => {
+            // C.LWSP
+            let rd: u32 = c_rd(parcel)
+            if rd == 0u32 { fail .IllegalInstruction { pc, insn: parcel } }
+            let imm: u32 = c_imm_ci_lwsp(parcel)
+            let addr: u32 = cpu.r(2u32).wrapping_add(imm)
+            let value: u32 = mmu.read(addr, 4u32)?
+            cpu.set_r(rd, value)
+            pc.wrapping_add(2u32)
+        }
+        4u32 => {
+            let bit12: u32 = (parcel >> 12u32) & 1u32
+            let rd_rs1: u32 = c_rd(parcel)
+            let rs2: u32 = c_rs2(parcel)
+            if bit12 == 0u32 {
+                if rs2 == 0u32 {
+                    // C.JR: pc = rs1 (rd field holds rs1)
+                    if rd_rs1 == 0u32 { fail .IllegalInstruction { pc, insn: parcel } }
+                    cpu.r(rd_rs1) & ~1u32
+                } else {
+                    // C.MV: rd = rs2
+                    cpu.set_r(rd_rs1, cpu.r(rs2))
+                    pc.wrapping_add(2u32)
+                }
+            } else {
+                if rs2 == 0u32 {
+                    if rd_rs1 == 0u32 {
+                        // C.EBREAK
+                        fail .SystemCall { pc, insn: parcel }
+                    } else {
+                        // C.JALR: ra = pc + 2; pc = rs1
+                        let target: u32 = cpu.r(rd_rs1) & ~1u32
+                        cpu.set_r(1u32, pc.wrapping_add(2u32))
+                        target
+                    }
+                } else {
+                    // C.ADD: rd = rd + rs2
+                    cpu.set_r(rd_rs1, cpu.r(rd_rs1).wrapping_add(cpu.r(rs2)))
+                    pc.wrapping_add(2u32)
+                }
+            }
+        }
+        6u32 => {
+            // C.SWSP
+            let rs2: u32 = c_rs2(parcel)
+            let imm: u32 = c_imm_css_swsp(parcel)
+            let addr: u32 = cpu.r(2u32).wrapping_add(imm)
+            mmu.write( addr, 4u32, cpu.r(rs2))?
+            cpu.reservation_valid = false
+            pc.wrapping_add(2u32)
+        }
+        _ => fail .IllegalInstruction { pc, insn: parcel },
+    }
+}

@@ -1,0 +1,43 @@
+namespace blood_esp32_target.chip
+
+// Tests for chip-specific constants (pure functions, no MMIO).
+
+test "uart0 base is the same on both chips" {
+    assert Chip.C3.uart0_base() == 0x6000_0000u64
+    assert Chip.C6.uart0_base() == 0x6000_0000u64
+}
+
+test "gpio base differs between chips" {
+    assert Chip.C3.gpio_base() == 0x6000_4000u64
+    assert Chip.C6.gpio_base() == 0x6009_1000u64
+}
+
+test "uart tx fifo mask differs between chips" {
+    assert Chip.C3.uart_tx_fifo_mask() == 0x03ffu32
+    assert Chip.C6.uart_tx_fifo_mask() == 0x00ffu32
+}
+
+namespace blood_esp32_target.pac
+
+// Tests for PAC register address calculations (pure functions).
+
+test "uart register address" {
+    assert uart_reg(0x6000_0000u64, UART_FIFO) == 0x6000_0000u64
+    assert uart_reg(0x6000_0000u64, UART_STATUS) == 0x6000_001cu64
+}
+
+test "gpio register address" {
+    assert gpio_reg(0x6000_4000u64, GPIO_OUT_W1TS) == 0x6000_4008u64
+    assert gpio_reg(0x6000_4000u64, GPIO_OUT_W1TC) == 0x6000_400cu64
+    assert gpio_reg(0x6000_4000u64, GPIO_ENABLE_W1TS) == 0x6000_4024u64
+}
+
+test "gpio func_out_sel address for pin 2" {
+    // base + 0x554 + pin * 4
+    assert gpio_func_out_sel(0x6000_4000u64, 2u64) == 0x6000_455cu64
+    assert gpio_func_out_sel(0x6009_1000u64, 2u64) == 0x6009_155cu64
+}
+
+test "gpio func_out_sel address for pin 0" {
+    assert gpio_func_out_sel(0x6000_4000u64, 0u64) == 0x6000_4554u64
+}

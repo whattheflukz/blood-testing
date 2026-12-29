@@ -1,0 +1,139 @@
+namespace blood_esp32_web
+
+// Snapshot tests: the render model carries everything the canvas needs, and
+// the JSON boundary round-trips.
+
+priv fn snap_drive_high(pin: u8) -> Map<u8, PinDrive> {
+    let d: Map<u8, PinDrive> = Map.new<u8, PinDrive>()
+    d.insert(pin, PinDrive.High)
+    d
+}
+
+priv fn idle_run() -> RunStateSnapshot {
+    RunStateSnapshot {
+        status: "idle",
+        running: false,
+        pc: 0u64,
+        instructions: 0u64,
+        failure: .None,
+    }
+}
+
+test "snapshot contents" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_led_example()?
+    let snap = build_snapshot(w, snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 0, y: 0 }, idle_run(), "uart text\n", false)
+    assert !snap.mock
+    assert snap.chip == "esp32-c3"
+    assert snap.board.label == "ESP32-C3"
+    assert snap.parts.len() == 2u64
+    assert snap.wires.len() == 3u64
+    assert snap.uart == "uart text\n"
+    assert snap.diagnostics.is_empty()
+    assert snap.selected_part == 0u64
+    assert snap.catalog.len() == 3u64
+    assert snap.catalog[0].kind == "led"
+    assert snap.catalog[2].kind == "button"
+    // LED brightness flows from the circuit evaluation into the snapshot
+    let led = snap.parts[1]
+    assert led.id == ex.led_id
+    assert led.kind == "led"
+    assert led.brightness == 295u64
+    assert !led.pressed
+    assert led.terminals.len() == 2u64
+    assert led.terminals[0].terminal == "anode"
+    assert led.terminals[0].ref == "part:${ex.led_id}:anode"
+    let resistor = snap.parts[0]
+    assert resistor.kind == "resistor"
+    assert resistor.ohms == 220u64
+    assert resistor.brightness == 0u64
+    // pins carry ids, refs, positions and drive states
+    let seen_gpio2 = false
+    let seen_gnd = false
+    for p in snap.pins {
+        if p.id == "gpio2" {
+            seen_gpio2 = p.drive == "high" && p.ref == "gpio2" && p.input_level is .None
+        }
+        if p.id == "gnd" {
+            seen_gnd = p.drive == "gnd" && p.input_level is .None
+        }
+    }
+    assert seen_gpio2
+    assert seen_gnd
+    assert snap.pins.len() == 23u64
+    // wire endpoints match terminal positions
+    let g2 = pin_position(Chip.C3, BoardPin.Gpio(2u8))
+    assert snap.wires[0].x1 == g2.x && snap.wires[0].y1 == g2.y
+    assert snap.wires[0].role == "signal"
+    assert snap.wires[1].role == "part"
+    assert snap.wires[2].role == "ground"
+}
+
+test "snapshot pending wire and selection" {
+    let w = Workbench.new(Chip.C3)
+    let r = w.add_part(PartKind.Resistor, Point { x: 420, y: 140 })
+    w.select(.Some(r))
+    w.begin_wire(TerminalRef.Board(BoardPin.Gpio(2u8)))?
+    let snap = build_snapshot(w, Map.new<u8, PinDrive>(), Map.new<u8, bool>(), Point { x: 111, y: 222 }, idle_run(), "", false)
+    assert snap.selected_part == r
+    if snap.pending_wire is .Some(p) {
+        let g2 = pin_position(Chip.C3, BoardPin.Gpio(2u8))
+        assert p.from_x == g2.x && p.from_y == g2.y
+        assert p.cursor_x == 111 && p.cursor_y == 222
+    } else {
+        assert false
+    }
+}
+
+test "snapshot diagnostics flow through" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_led_example()?
+    assert w.remove_wire(3u64)
+    let snap = build_snapshot(w, snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 0, y: 0 }, idle_run(), "", false)
+    assert snap.diagnostics.len() == 1u64
+    assert snap.diagnostics[0] == "GPIO2: no path to GND (missing ground)"
+    assert snap.parts[1].brightness == 0u64
+}
+
+test "snapshot json round trip" {
+    let w = Workbench.new(Chip.C6)
+    let _ = w.load_led_example()?
+    let snap = build_snapshot(w, snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 5, y: 6 }, idle_run(), "hello\n", false)
+    let json = snapshot_to_json(snap)
+    let back = std.json.decode<RenderSnapshot>(json)?
+    assert snapshot_to_json(back) == json
+    // spot-check the wire format the JS shell consumes
+    assert json.contains("\"chip\":\"esp32-c6\"")
+    assert json.contains("\"mock\":false")
+    assert json.contains("\"brightness\":295")
+    assert json.contains("\"ref\":\"gpio2\"")
+}
+
+test "mock snapshot is labeled and complete" {
+    let c3 = mock_snapshot(Chip.C3)?
+    assert c3.mock
+    assert c3.chip == "esp32-c3"
+    assert c3.parts.len() == 2u64
+    assert c3.wires.len() == 3u64
+    assert c3.parts[1].brightness == 295u64
+    assert c3.run.status == "idle"
+    assert c3.run.pc == 0u64
+    let c6 = mock_snapshot(Chip.C6)?
+    assert c6.mock
+    assert c6.chip == "esp32-c6"
+    assert c6.pins.len() == 32u64
+}
+
+test "mock snapshot codegen" {
+    // Regenerate web/public/mock_snapshot.js from this output:
+    //   blood test --show-output -k codegen
+    // (see web/README.md, "Regenerating the mock")
+    let c3 = snapshot_to_json(mock_snapshot(Chip.C3)?)
+    let c6 = snapshot_to_json(mock_snapshot(Chip.C6)?)
+    let _ = dbg("MOCK_C3_JSON_BEGIN")
+    let _ = dbg(c3)
+    let _ = dbg("MOCK_C3_JSON_END")
+    let _ = dbg("MOCK_C6_JSON_BEGIN")
+    let _ = dbg(c6)
+    let _ = dbg("MOCK_C6_JSON_END")
+}

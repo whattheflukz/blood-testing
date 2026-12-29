@@ -1,0 +1,415 @@
+namespace blood_esp32_web
+
+/// Wire creation/validation failures.
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    /// Both ends name the same terminal.
+    SameTerminal,
+    /// `complete_wire` called with no pending wire.
+    NoPendingWire,
+    /// Terminal references a part that does not exist.
+    UnknownPart { part_id: u64 },
+    /// Terminal kind not valid for the part (e.g. anode on a resistor).
+    InvalidTerminal { part_id: u64 },
+    /// GPIO pad not present on the selected chip.
+    InvalidPin { pin: u8 },
+    /// An equivalent wire already exists (either direction).
+    DuplicateWire,
+}
+
+pub fn wire_error_text(e: WireError) -> str {
+    match e {
+        .SameTerminal => "a wire needs two different terminals",
+        .NoPendingWire => "no pending wire to complete",
+        .UnknownPart { part_id } => "unknown part #${part_id}",
+        .InvalidTerminal { part_id } => "terminal not valid for part #${part_id}",
+        .InvalidPin { pin } => "GPIO${pin} is not present on this board",
+        .DuplicateWire => "that wire already exists",
+    }
+}
+
+/// A wire joining two terminals. Wires join electrical nodes.
+@derive(Copy, Eq, Show)
+pub struct Wire {
+    id: u64,
+    from: TerminalRef,
+    to: TerminalRef,
+}
+
+/// Result of `load_led_example`: the created part ids.
+pub struct LedExample {
+    resistor_id: u64,
+    led_id: u64,
+}
+
+/// Result of `load_input_example`: the created part ids.
+pub struct InputExample {
+    resistor_id: u64,
+    led_id: u64,
+    button_id: u64,
+}
+
+/// All workbench state: board choice, parts, wires, selection and the
+/// pending (in-progress) wire. Owned entirely by Blood; the JS shell only
+/// renders snapshots and forwards events. `diagram` holds the imported
+/// diagram.json identity (string ids/metadata) for round-trip export; any
+/// scene mutation clears it (see diagram.blood).
+pub struct Workbench {
+    chip: Chip,
+    parts: Vec<Part>,
+    wires: Vec<Wire>,
+    next_part_id: u64,
+    next_wire_id: u64,
+    selected: Option<u64>,
+    pending_from: Option<TerminalRef>,
+    diagram: Option<DiagramMeta>,
+    /// Opaque press-source ids per Button. `Part.pressed` is derived and stays
+    /// true until the last source releases; source ids are event identity only.
+    button_sources: Map<u64, Vec<u64>>,
+}
+
+pub fn Workbench.new(chip: Chip) -> Workbench {
+    Workbench {
+        chip,
+        parts: Vec.new<Part>(),
+        wires: Vec.new<Wire>(),
+        next_part_id: 1u64,
+        next_wire_id: 1u64,
+        selected: .None,
+        pending_from: .None,
+        diagram: .None,
+        button_sources: Map.new<u64, Vec<u64>>(),
+    }
+}
+
+pub fn Workbench.find_part(w: Workbench, id: u64) -> Option<Part> {
+    for p in w.parts {
+        if p.id == id {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// True when a terminal belongs to a button. Input-only parts are excluded
+/// from the LED solver and interpreted separately by the input model.
+pub fn Workbench.ref_is_button(w: Workbench, t: TerminalRef) -> bool {
+    match t {
+        .Board(_) => false,
+        .Part { part_id, .. } => {
+            let .Some(part) = w.find_part(part_id) else { return false }
+            part.kind is .Button
+        }
+    }
+}
+
+/// Adds a part at `pos` (body center) and returns its id.
+pub fn Workbench.add_part(mut w: Workbench, kind: PartKind, pos: Point) -> u64 {
+    w.diagram = .None
+    let id = w.next_part_id
+    w.next_part_id = id + 1u64
+    w.parts.push(Part.new(id, kind, pos))
+    id
+}
+
+/// Moves a part's body center. Returns false when the id is unknown.
+pub fn Workbench.move_part(mut w: Workbench, id: u64, pos: Point) -> bool {
+    for i in 0..w.parts.len() {
+        if w.parts[i].id == id {
+            let p = w.parts[i]
+            w.parts[i] = Part { pos, ..p }
+            w.diagram = .None
+            return true
+        }
+    }
+    false
+}
+
+/// Sets a resistor's value. Returns false for unknown ids, non-resistors, or
+/// values outside the range shared with diagram import/export.
+pub fn Workbench.set_resistance(mut w: Workbench, id: u64, ohms: u64) -> bool {
+    if ohms < MIN_RESISTOR_OHMS || ohms > MAX_RESISTOR_OHMS {
+        return false
+    }
+    for i in 0..w.parts.len() {
+        if w.parts[i].id == id && w.parts[i].kind is .Resistor {
+            let p = w.parts[i]
+            w.parts[i] = Part { ohms, ..p }
+            w.diagram = .None
+            return true
+        }
+    }
+    false
+}
+
+/// Sets one opaque event source's momentary state. The derived pressed flag
+/// remains true until the last source releases. This deliberately does not
+/// clear imported diagram metadata because pressing is not a scene mutation.
+pub fn Workbench.set_button_source(mut w: Workbench, id: u64, source: u64, pressed: bool) -> bool {
+    for i in 0..w.parts.len() {
+        if w.parts[i].id == id && w.parts[i].kind is .Button {
+            let sources = w.button_sources.remove(id) ?? Vec.new<u64>()
+            if pressed {
+                if !sources.contains(source) {
+                    sources.push(source)
+                }
+            } else {
+                let kept = Vec.new<u64>()
+                for existing in sources {
+                    if existing != source { kept.push(existing) }
+                }
+                sources = kept
+            }
+            let effective = sources.len() != 0u64
+            if effective {
+                w.button_sources.insert(id, sources)
+            }
+            let p = w.parts[i]
+            w.parts[i] = Part { pressed: effective, ..p }
+            return true
+        }
+    }
+    false
+}
+
+/// Compatibility wrapper for a single direct source (source id zero).
+pub fn Workbench.set_button_pressed(mut w: Workbench, id: u64, pressed: bool) -> bool {
+    w.set_button_source(id, 0u64, pressed)
+}
+
+/// Releases every source on every button without changing wiring or metadata.
+pub fn Workbench.release_buttons(mut w: Workbench) {
+    w.button_sources = Map.new<u64, Vec<u64>>()
+    for i in 0..w.parts.len() {
+        if w.parts[i].kind is .Button {
+            let p = w.parts[i]
+            w.parts[i] = Part { pressed: false, ..p }
+        }
+    }
+}
+
+/// Removes a part and every wire touching its terminals; clears selection and
+/// pending wire when they referenced the part. Returns false for unknown ids.
+pub fn Workbench.remove_part(mut w: Workbench, id: u64) -> bool {
+    let found = false
+    let old_parts = std.mem.take(mut w.parts)
+    for p in move old_parts {
+        if p.id == id {
+            found = true
+        } else {
+            w.parts.push(p)
+        }
+    }
+    if !found {
+        return false
+    }
+    let _ = w.button_sources.remove(id)
+    w.diagram = .None
+    let old_wires = std.mem.take(mut w.wires)
+    for wire in move old_wires {
+        if ref_part_id(wire.from) != id && ref_part_id(wire.to) != id {
+            w.wires.push(wire)
+        }
+    }
+    if w.selected == .Some(id) {
+        w.selected = .None
+    }
+    if w.pending_from is .Some(t) {
+        if ref_part_id(t) == id {
+            w.pending_from = .None
+        }
+    }
+    true
+}
+
+/// Removes a wire by id. Returns false for unknown ids.
+pub fn Workbench.remove_wire(mut w: Workbench, id: u64) -> bool {
+    let found = false
+    let old = std.mem.take(mut w.wires)
+    for wire in move old {
+        if wire.id == id {
+            found = true
+        } else {
+            w.wires.push(wire)
+        }
+    }
+    if found {
+        w.diagram = .None
+    }
+    found
+}
+
+pub fn Workbench.select(mut w: Workbench, id: Option<u64>) {
+    w.selected = id
+}
+
+/// Topmost part whose body contains `p`.
+pub fn Workbench.hit_test_part(w: Workbench, p: Point) -> Option<u64> {
+    part_at_point(w.parts, p)
+}
+
+/// Topmost button body at `p`, or `.None` for other parts/empty space.
+pub fn Workbench.hit_test_button(w: Workbench, p: Point) -> Option<u64> {
+    let .Some(id) = part_at_point(w.parts, p) else { return .None }
+    let .Some(part) = w.find_part(id) else { return .None }
+    if part.kind is .Button { .Some(id) } else { .None }
+}
+
+/// Selected button id, or `.None` when the selection is empty/not a button.
+pub fn Workbench.selected_button_id(w: Workbench) -> Option<u64> {
+    let .Some(id) = w.selected else { return .None }
+    let .Some(part) = w.find_part(id) else { return .None }
+    if part.kind is .Button { .Some(id) } else { .None }
+}
+
+/// Topmost terminal (part terminal or board pin) within hit radius of `p`.
+/// Part terminals take priority over board pins; later parts over earlier ones.
+pub fn Workbench.hit_test_terminal(w: Workbench, p: Point) -> Option<TerminalRef> {
+    let found: Option<TerminalRef> = .None
+    let pins = board_pins(w.chip)
+    for pin in pins {
+        if within_radius(p, pin_position(w.chip, pin), TERMINAL_HIT_RADIUS) {
+            found = .Some(TerminalRef.Board(pin))
+        }
+    }
+    for part in w.parts {
+        let ts = terminals_for(part.kind)
+        for t in ts {
+            if within_radius(p, terminal_position(part, t), TERMINAL_HIT_RADIUS) {
+                found = .Some(TerminalRef.Part { part_id: part.id, terminal: t })
+            }
+        }
+    }
+    found
+}
+
+/// Canvas position of any terminal ref, or `.None` when it dangles.
+pub fn Workbench.terminal_ref_position(w: Workbench, t: TerminalRef) -> Option<Point> {
+    match t {
+        .Board(pin) => .Some(pin_position(w.chip, pin)),
+        .Part { part_id, terminal } => {
+            let .Some(part) = w.find_part(part_id) else { return .None }
+            .Some(terminal_position(part, terminal))
+        }
+    }
+}
+
+/// Validates a single terminal against the current board/parts.
+pub fn Workbench.validate_terminal(w: Workbench, t: TerminalRef) -> Option<WireError> {
+    match t {
+        .Board(pin) => match pin {
+            .Gpio(n) => if is_valid_gpio(w.chip, n) {
+                .None
+            } else {
+                .Some(WireError.InvalidPin { pin: n })
+            },
+            .Gnd => .None,
+        },
+        .Part { part_id, terminal } => {
+            let .Some(part) = w.find_part(part_id) else {
+                return .Some(WireError.UnknownPart { part_id })
+            }
+            if is_valid_terminal(part.kind, terminal) {
+                .None
+            } else {
+                .Some(WireError.InvalidTerminal { part_id })
+            }
+        }
+    }
+}
+
+/// Validates a candidate wire. Returns `.None` when the wire is acceptable.
+pub fn Workbench.validate_wire(w: Workbench, from: TerminalRef, to: TerminalRef) -> Option<WireError> {
+    if from == to {
+        return .Some(WireError.SameTerminal)
+    }
+    let bad_from = w.validate_terminal(from)
+    if bad_from is .Some(e) {
+        return .Some(e)
+    }
+    let bad_to = w.validate_terminal(to)
+    if bad_to is .Some(e) {
+        return .Some(e)
+    }
+    for wire in w.wires {
+        if (wire.from == from && wire.to == to) || (wire.from == to && wire.to == from) {
+            return .Some(WireError.DuplicateWire)
+        }
+    }
+    .None
+}
+
+/// Adds a validated wire and returns its id.
+pub fn Workbench.add_wire(mut w: Workbench, from: TerminalRef, to: TerminalRef) -> u64 fails { WireError } {
+    let bad = w.validate_wire(from, to)
+    if bad is .Some(e) {
+        fail e
+    }
+    w.diagram = .None
+    let id = w.next_wire_id
+    w.next_wire_id = id + 1u64
+    w.wires.push(Wire { id, from, to })
+    id
+}
+
+/// Starts a pending wire from `from` (first click of a two-click connection).
+pub fn Workbench.begin_wire(mut w: Workbench, from: TerminalRef) fails { WireError } {
+    let bad = w.validate_terminal(from)
+    if bad is .Some(e) {
+        fail e
+    }
+    w.pending_from = .Some(from)
+}
+
+pub fn Workbench.cancel_wire(mut w: Workbench) {
+    w.pending_from = .None
+}
+
+/// Completes the pending wire to `to`. On failure the pending wire is kept so
+/// the user can pick another target or cancel.
+pub fn Workbench.complete_wire(mut w: Workbench, to: TerminalRef) -> u64 fails { WireError } {
+    let .Some(from) = w.pending_from else { fail WireError.NoPendingWire }
+    let id = w.add_wire(from, to)?
+    w.pending_from = .None
+    id
+}
+
+/// Replaces the whole scene with the one-click wired LED example:
+/// GPIO2 -> resistor A, resistor B -> LED anode, LED cathode -> GND.
+/// Part and wire ids restart at 1 so the example is deterministic.
+pub fn Workbench.load_led_example(mut w: Workbench) -> LedExample fails { WireError } {
+    w.parts = Vec.new<Part>()
+    w.wires = Vec.new<Wire>()
+    w.selected = .None
+    w.pending_from = .None
+    w.diagram = .None
+    w.button_sources = Map.new<u64, Vec<u64>>()
+    w.next_part_id = 1u64
+    w.next_wire_id = 1u64
+    let resistor_id = w.add_part(PartKind.Resistor, Point { x: 490, y: 150 })
+    let led_id = w.add_part(PartKind.Led, Point { x: 710, y: 140 })
+    w.add_wire(TerminalRef.Board(BoardPin.Gpio(2u8)), TerminalRef.Part { part_id: resistor_id, terminal: Terminal.A })?
+    w.add_wire(TerminalRef.Part { part_id: resistor_id, terminal: Terminal.B }, TerminalRef.Part { part_id: led_id, terminal: Terminal.Anode })?
+    w.add_wire(TerminalRef.Part { part_id: led_id, terminal: Terminal.Cathode }, TerminalRef.Board(BoardPin.Gnd))?
+    LedExample { resistor_id, led_id }
+}
+
+/// Replaces the scene with the Phase 3 input demo: the standard GPIO2 LED
+/// circuit plus a momentary GPIO4 -> button A, button B -> GND input circuit.
+/// The firmware reads GPIO4 active-low and drives GPIO2; the button is never
+/// treated as a current source by the LED solver.
+pub fn Workbench.load_input_example(mut w: Workbench) -> InputExample fails { WireError } {
+    let led = w.load_led_example()?
+    let button_id = w.add_part(PartKind.Button, Point { x: 500, y: 340 })
+    w.add_wire(
+        TerminalRef.Board(BoardPin.Gpio(4u8)),
+        TerminalRef.Part { part_id: button_id, terminal: Terminal.A },
+    )?
+    w.add_wire(
+        TerminalRef.Part { part_id: button_id, terminal: Terminal.B },
+        TerminalRef.Board(BoardPin.Gnd),
+    )?
+    // Keyboard users can focus the canvas and press Space/Enter immediately.
+    w.selected = .Some(button_id)
+    InputExample { resistor_id: led.resistor_id, led_id: led.led_id, button_id }
+}

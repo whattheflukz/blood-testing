@@ -1,0 +1,445 @@
+namespace blood_esp32_web
+
+// --- Simulator: blood_esp32_core machine + Blood workbench ---
+//
+// Sim owns the emulated machine (blood_esp32_core.Machine) together with the
+// workbench (parts/wires). The Wasm export layer (wasm.blood) keeps a Sim
+// behind an opaque std.hot handle; native tests drive Sim directly.
+//
+// Frame model: the shell calls `step_budget(instructions_per_frame)` once per
+// animation frame, then requests a snapshot. The demo firmware repeats high
+// and low phases of 20k volatile GPIO writes each. The default budget of 5000
+// instructions/frame makes each visible phase last roughly 0.6 seconds at 60 fps.
+
+/// Default instruction budget per animation frame. Each blinky phase contains
+/// ~180k instructions; at 60 fps a budget of 5000 makes a phase last ~0.6 seconds.
+pub const DEFAULT_INSTRUCTIONS_PER_FRAME: u64 = 5000u64
+/// Cap on retained structured GPIO events (oldest dropped).
+pub const MAX_GPIO_EVENTS: u64 = 256u64
+
+pub struct Sim {
+    chip: Chip,
+    workbench: Workbench,
+    machine: Option<blood_esp32_core.Machine>,
+    /// Last loaded ELF bytes, kept so `reset` can reload.
+    firmware: Vec<u8>,
+    has_firmware: bool,
+    /// Accumulated UART bytes since load/reset.
+    uart: Vec<u8>,
+    /// Recent structured GPIO transition events (bounded).
+    gpio_events: Vec<blood_esp32_core.GpioEvent>,
+    /// Direct host-input fallback levels; Button overrides are evaluated in Blood.
+    host_inputs: Map<u8, bool>,
+    /// Pins programmed by the last input synchronization, for stale-level cleanup.
+    managed_input_pins: Vec<u8>,
+    /// Persistent input API diagnostic ("" = none), cleared by a successful
+    /// input operation or reset rather than by snapshot synchronization.
+    input_error: str,
+    /// Current Button topology diagnostics ("" = none), recomputed in Blood.
+    input_topology_error: str,
+    /// Set by the run/pause controls; reflected in the snapshot run state.
+    running: bool,
+    halted: bool,
+    exit_code: u8,
+    /// Last load/step error message ("" = none); surfaced in diagnostics.
+    last_error: str,
+    /// Independent diagram import/export diagnostic; only a successful diagram
+    /// operation or a fresh Sim clears it, never firmware load/reset/CPU errors.
+    diagram_error: str,
+    /// Latched fatal execution failure; clear only after a successful reload.
+    failure: Option<FailureSnapshot>,
+    instructions_per_frame: u64,
+}
+
+pub fn Sim.new(chip: Chip) -> Sim {
+    Sim {
+        chip,
+        workbench: Workbench.new(chip),
+        machine: .None,
+        firmware: Vec.new<u8>(),
+        has_firmware: false,
+        uart: Vec.new<u8>(),
+        gpio_events: Vec.new<blood_esp32_core.GpioEvent>(),
+        host_inputs: Map.new<u8, bool>(),
+        managed_input_pins: Vec.new<u8>(),
+        input_error: "",
+        input_topology_error: "",
+        running: false,
+        halted: false,
+        exit_code: 0u8,
+        last_error: "",
+        diagram_error: "",
+        failure: .None,
+        instructions_per_frame: DEFAULT_INSTRUCTIONS_PER_FRAME,
+    }
+}
+
+priv fn to_core_chip(chip: Chip) -> blood_esp32_core.Chip {
+    match chip {
+        .C3 => blood_esp32_core.Chip.C3,
+        .C6 => blood_esp32_core.Chip.C6,
+    }
+}
+
+/// Loads an ELF into a fresh machine and resets the CPU to its entry point.
+/// Clears accumulated outputs. Returns false on error (see `last_error`).
+pub fn Sim.load_firmware(mut s: Sim, data: [u8]) -> bool {
+    let profile = blood_esp32_core.ChipProfile.for_chip(to_core_chip(s.chip))
+    let m = blood_esp32_core.Machine.new(profile, 0u32)
+    let loaded = m.load_elf_and_reset(data) catch {
+        _ => {
+            s.last_error = "ELF load failed"
+            s.running = false
+            return false
+        }
+    }
+    let fw = Vec.new<u8>()
+    for b in data {
+        fw.push(b)
+    }
+    s.firmware = fw
+    s.has_firmware = true
+    s.machine = .Some(m)
+    s.uart = Vec.new<u8>()
+    s.gpio_events = Vec.new<blood_esp32_core.GpioEvent>()
+    s.running = false
+    s.halted = false
+    s.exit_code = 0u8
+    s.last_error = ""
+    s.failure = .None
+    s.host_inputs = Map.new<u8, bool>()
+    s.managed_input_pins = Vec.new<u8>()
+    s.input_error = ""
+    s.input_topology_error = ""
+    s.workbench.release_buttons()
+    let _ = loaded
+    s.sync_inputs()
+    true
+}
+
+/// Transactionally replaces both the scene and firmware for the input demo.
+/// The candidate is built beside the current Sim and committed only after scene
+/// construction and ELF loading both succeed. Failure therefore preserves the
+/// current machine, scene, Button sources, run state, and retry image. The
+/// instruction budget and independent diagram-error channel survive success.
+pub fn Sim.load_input_demo(mut s: Sim, data: [u8]) -> bool {
+    let candidate = Sim.new(s.chip)
+    candidate.instructions_per_frame = s.instructions_per_frame
+    candidate.diagram_error = s.diagram_error.clone()
+    let scene = try candidate.workbench.load_input_example()
+    if scene.is_err() {
+        s.last_error = "input scene construction failed"
+        return false
+    }
+    if !candidate.load_firmware(data) {
+        s.last_error = candidate.last_error.clone()
+        return false
+    }
+    std.mem.swap(mut s, mut candidate)
+    true
+}
+
+/// Reloads the last firmware and clears outputs; keeps the workbench wiring.
+/// Returns false when no firmware was ever loaded.
+pub fn Sim.reset(mut s: Sim) -> bool {
+    if !s.has_firmware {
+        return false
+    }
+    let fw = std.mem.take(mut s.firmware)
+    let ok = s.load_firmware(fw.view_of())
+    if !ok {
+        // Reset is atomic on failure: retain the previous image for retry and
+        // leave the previous machine/Button sources untouched.
+        s.firmware = fw
+    }
+    ok
+}
+
+/// Recomputes deterministic core inputs from Blood-owned host/Button state.
+/// Previously managed pins are cleared first so rewiring cannot leave stale levels.
+/// One valid button overrides the direct host fallback on its GPIO; invalid or
+/// conflicting button topologies contribute no override and report diagnostics.
+pub fn Sim.sync_inputs(mut s: Sim) {
+    let buttons = evaluate_button_inputs(s.workbench)
+    s.input_topology_error = std.text.join(buttons.diagnostics, "; ")
+    let effective: Map<u8, bool> = Map.new<u8, bool>()
+    let host_keys = s.host_inputs.keys_view()
+    for pin in host_keys {
+        effective.insert(pin, s.host_inputs.lookup(pin) ?? false)
+    }
+    for level in buttons.levels {
+        effective.insert(level.pin, level.high)
+    }
+
+    let previous = std.mem.take(mut s.managed_input_pins)
+    let next = Vec.new<u8>()
+    let taken = std.mem.take(mut s.machine)
+    let .Some(m) = taken else { return }
+    for pin in previous {
+        let _ = m.clear_gpio_input(pin.to_u32())
+    }
+    let keys = effective.keys_view()
+    for pin in keys {
+        let high = effective.lookup(pin) ?? false
+        if m.set_gpio_input(pin.to_u32(), high) { next.push(pin) }
+    }
+    s.managed_input_pins = next
+    s.machine = .Some(m)
+}
+
+/// Sets a direct host fallback input level. Returns false for an invalid pin
+/// or when no firmware machine is loaded.
+pub fn Sim.set_gpio_input(mut s: Sim, pin: u64, high: bool) -> bool {
+    if pin > 255u64 {
+        s.input_error = "invalid GPIO input pin ${pin}"
+        return false
+    }
+    let taken = std.mem.take(mut s.machine)
+    let .Some(m) = taken else {
+        s.input_error = "no firmware machine for GPIO input"
+        return false
+    }
+    let ok = m.set_gpio_input(pin.to_u32(), high)
+    s.machine = .Some(m)
+    if !ok {
+        s.input_error = "invalid GPIO input pin ${pin}"
+        return false
+    }
+    s.host_inputs.insert(pin.to_u8(), high)
+    s.input_error = ""
+    s.sync_inputs()
+    true
+}
+
+/// Sets one opaque event source on a Blood-owned Button and immediately
+/// synchronizes effective GPIO input. The Button stays pressed until its last
+/// source releases. Returns false for an unknown or non-button part.
+pub fn Sim.set_button_source(mut s: Sim, id: u64, source: u64, pressed: bool) -> bool {
+    if !s.workbench.set_button_source(id, source, pressed) {
+        s.input_error = "unknown or non-button part #${id}"
+        return false
+    }
+    s.input_error = ""
+    s.sync_inputs()
+    true
+}
+
+/// Compatibility wrapper for a single direct source (source id zero).
+pub fn Sim.set_button_pressed(mut s: Sim, id: u64, pressed: bool) -> bool {
+    s.set_button_source(id, 0u64, pressed)
+}
+
+/// Injects an entire UART RX buffer without changing the TX console.
+pub fn Sim.inject_uart_rx(mut s: Sim, data: [u8]) -> bool {
+    let taken = std.mem.take(mut s.machine)
+    let .Some(m) = taken else {
+        s.input_error = "no firmware machine for UART RX"
+        return false
+    }
+    let ok = m.inject_uart_rx(data)
+    s.machine = .Some(m)
+    if !ok {
+        s.input_error = "UART RX FIFO full; input was not partially accepted"
+        return false
+    }
+    s.input_error = ""
+    true
+}
+
+/// Current queued RX count, or zero without a loaded machine.
+pub fn Sim.uart_rx_count(s: Sim) -> u32 {
+    if s.machine is .Some(m) { m.uart_rx_count() } else { 0u32 }
+}
+
+priv fn fault_kind_text(kind: blood_esp32_core.FaultKind) -> str {
+    match kind {
+        .Unmapped => "unmapped",
+        .Misaligned => "misaligned",
+        .BadRegister => "bad-register",
+        .ReadOnly => "read-only",
+    }
+}
+
+/// Latches the first fatal execution error and stops the Blood run flag.
+priv fn Sim.record_failure(mut s: Sim, kind: str, pc: u32, cause: Option<u32>, detail: str) {
+    if s.failure is .Some(_) { return }
+    s.running = false
+    s.last_error = "${kind} at pc ${pc}: ${detail}"
+    let cause64: Option<u64> = match cause {
+        .Some(value) => .Some(value.to_u64()),
+        .None => .None,
+    }
+    s.failure = .Some(FailureSnapshot {
+        kind: kind.clone(),
+        pc: pc.to_u64(),
+        cause: cause64,
+        detail: detail.clone(),
+    })
+}
+
+/// Executes up to `budget` instructions, stopping early on halt or error.
+/// Drains UART bytes and structured GPIO events into the Sim. A fatal error is
+/// latched with structured kind/PC/cause detail and prevents all later steps
+/// until a successful firmware reload.
+pub fn Sim.step_budget(mut s: Sim, budget: u64) -> u64 {
+    if s.failure is .Some(_) { return 0u64 }
+    s.sync_inputs()
+    let taken = std.mem.take(mut s.machine)
+    let .Some(m) = taken else { return 0u64 }
+    let start = m.instructions_executed()
+    for _ in 0..budget {
+        if m.is_halted() {
+            break
+        }
+        let outcome = m.step_once() catch {
+            blood_esp32_core.CpuError.TrapVector { pc: vector } => {
+                let csrs = m.csrs()
+                let cause = csrs.read(blood_esp32_core.CSR_MCAUSE)
+                let mepc = csrs.read(blood_esp32_core.CSR_MEPC) ?? 0u32
+                let mtval = csrs.read(blood_esp32_core.CSR_MTVAL) ?? 0u32
+                s.record_failure("trap-vector", m.pc(), cause, "invalid vector ${vector}; mepc=${mepc}; mtval=${mtval}")
+                break
+            }
+            blood_esp32_core.CpuError.NestedTrap { pc } => {
+                s.record_failure("nested-trap", pc, .None, "exception before mret")
+                break
+            }
+            blood_esp32_core.CpuError.IllegalInstruction { pc, insn } => {
+                s.record_failure("illegal-instruction", pc, .Some(2u32), "insn=${insn}")
+                break
+            }
+            blood_esp32_core.CpuError.AtomicOnC3 { pc, insn } => {
+                s.record_failure("atomic-on-c3", pc, .Some(2u32), "insn=${insn}")
+                break
+            }
+            blood_esp32_core.CpuError.SystemCall { pc, insn } => {
+                let cause: u32 = if insn == 0x0000_0073u32 { 11u32 } else { 3u32 }
+                s.record_failure("system-call", pc, .Some(cause), "insn=${insn}")
+                break
+            }
+            blood_esp32_core.CpuError.AtomicAccessFault { addr, kind } => {
+                let cause: u32 = if kind is .Misaligned { 6u32 } else { 7u32 }
+                s.record_failure("amo-access", m.pc(), .Some(cause), "address=${addr}; kind=${fault_kind_text(kind)}")
+                break
+            }
+            blood_esp32_core.AccessFault { addr, kind, is_write, .. } => {
+                let cause: u32 = if kind is .Misaligned {
+                    if is_write { 6u32 } else { 4u32 }
+                } else {
+                    if is_write { 7u32 } else { 5u32 }
+                }
+                s.record_failure("access-fault", m.pc(), .Some(cause), "address=${addr}; kind=${fault_kind_text(kind)}")
+                break
+            }
+        }
+        if outcome.status is .Halted { exit_code } {
+            s.halted = true
+            s.exit_code = exit_code
+            s.running = false
+            break
+        }
+    }
+    let new_uart = m.take_uart_out()
+    for b in new_uart {
+        s.uart.push(b)
+    }
+    let events = Vec.new<blood_esp32_core.GpioEvent>()
+    let _ = m.drain_gpio_events(mut events)
+    for e in move events {
+        s.gpio_events.push(e)
+    }
+    if s.gpio_events.len() > MAX_GPIO_EVENTS {
+        let len = s.gpio_events.len()
+        s.gpio_events = s.gpio_events.slice(len - MAX_GPIO_EVENTS, len)
+    }
+    let executed = m.instructions_executed() - start
+    s.machine = .Some(m)
+    executed
+}
+
+/// Maps core GPIO pin states to the workbench drive model (only driven pads
+/// are inserted; lookup defaults to high-Z).
+pub fn Sim.drive_map(s: Sim) -> Map<u8, PinDrive> {
+    let drives: Map<u8, PinDrive> = Map.new<u8, PinDrive>()
+    if s.machine is .Some(m) {
+        let count = m.gpio_pin_count()
+        for pin in 0..count {
+            if pin > 255u32 {
+                continue
+            }
+            let st = m.gpio_pin_state(pin)
+            let d = pin_drive_from_registers(st.output_level, st.output_enable, st.func_sel)
+            if !(d is .HighZ) {
+                drives.insert(pin.to_u8(), d)
+            }
+        }
+    }
+    drives
+}
+
+/// Effective host-input levels for snapshot rendering. Only pins managed by
+/// the last synchronization are present; all other pins have no input level.
+pub fn Sim.input_map(s: Sim) -> Map<u8, bool> {
+    let inputs: Map<u8, bool> = Map.new<u8, bool>()
+    if s.machine is .Some(m) {
+        for pin in s.managed_input_pins {
+            inputs.insert(pin, m.gpio_pin_state(pin.to_u32()).input_level)
+        }
+    }
+    inputs
+}
+
+pub fn Sim.run_state(s: Sim) -> RunStateSnapshot {
+    if s.machine is .Some(m) {
+        let halted = m.is_halted()
+        let failed = s.failure is .Some(_)
+        let status: str = if failed {
+            "failed"
+        } else if halted {
+            "halted (exit ${s.exit_code})"
+        } else if s.running {
+            "running"
+        } else {
+            "paused"
+        }
+        return RunStateSnapshot {
+            status,
+            running: s.running && !halted && !failed,
+            pc: m.pc().to_u64(),
+            instructions: m.instructions_executed(),
+            failure: s.failure.clone(),
+        }
+    }
+    RunStateSnapshot { status: "idle", running: false, pc: 0u64, instructions: 0u64, failure: s.failure.clone() }
+}
+
+pub fn Sim.uart_text(s: Sim) -> str {
+    std.text.from_utf8_lossy(s.uart.view_of())
+}
+
+/// Builds the render snapshot for the current simulator state: circuit
+/// evaluation from the live core pin states, run state from the machine,
+/// accumulated UART text, recent GPIO events, and any simulator error.
+pub fn Sim.snapshot(mut s: Sim, cursor: Point) -> RenderSnapshot {
+    s.sync_inputs()
+    let snap = build_snapshot(s.workbench, s.drive_map(), s.input_map(), cursor, s.run_state(), s.uart_text(), false)
+    snap.uart_bytes = s.uart.clone()
+    if s.last_error != "" {
+        snap.diagnostics.push("simulator: ${s.last_error}")
+    }
+    if s.diagram_error != "" {
+        snap.diagnostics.push(s.diagram_error.clone())
+    }
+    if s.input_error != "" {
+        snap.diagnostics.push("input: ${s.input_error}")
+    }
+    if s.input_topology_error != "" {
+        snap.diagnostics.push("input: ${s.input_topology_error}")
+    }
+    let events = Vec.new<GpioEventSnapshot>()
+    for e in s.gpio_events {
+        events.push(GpioEventSnapshot { seq: e.seq, pin: e.pin.to_u64(), high: e.high })
+    }
+    snap.gpio_events = events
+    snap
+}

@@ -1,0 +1,191 @@
+namespace blood_esp32_web
+
+/// Supported board/chip identifier for the workbench.
+@derive(Copy, Eq, Show, std.Hash)
+pub enum Chip {
+    C3,
+    C6,
+}
+
+pub fn chip_name(chip: Chip) -> str {
+    match chip {
+        .C3 => "ESP32-C3",
+        .C6 => "ESP32-C6",
+    }
+}
+
+/// Stable slug used in snapshot JSON and URLs ("esp32-c3").
+pub fn chip_slug(chip: Chip) -> str {
+    match chip {
+        .C3 => "esp32-c3",
+        .C6 => "esp32-c6",
+    }
+}
+
+pub fn chip_from_slug(s: str) -> Option<Chip> {
+    if s == "esp32-c3" { return .Some(Chip.C3) }
+    if s == "esp32-c6" { return .Some(Chip.C6) }
+    .None
+}
+
+/// Number of GPIO pads exposed on the workbench board (C3: GPIO0-21, C6: GPIO0-30).
+pub fn gpio_count(chip: Chip) -> u8 {
+    match chip {
+        .C3 => 22u8,
+        .C6 => 31u8,
+    }
+}
+
+pub fn is_valid_gpio(chip: Chip, pin: u8) -> bool {
+    pin < gpio_count(chip)
+}
+
+/// A board-level connection point: a GPIO pad or the ground pad.
+@derive(Copy, Eq, Show, std.Hash)
+pub enum BoardPin {
+    Gpio(u8),
+    Gnd,
+}
+
+pub fn pin_label(pin: BoardPin) -> str {
+    match pin {
+        .Gpio(n) => "GPIO$n",
+        .Gnd => "GND",
+    }
+}
+
+/// Stable string id used in snapshot JSON and event payloads ("gpio2", "gnd").
+pub fn pin_id(pin: BoardPin) -> str {
+    match pin {
+        .Gpio(n) => "gpio$n",
+        .Gnd => "gnd",
+    }
+}
+
+/// Resolved drive state of a board GPIO pad, as consumed by the circuit solver.
+/// Phase 2: the core translates raw GPIO registers into this per-pin state
+/// (see `pin_drive_from_registers`).
+@derive(Copy, Eq, Show)
+pub enum PinDrive {
+    /// Driven to 3.3 V.
+    High,
+    /// Driven to 0 V.
+    Low,
+    /// Not driven (input / high impedance).
+    HighZ,
+}
+
+pub fn pin_drive_text(d: PinDrive) -> str {
+    match d {
+        .High => "high",
+        .Low => "low",
+        .HighZ => "highz",
+    }
+}
+
+/// GPIO matrix output signal number that routes a pad to the simple GPIO
+/// output register (ESP32 GPIO func_out_sel value 128).
+pub const GPIO_OUT_SIGNAL: u32 = 128u32
+
+/// Translates raw GPIO register state into a pad drive state.
+/// A pad is driven only when output-enabled AND routed to the GPIO output
+/// signal; otherwise it is high-Z. This mirrors the core chip model and keeps
+/// the workbench independent of register layout details.
+pub fn pin_drive_from_registers(out_bit: bool, enable_bit: bool, func_out_sel: u32) -> PinDrive {
+    if !enable_bit || func_out_sel != GPIO_OUT_SIGNAL {
+        return .HighZ
+    }
+    if out_bit { .High } else { .Low }
+}
+
+// --- Board layout (canvas coordinates) ---
+//
+// The board is drawn as a vertical devkit-style rectangle. Even GPIO pads run
+// down the right edge (so GPIO2 faces the example parts), odd pads down the
+// left edge, and the logical GND pad sits at the bottom-right. All layout logic
+// lives here in Blood; the JS shell only draws what the snapshot describes.
+
+pub const BOARD_X: i64 = 64
+pub const BOARD_Y: i64 = 44
+pub const BOARD_W: i64 = 232
+pub const BOARD_H: i64 = 412
+
+/// Radius of a drawn pin pad.
+pub const PIN_RADIUS: i64 = 6
+/// Hit radius for starting/ending a wire on a terminal or pin.
+pub const TERMINAL_HIT_RADIUS: i64 = 14
+
+priv fn gpio_position(chip: Chip, n: u8) -> Point {
+    let count: i64 = gpio_count(chip).to_i64()
+    let idx: i64 = n.to_i64()
+    let top: i64 = BOARD_Y + 72
+    let bottom: i64 = BOARD_Y + BOARD_H - 58
+    if idx % 2 == 0 {
+        let rows: i64 = (count + 1) / 2
+        let row: i64 = idx / 2
+        let span: i64 = if rows > 1 { (bottom - top) / (rows - 1) } else { 0 }
+        Point { x: BOARD_X + BOARD_W, y: top + row * span }
+    } else {
+        let rows: i64 = count / 2
+        let row: i64 = idx / 2
+        let span: i64 = if rows > 1 { (bottom - top) / (rows - 1) } else { 0 }
+        Point { x: BOARD_X, y: top + row * span }
+    }
+}
+
+/// Canvas position of a board pin pad center.
+pub fn pin_position(chip: Chip, pin: BoardPin) -> Point {
+    match pin {
+        .Gnd => Point { x: BOARD_X + BOARD_W, y: BOARD_Y + BOARD_H - 8 },
+        .Gpio(n) => gpio_position(chip, n),
+    }
+}
+
+/// All board pins of `chip`, in drawing order (GPIOs ascending, then GND).
+pub fn board_pins(chip: Chip) -> Vec<BoardPin> {
+    let pins = Vec.new<BoardPin>()
+    for n in 0..gpio_count(chip) {
+        pins.push(BoardPin.Gpio(n))
+    }
+    pins.push(BoardPin.Gnd)
+    pins
+}
+
+test "board pins and layout" {
+    assert gpio_count(Chip.C3) == 22u8
+    assert gpio_count(Chip.C6) == 31u8
+    assert is_valid_gpio(Chip.C3, 21u8)
+    assert !is_valid_gpio(Chip.C3, 22u8)
+    assert is_valid_gpio(Chip.C6, 30u8)
+    assert !is_valid_gpio(Chip.C6, 31u8)
+    assert pin_label(BoardPin.Gpio(2u8)) == "GPIO2"
+    assert pin_id(BoardPin.Gpio(2u8)) == "gpio2"
+    assert pin_id(BoardPin.Gnd) == "gnd"
+    assert chip_slug(Chip.C3) == "esp32-c3"
+    assert chip_from_slug("esp32-c6") == .Some(Chip.C6)
+    assert chip_from_slug("esp32-h2") == .None
+    let pins = board_pins(Chip.C3)
+    assert pins.len() == 23u64
+    // distinct positions for distinct pins
+    let a = pin_position(Chip.C3, BoardPin.Gpio(0u8))
+    let b = pin_position(Chip.C3, BoardPin.Gpio(1u8))
+    assert a.x != b.x || a.y != b.y
+    let gnd = pin_position(Chip.C3, BoardPin.Gnd)
+    assert gnd.x == BOARD_X + BOARD_W
+    assert gnd.y == BOARD_Y + BOARD_H - 8
+    let gpio2 = pin_position(Chip.C3, BoardPin.Gpio(2u8))
+    assert gpio2.x == BOARD_X + BOARD_W
+}
+
+test "pin drive from registers" {
+    assert pin_drive_from_registers(true, true, 128u32) is .High
+    assert pin_drive_from_registers(false, true, 128u32) is .Low
+    assert pin_drive_from_registers(true, false, 128u32) is .HighZ
+    assert pin_drive_from_registers(false, false, 128u32) is .HighZ
+    // routed to a peripheral signal instead of the GPIO output register
+    assert pin_drive_from_registers(true, true, 0u32) is .HighZ
+    assert pin_drive_from_registers(true, true, 129u32) is .HighZ
+    assert pin_drive_text(PinDrive.High) == "high"
+    assert pin_drive_text(PinDrive.Low) == "low"
+    assert pin_drive_text(PinDrive.HighZ) == "highz"
+}

@@ -1,0 +1,364 @@
+namespace blood_esp32_web
+
+/// Circuit diagnostics. These are reported to the user, never silently ignored.
+@derive(Copy, Eq, Show)
+pub enum CircuitDiag {
+    /// A high-driven GPIO reaches parts but no path to GND exists.
+    MissingGround { pin: u8 },
+    /// An LED is oriented cathode-toward-GPIO in a solved path; it blocks current.
+    ReverseLed { part_id: u64 },
+    /// Parts/wires form a cycle (including a part shorted by a wire).
+    InvalidLoop,
+    /// Solved current exceeds the LED rated current.
+    Overcurrent { part_id: u64, current_ua: u64 },
+    /// A high-driven GPIO is wired directly to GND.
+    ShortCircuit { pin: u8 },
+}
+
+pub fn diag_text(d: CircuitDiag) -> str {
+    match d {
+        .MissingGround { pin } => "GPIO${pin}: no path to GND (missing ground)",
+        .ReverseLed { part_id } => "LED #${part_id} is reversed (cathode toward GPIO); no current flows",
+        .InvalidLoop => "invalid loop: parts/wires form a cycle",
+        .Overcurrent { part_id, current_ua } => "overcurrent: ${current_ua} uA through part #${part_id} (rated ${LED_RATED_CURRENT_UA} uA)",
+        .ShortCircuit { pin } => "GPIO${pin} is shorted directly to GND",
+    }
+}
+
+/// Result of evaluating the external circuit for one set of pin drive states.
+pub struct CircuitResult {
+    /// LED brightness per part id, in per-mille 0..=1000.
+    brightness: Map<u64, u64>,
+    diagnostics: Vec<CircuitDiag>,
+}
+
+pub fn CircuitResult.new() -> CircuitResult {
+    CircuitResult {
+        brightness: Map.new<u64, u64>(),
+        diagnostics: Vec.new<CircuitDiag>(),
+    }
+}
+
+pub fn CircuitResult.brightness_of(r: CircuitResult, part_id: u64) -> u64 {
+    r.brightness.lookup(part_id) ?? 0u64
+}
+
+pub fn CircuitResult.has_diag(r: CircuitResult, d: CircuitDiag) -> bool {
+    r.diagnostics.contains(d)
+}
+
+/// High drive voltage in millivolts.
+pub const DRIVE_HIGH_MV: u64 = 3300u64
+/// Cap on enumerated simple paths per driven pin (keeps the solver bounded).
+pub const MAX_PATHS: u64 = 64u64
+
+// --- Solver internals ---
+//
+// Explicitly limited model, NOT a SPICE solver:
+// - Wires join terminals into electrical nodes (union-find).
+// - Each part is an edge between the nodes of its two terminals.
+// - Only high-driven GPIO pads are sources; paths are simple (cycle-free)
+//   series chains from a source node to the GND node, enumerated with DFS.
+// - Low/high-Z pins contribute no current in this model (no sink solving).
+// - Current: I = (V_drive - sum(LED forward drops)) / R_series, with a 1 ohm
+//   minimum so a resistor-less path reports overcurrent instead of dividing
+//   by zero. Brightness = I / rated current, clamped to 1000 per-mille.
+
+struct Nodes {
+    index: Map<TerminalRef, u64>,
+    parent: Vec<u64>,
+    count: u64,
+}
+
+priv fn Nodes.node(mut n: Nodes, t: TerminalRef) -> u64 {
+    let existing = n.index.lookup(t)
+    if existing is .Some(i) {
+        return i
+    }
+    let i = n.count
+    n.count = i + 1u64
+    n.index.insert(t, i)
+    n.parent.push(i)
+    i
+}
+
+priv fn find(n: Nodes, i: u64) -> u64 {
+    loop (cur: u64 = i) {
+        let p = n.parent[cur]
+        if p == cur {
+            break cur
+        }
+        continue(p)
+    }
+}
+
+priv fn union(mut n: Nodes, a: u64, b: u64) {
+    let ra = find(n, a)
+    let rb = find(n, b)
+    if ra != rb {
+        n.parent[ra] = rb
+    }
+}
+
+/// A part viewed as an edge between two electrical nodes.
+struct PartEdge {
+    a: u64,
+    b: u64,
+    part_id: u64,
+    kind: PartKind,
+    /// Terminal sitting on node `a`.
+    term_a: Terminal,
+    /// Terminal sitting on node `b`.
+    term_b: Terminal,
+    ohms: u64,
+    forward_mv: u64,
+}
+
+struct CircuitGraph {
+    nodes: Nodes,
+    edges: Vec<PartEdge>,
+    /// Root node of the GND pad.
+    gnd: u64,
+}
+
+priv fn build_graph(w: Workbench) -> CircuitGraph {
+    let nodes = Nodes {
+        index: Map.new<TerminalRef, u64>(),
+        parent: Vec.new<u64>(),
+        count: 0u64,
+    }
+    for part in w.parts {
+        if part.kind is .Button { continue }
+        let ts = terminals_for(part.kind)
+        for t in ts {
+            let _ = nodes.node(TerminalRef.Part { part_id: part.id, terminal: t })
+        }
+    }
+    let gnd_idx = nodes.node(TerminalRef.Board(BoardPin.Gnd))
+    for wire in w.wires {
+        // Button wiring belongs exclusively to the digital input model. Do
+        // not even union its nodes into the LED circuit.
+        if w.ref_is_button(wire.from) || w.ref_is_button(wire.to) { continue }
+        let a = nodes.node(wire.from)
+        let b = nodes.node(wire.to)
+        union(mut nodes, a, b)
+    }
+    let edges = Vec.new<PartEdge>()
+    for part in w.parts {
+        if part.kind is .Button { continue }
+        let ts = terminals_for(part.kind)
+        let ta = ts[0]
+        let tb = ts[1]
+        let .Some(ia) = nodes.index.lookup(TerminalRef.Part { part_id: part.id, terminal: ta }) else { continue }
+        let .Some(ib) = nodes.index.lookup(TerminalRef.Part { part_id: part.id, terminal: tb }) else { continue }
+        edges.push(PartEdge {
+            a: find(nodes, ia),
+            b: find(nodes, ib),
+            part_id: part.id,
+            kind: part.kind,
+            term_a: ta,
+            term_b: tb,
+            ohms: part.ohms,
+            forward_mv: part.forward_mv,
+        })
+    }
+    CircuitGraph { nodes, edges, gnd: find(nodes, gnd_idx) }
+}
+
+/// One traversal step of a solved path, in source-to-GND order.
+struct Step {
+    part_id: u64,
+    kind: PartKind,
+    enter: Terminal,
+    exit: Terminal,
+    ohms: u64,
+    forward_mv: u64,
+}
+
+struct Frame {
+    node: u64,
+    /// Edge index used to enter this node; `std.u64.MAX` for the source.
+    via_edge: u64,
+}
+
+struct Search {
+    paths: Vec<Vec<Step>>,
+    loop_found: bool,
+    capped: bool,
+}
+
+priv fn record_path(mut s: Search, stack: [Frame], edges: [PartEdge]) {
+    let steps = Vec.new<Step>()
+    let prev = stack[0].node
+    for i in 1..stack.len() {
+        let f = stack[i]
+        let e = edges[f.via_edge]
+        let enter: Terminal = if e.a == prev { e.term_a } else { e.term_b }
+        let exit: Terminal = if e.a == prev { e.term_b } else { e.term_a }
+        steps.push(Step {
+            part_id: e.part_id,
+            kind: e.kind,
+            enter,
+            exit,
+            ohms: e.ohms,
+            forward_mv: e.forward_mv,
+        })
+        prev = f.node
+    }
+    s.paths.push(steps)
+}
+
+/// Enumerates all simple paths from `u` to `target` through part edges.
+/// Cycles encountered along the way set `loop_found`.
+priv fn dfs(u: u64, target: u64, edges: [PartEdge], mut stack: Vec<Frame>, mut s: Search) {
+    if s.capped {
+        return
+    }
+    if u == target {
+        record_path(mut s, stack, edges)
+        if s.paths.len() >= MAX_PATHS {
+            s.capped = true
+        }
+        return
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let v: u64 = if e.a == u {
+            e.b
+        } else if e.b == u {
+            e.a
+        } else {
+            continue
+        }
+        let last = stack[stack.len() - 1u64]
+        if last.via_edge == i {
+            continue
+        }
+        let on_path = false
+        for f in stack {
+            if f.node == v {
+                on_path = true
+            }
+        }
+        if on_path {
+            s.loop_found = true
+            continue
+        }
+        stack.push(Frame { node: v, via_edge: i })
+        dfs(v, target, edges, mut stack, mut s)
+        let _ = stack.pop() ?? Frame { node: 0u64, via_edge: 0u64 }
+        if s.capped {
+            return
+        }
+    }
+}
+
+priv fn has_incident_edge(edges: [PartEdge], node: u64) -> bool {
+    for e in edges {
+        if e.a == node || e.b == node {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_diag(mut r: CircuitResult, d: CircuitDiag) {
+    if !r.diagnostics.contains(d) {
+        r.diagnostics.push(d)
+    }
+}
+
+/// Evaluates one solved series path (source-to-GND order) and merges the
+/// result: LED brightness (max across paths) and diagnostics (deduplicated).
+priv fn eval_path(steps: [Step], drive_mv: u64, mut result: CircuitResult) {
+    let r_total = 0u64
+    let v_drop = 0u64
+    let blocked = false
+    let first_part = 0u64
+    let first_led = 0u64
+    for st in steps {
+        if first_part == 0u64 {
+            first_part = st.part_id
+        }
+        if st.kind is .Resistor {
+            r_total = r_total + st.ohms
+        } else {
+            if first_led == 0u64 {
+                first_led = st.part_id
+            }
+            if st.enter is .Anode && st.exit is .Cathode {
+                v_drop = v_drop + st.forward_mv
+            } else {
+                blocked = true
+                push_diag(mut result, CircuitDiag.ReverseLed { part_id: st.part_id })
+            }
+        }
+    }
+    if blocked {
+        return
+    }
+    if drive_mv <= v_drop {
+        return
+    }
+    let v_remaining = drive_mv - v_drop
+    // 1 ohm minimum stands in for wire/GPIO impedance so a resistor-less path
+    // is reported as overcurrent instead of dividing by zero.
+    let r_eff: u64 = if r_total == 0u64 { 1u64 } else { r_total }
+    let current_ua = v_remaining * 1000u64 / r_eff
+    if current_ua > LED_RATED_CURRENT_UA {
+        let pid: u64 = if first_led != 0u64 { first_led } else { first_part }
+        push_diag(mut result, CircuitDiag.Overcurrent { part_id: pid, current_ua })
+    }
+    let bright = std.num.min(current_ua * 1000u64 / LED_RATED_CURRENT_UA, 1000u64)
+    for st in steps {
+        if st.kind is .Led {
+            let old = result.brightness.lookup(st.part_id) ?? 0u64
+            if bright > old {
+                result.brightness.insert(st.part_id, bright)
+            }
+        }
+    }
+}
+
+/// Evaluates the external circuit for the given per-pin drive states.
+///
+/// Limited to simple series paths from a high-driven GPIO to GND; low and
+/// high-Z pins are not solved as sinks, parallel paths beyond `MAX_PATHS` are
+/// not enumerated, and node voltages are not computed (no SPICE).
+pub fn evaluate_circuit(w: Workbench, drives: Map<u8, PinDrive>) -> CircuitResult {
+    let result = CircuitResult.new()
+    let graph = build_graph(w)
+    for pin in 0..gpio_count(w.chip) {
+        let drive = drives.lookup(pin) ?? PinDrive.HighZ
+        if !(drive is .High) {
+            continue
+        }
+        let .Some(src_idx) = graph.nodes.index.lookup(TerminalRef.Board(BoardPin.Gpio(pin))) else { continue }
+        let src = find(graph.nodes, src_idx)
+        if src == graph.gnd {
+            push_diag(mut result, CircuitDiag.ShortCircuit { pin })
+            continue
+        }
+        let stack = Vec.new<Frame>()
+        stack.push(Frame { node: src, via_edge: std.u64.MAX })
+        let search = Search {
+            paths: Vec.new<Vec<Step>>(),
+            loop_found: false,
+            capped: false,
+        }
+        dfs(src, graph.gnd, graph.edges, mut stack, mut search)
+        if search.loop_found {
+            push_diag(mut result, CircuitDiag.InvalidLoop)
+        }
+        if search.paths.is_empty() {
+            if !search.capped && has_incident_edge(graph.edges, src) {
+                push_diag(mut result, CircuitDiag.MissingGround { pin })
+            }
+            continue
+        }
+        for path in search.paths {
+            eval_path(path, DRIVE_HIGH_MV, mut result)
+        }
+    }
+    result
+}

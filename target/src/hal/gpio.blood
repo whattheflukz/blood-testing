@@ -1,0 +1,59 @@
+namespace blood_esp32_target.hal.gpio
+
+// Minimal GPIO driver: output enable, function select routing, and
+// set/clear via the W1TS/W1TC registers.
+// Ported concepts from esp-hal's Gpio peripheral and esp-pacs GPIO
+// register block.
+
+/// Read a 32-bit register at `addr` (volatile MMIO read).
+priv fn read32(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+/// Write a 32-bit register at `addr` (volatile MMIO write).
+priv fn write32(addr: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(value)
+}
+
+/// GPIO peripheral handle: carries the chip-specific base address.
+@derive(Copy)
+pub struct Gpio {
+    base: u64,
+}
+
+pub fn Gpio.new(base: u64) -> Gpio {
+    Gpio { base: base }
+}
+
+/// Read a pin's deterministic input level from GPIO IN. IO_MUX and pull
+/// configuration are outside this emulator-first HAL subset.
+pub fn Gpio.input_level(g: Gpio, pin: u64) -> bool needs { std.Unsafe } {
+    if pin >= 32u64 { return false }
+    let value = read32(g.base + blood_esp32_target.pac.GPIO_IN)
+    value & (1u32 << pin.to_u32()) != 0u32
+}
+
+/// Enable a pin as an output (GPIO_ENABLE_W1TS).
+pub fn Gpio.enable_output(g: Gpio, pin: u64) needs { std.Unsafe } {
+    let addr = g.base + blood_esp32_target.pac.GPIO_ENABLE_W1TS
+    write32(addr, 1u32 << pin.to_u32())
+}
+
+/// Route a peripheral output signal to a pin via GPIO FUNC_OUT_SEL.
+/// `signal` is the output signal number (128 = simple GPIO output).
+pub fn Gpio.route_output(g: Gpio, pin: u64, signal: u32) needs { std.Unsafe } {
+    let addr = blood_esp32_target.pac.gpio_func_out_sel(g.base, pin)
+    write32(addr, signal)
+}
+
+/// Set a pin high (GPIO_OUT_W1TS).
+pub fn Gpio.set_high(g: Gpio, pin: u64) needs { std.Unsafe } {
+    let addr = g.base + blood_esp32_target.pac.GPIO_OUT_W1TS
+    write32(addr, 1u32 << pin.to_u32())
+}
+
+/// Set a pin low (GPIO_OUT_W1TC).
+pub fn Gpio.set_low(g: Gpio, pin: u64) needs { std.Unsafe } {
+    let addr = g.base + blood_esp32_target.pac.GPIO_OUT_W1TC
+    write32(addr, 1u32 << pin.to_u32())
+}

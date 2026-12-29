@@ -1,0 +1,242 @@
+namespace blood_esp32_builder.linker
+
+// Renders linker configuration from the same core ChipProfile used by the
+// ELF loader. This keeps region addresses and sizes from drifting between the
+// builder and emulator.
+
+/// Maps the builder's chip identifier to the canonical core profile.
+pub fn profile_for(chip: blood_esp32_builder.chip.Chip) -> blood_esp32_core.ChipProfile {
+    match chip {
+        .C3 => blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C3),
+        .C6 => blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C6),
+    }
+}
+
+/// Formats a u64 as a fixed-width hexadecimal linker literal.
+priv fn hex64(value: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = "0x"
+    let shift: u64 = 60u64
+    while true {
+        let nibble: u64 = (value >> shift) & 0xfu64
+        out.push(digits[nibble..nibble + 1u64])
+        if shift == 0u64 { break }
+        shift = shift - 4u64
+    }
+    out
+}
+
+/// Replaces every memory-map token in a linker template.
+pub fn render(template: str, profile: blood_esp32_core.ChipProfile) -> str {
+    let r = profile.regions
+    let out = template.replace("__TEXT_BASE__", hex64(r.text_base.to_u64()))
+    let out = out.replace("__TEXT_SIZE__", hex64(r.text_size))
+    let out = out.replace("__DATA_BASE__", hex64(r.data_base.to_u64()))
+    let out = out.replace("__DATA_SIZE__", hex64(r.data_size))
+    let out = out.replace("__DATA_LMA_BASE__", hex64(r.data_lma_base.to_u64()))
+    let out = out.replace("__DATA_LMA_SIZE__", hex64(r.data_lma_size))
+    let out = out.replace("__HEAP_BASE__", hex64(r.heap_base.to_u64()))
+    let out = out.replace("__HEAP_SIZE__", hex64(r.heap_size))
+    let out = out.replace("__STACK_BASE__", hex64(r.stack_base.to_u64()))
+    let out = out.replace("__STACK_SIZE__", hex64(r.stack_size))
+    let out = out.replace("__STACK_TOP__", hex64(profile.stack_top.to_u64()))
+    let out = out.replace("__IRAM_DRAM_OFFSET__", hex64(profile.iram_dram_offset.to_u64()))
+    out
+}
+
+/// Emits the pre-prologue reset/return stub as LLVM module assembly.
+///
+/// The emulator still seeds SP and ra for legacy raw-code machines. For a
+/// builder-produced ELF, this stub establishes SP from the linker symbol and
+/// saves the incoming ra on the new stack. Blood main runs with a valid stack
+/// and returns to _blood_return, which restores ra without changing a0. The
+/// sentinel halt therefore remains a fallback rather than a required main
+/// convention. Small-data relaxation is disabled by the builder as well.
+pub fn reset_stub(entry_symbol: str) -> str {
+    let lines: Vec<str> = Vec.new()
+    lines.push("module asm \".option push\"")
+    lines.push("module asm \".option norelax\"")
+    lines.push("module asm \".section .text.reset,\\22ax\\22,@progbits\"")
+    lines.push("module asm \".globl _blood_reset\"")
+    lines.push("module asm \".type _blood_reset,@function\"")
+    lines.push("module asm \"_blood_reset:\"")
+    lines.push("module asm \"la sp, _stack_top\"")
+    lines.push("module asm \"addi sp, sp, -16\"")
+    lines.push("module asm \"sw ra, 0(sp)\"")
+    lines.push("module asm \"la ra, _blood_return\"")
+    lines.push("module asm \"la t0, ${entry_symbol}\"")
+    lines.push("module asm \"jr t0\"")
+    lines.push("module asm \".size _blood_reset, .-_blood_reset\"")
+    lines.push("module asm \".globl _blood_return\"")
+    lines.push("module asm \".type _blood_return,@function\"")
+    lines.push("module asm \"_blood_return:\"")
+    lines.push("module asm \"lw ra, 0(sp)\"")
+    lines.push("module asm \"addi sp, sp, 16\"")
+    lines.push("module asm \"ret\"")
+    lines.push("module asm \".size _blood_return, .-_blood_return\"")
+    lines.push("module asm \".option pop\"")
+    std.text.join(lines, "\n")
+}
+
+/// The complete, explicit C/runtime surface rooted by both linker scripts.
+/// Adding a Blood @c_fn runtime export requires updating this list and the
+/// linker EXTERN roots; silently partial firmware is never accepted.
+pub fn expected_runtime_symbols() -> Vec<str> {
+    [
+        "memcpy",
+        "memmove",
+        "memset",
+        "memcmp",
+        "strlen",
+        "_exit",
+        "__blood_blame",
+        "__blood_trap_assertion_failed",
+        "__blood_trap_assertion_failed_id",
+        "__blood_trap_integer_overflow",
+        "__blood_trap_integer_overflow_id",
+        "__blood_trap_overflow_among",
+        "__blood_trap_requires_violation",
+        "__blood_trap_requires_violation_id",
+        "__blood_trap_shift_out_of_bounds",
+        "__blood_trap_shift_out_of_bounds_id",
+        "__blood_trap_arena_out_of_memory",
+        "__blood_trap_heap_budget_exceeded",
+        "__blood_trap_utf8_boundary",
+        "_blood_abi_probe",
+    ]
+}
+
+/// Emits frameless RV32 C-ABI tail trampolines to the exact Blood callees
+/// harvested from discarded frontend wrappers. The public runtime functions
+/// use only 32-bit scalar arguments/results, so ILP32 C and Blood register
+/// placement matches for these fixed signatures. No stack, TLS, arena, or
+/// host-runtime frame is created here; all algorithms remain in Blood.
+pub const PHASE3_HANDLER_SYMBOL: str = "blood_esp32_rt_phase3_handler"
+
+/// Phase 3 glue is emitted only for the explicit phase3 fixture entries.
+pub fn phase3_requested(entry_prefix: str) -> bool {
+    entry_prefix.contains(".phase3.") && entry_prefix.ends_with("_main$")
+}
+
+pub fn runtime_trampolines(symbols: Map<str, str>) -> str fails { std.Malformed } {
+    let names = expected_runtime_symbols()
+    let has_phase3 = symbols.contains(PHASE3_HANDLER_SYMBOL)
+    let expected_len = names.len() + if has_phase3 { 1u64 } else { 0u64 }
+    if symbols.len() != expected_len {
+        fail std.Malformed { at: 0 }
+    }
+    let lines: Vec<str> = Vec.new()
+    lines.push("module asm \".option push\"")
+    lines.push("module asm \".option norelax\"")
+    lines.push("module asm \".section .text.runtime,\\22ax\\22,@progbits\"")
+    for c_name in names {
+        let target = symbols.get_cloned(c_name) ?? ""
+        if target.is_empty() {
+            fail std.Malformed { at: 0 }
+        }
+        lines.push("module asm \".globl ${c_name}\"")
+        lines.push("module asm \".type ${c_name},@function\"")
+        lines.push("module asm \"${c_name}:\"")
+        // RV32 C places scalar arguments 9/10 at 0(sp)/4(sp), while the
+        // Blood fastcc probe receives them in t3/t4. This explicit mapping is
+        // limited to the probe's fixed ten-u32 signature; all other runtime
+        // entries have at most three scalar arguments and need no shuffle.
+        if c_name == "_blood_abi_probe" {
+            lines.push("module asm \"lw t3, 0(sp)\"")
+            lines.push("module asm \"lw t4, 4(sp)\"")
+        }
+        lines.push("module asm \"la t0, ${target}\"")
+        lines.push("module asm \"jr t0\"")
+        lines.push("module asm \".size ${c_name}, .-${c_name}\"")
+    }
+    lines.push("module asm \".option pop\"")
+    std.text.join(lines, "\n")
+}
+
+/// Minimal reset/trap/ABI glue for the Phase 3 fixture only. The Blood handler
+/// owns trap policy and validation; this frame merely preserves the interrupted
+/// integer context and enters/exits machine mode. No interrupt or nested-trap
+/// support is implied.
+pub fn phase3_glue(symbols: Map<str, str>) -> str fails { std.Malformed } {
+    let target = symbols.get_cloned(PHASE3_HANDLER_SYMBOL) ?? ""
+    if target.is_empty() {
+        fail std.Malformed { at: 0 }
+    }
+    let lines: Vec<str> = Vec.new()
+    lines.push("module asm \".option push\"")
+    lines.push("module asm \".option norelax\"")
+    lines.push("module asm \".section .text.phase3,\\22ax\\22,@progbits\"")
+
+    lines.push("module asm \".globl _blood_phase3_install\"")
+    lines.push("module asm \".type _blood_phase3_install,@function\"")
+    lines.push("module asm \"_blood_phase3_install:\"")
+    lines.push("module asm \"la t0, _blood_phase3_handler\"")
+    lines.push("module asm \"csrw mtvec, t0\"")
+    lines.push("module asm \"li a0, 0\"")
+    lines.push("module asm \"ret\"")
+    lines.push("module asm \".size _blood_phase3_install, .-_blood_phase3_install\"")
+
+    lines.push("module asm \".balign 4\"")
+    lines.push("module asm \".globl _blood_phase3_illegal\"")
+    lines.push("module asm \".type _blood_phase3_illegal,@function\"")
+    lines.push("module asm \"_blood_phase3_illegal:\"")
+    lines.push("module asm \".word 0xffffffff\"")
+    lines.push("module asm \"li a0, 0\"")
+    lines.push("module asm \"ret\"")
+    lines.push("module asm \".size _blood_phase3_illegal, .-_blood_phase3_illegal\"")
+
+    let reads = [
+        ("_blood_phase3_read_mepc", "mepc"),
+        ("_blood_phase3_read_mcause", "mcause"),
+        ("_blood_phase3_read_mtval", "mtval"),
+        ("_blood_phase3_read_mstatus", "mstatus"),
+    ]
+    for pair in reads {
+        let name = pair.0
+        let csr = pair.1
+        lines.push("module asm \".globl ${name}\"")
+        lines.push("module asm \".type ${name},@function\"")
+        lines.push("module asm \"${name}:\"")
+        lines.push("module asm \"csrr a0, ${csr}\"")
+        lines.push("module asm \"ret\"")
+        lines.push("module asm \".size ${name}, .-${name}\"")
+    }
+    lines.push("module asm \".globl _blood_phase3_write_mepc\"")
+    lines.push("module asm \".type _blood_phase3_write_mepc,@function\"")
+    lines.push("module asm \"_blood_phase3_write_mepc:\"")
+    lines.push("module asm \"csrw mepc, a0\"")
+    lines.push("module asm \"li a0, 0\"")
+    lines.push("module asm \"ret\"")
+    lines.push("module asm \".size _blood_phase3_write_mepc, .-_blood_phase3_write_mepc\"")
+
+    lines.push("module asm \".balign 16\"")
+    lines.push("module asm \".globl _blood_phase3_handler\"")
+    lines.push("module asm \".type _blood_phase3_handler,@function\"")
+    lines.push("module asm \"_blood_phase3_handler:\"")
+    lines.push("module asm \"addi sp, sp, -128\"")
+    let saved: Vec<(str, i64)> = [
+        ("ra", 0), ("gp", 4), ("tp", 8),
+        ("t0", 12), ("t1", 16), ("t2", 20),
+        ("s0", 24), ("s1", 28),
+        ("a0", 32), ("a1", 36), ("a2", 40), ("a3", 44),
+        ("a4", 48), ("a5", 52), ("a6", 56), ("a7", 60),
+        ("s2", 64), ("s3", 68), ("s4", 72), ("s5", 76),
+        ("s6", 80), ("s7", 84), ("s8", 88), ("s9", 92),
+        ("s10", 96), ("s11", 100),
+        ("t3", 104), ("t4", 108), ("t5", 112), ("t6", 116),
+    ]
+    for item in saved {
+        lines.push("module asm \"sw ${item.0}, ${item.1}(sp)\"")
+    }
+    lines.push("module asm \"la t0, ${target}\"")
+    lines.push("module asm \"li a0, 0\"")
+    lines.push("module asm \"jalr t0\"")
+    for item in saved {
+        lines.push("module asm \"lw ${item.0}, ${item.1}(sp)\"")
+    }
+    lines.push("module asm \"addi sp, sp, 128\"")
+    lines.push("module asm \"mret\"")
+    lines.push("module asm \".size _blood_phase3_handler, .-_blood_phase3_handler\"")
+    lines.push("module asm \".option pop\"")
+    std.text.join(lines, "\n")
+}

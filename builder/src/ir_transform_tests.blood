@@ -1,0 +1,305 @@
+namespace blood_esp32_builder.ir
+
+// Tests for the LLVM IR retargeting transformation.
+// Note: in Blood strings, "$$" is a literal "$" (single "$" starts
+// interpolation), so IR symbol names like blood$pkg$hash are written
+// with doubled dollars below.
+
+test "ssa_name_of_assignment extracts SSA name" {
+    let line = "  %csp_2 = inttoptr i64 %r_2 to ptr"
+    assert ssa_name_of_assignment(line, "inttoptr") == "csp_2"
+    let line2 = "  %r_3 = load i32, ptr %clp_2, align 4"
+    assert ssa_name_of_assignment(line2, "load") == "r_3"
+}
+
+test "references_raw_ptr matches pointer operands" {
+    assert references_raw_ptr("  %r_3 = load i32, ptr %clp_2, align 4", "clp_2")
+    assert references_raw_ptr("  store i32 %r_3, ptr %csp_2, align 4", "csp_2")
+    assert !references_raw_ptr("  %r_3 = load i32, ptr %other, align 4", "clp_2")
+    // Word boundary: %clp_2 should not match %clp_20
+    assert !references_raw_ptr("  %r_3 = load i32, ptr %clp_20, align 4", "clp_2")
+}
+
+test "brace_delta counts braces" {
+    assert brace_delta("define void @f() {") == 1
+    assert brace_delta("}") == -1
+    assert brace_delta("  store i32 %r_3, ptr %csp_2, align 4") == 0
+}
+
+test "replace_target_features swaps the features string" {
+    let line = "attributes #0 = { nounwind \"target-cpu\"=\"generic\" \"target-features\"=\"+simd128,+bulk-memory\" }"
+    let out = replace_target_features(line, "+m,+c")
+    assert out.contains("\"target-features\"=\"+m,+c\"")
+    assert !out.contains("simd128")
+}
+
+test "extract_symbol_name extracts full mangled name" {
+    let line = "define hidden fastcc noundef i8 @blood$$pkg_entry$$abc123() inlinehint #0 {"
+    assert extract_symbol_name(line, "blood$$pkg_entry$$") == "blood$$pkg_entry$$abc123"
+}
+
+test "transform rewrites datalayout triple and features" {
+    let source = "target datalayout = \"e-m:e-p:32:32-p10:8:8-i64:64-n32:64-S128\"\ntarget triple = \"wasm32-unknown-unknown\"\nattributes #0 = { \"target-features\"=\"+simd128\" }\n"
+    let result = transform(source, "+m,+c", "blood$$nonexistent$$")
+    assert result.text.contains("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"")
+    assert result.text.contains("target triple = \"riscv32-unknown-none-elf\"")
+    assert result.text.contains("\"target-features\"=\"+m,+c\"")
+}
+
+test "transform marks inttoptr-derived load and store volatile" {
+    let source = "define internal fastcc i32 @read(i64 %arg_0) {\nentry:\n  %r_2 = load i64, ptr %slot_0, align 8\n  %clp_2 = inttoptr i64 %r_2 to ptr\n  %r_3 = load i32, ptr %clp_2, align 4\n  ret i32 %r_3\n}\ndefine internal fastcc i8 @write(i64 %arg_0, i32 %arg_1) {\nentry:\n  %r_2 = load i64, ptr %slot_0, align 8\n  %csp_2 = inttoptr i64 %r_2 to ptr\n  store i32 %arg_1, ptr %csp_2, align 4\n  ret i8 0\n}\n"
+    let result = transform(source, "+m,+c", "blood$$nonexistent$$")
+    assert result.text.contains("load volatile i32, ptr %clp_2")
+    assert result.text.contains("store volatile i32 %arg_1, ptr %csp_2")
+    // Non-raw load must NOT be volatile
+    assert result.text.contains("load i64, ptr %slot_0")
+    assert !result.text.contains("load volatile i64")
+}
+
+test "transform strips llvm.used and export wrappers" {
+    let source = "define ccc zeroext i8 @exported_fn() \"wasm-export-name\"=\"exported_fn\" #0 {\nentry:\n  %x = alloca [12 x i64], align 8\n  ret i8 0\n}\n@llvm.used = appending global [1 x ptr] [ptr @exported_fn], section \"llvm.metadata\"\ndefine hidden fastcc i8 @real_entry() #0 {\nentry:\n  ret i8 0\n}\n"
+    let result = transform(source, "+m,+c", "blood$$nonexistent$$")
+    assert !result.text.contains("wasm-export-name")
+    assert !result.text.contains("@llvm.used")
+    assert !result.text.contains("exported_fn")
+    assert result.text.contains("real_entry")
+}
+
+test "transform finds entry symbol" {
+    let source = "define hidden fastcc noundef i8 @blood$$myapp_myapp.main$$deadbeef() #0 {\nentry:\n  ret i8 0\n}\n"
+    let result = transform(source, "+m,+c", "blood$$myapp_myapp.main$$")
+    assert result.entry_symbol == "blood$$myapp_myapp.main$$deadbeef"
+}
+
+// --- Validation tests ---
+
+test "validate: clean IR passes with no errors" {
+    let source = "target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"\ntarget triple = \"riscv32-unknown-none-elf\"\ndefine hidden fastcc i8 @main() {\nentry:\n  ret i8 0\n}\n"
+    let result = validate_raw_ir(source)
+    assert result.ok
+    // No errors — warnings about externals are acceptable
+    for d in result.diagnostics {
+        assert d.severity is .Warning
+    }
+}
+
+test "validate: rejects llvm.wasm intrinsic calls" {
+    let source = "define void @f() {\nentry:\n  call void @llvm.wasm.memory.grow.i32(i32 0, i32 1)\n  ret void\n}\n"
+    let result = validate_raw_ir(source)
+    assert !result.ok
+    let found = false
+    for d in result.diagnostics {
+        if d.severity is .Error && d.message.contains("wasm intrinsic") {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "validate: rejects thread_local definitions" {
+    let source = "@my_tls = thread_local global i32 0, align 4\n"
+    let result = validate_raw_ir(source)
+    assert !result.ok
+    let found = false
+    for d in result.diagnostics {
+        if d.severity is .Error && d.message.contains("thread_local global definition") {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "validate: warns on thread_local external declarations (C6 known-good pattern)" {
+    // The known-good C6 build has four thread_local external declarations
+    // left over from @export wrapper stripping. They must NOT be rejected.
+    let source = "@__blood_arena_base = external hidden thread_local global ptr, align 8\n@__blood_rt_tls = external thread_local global [512 x i8], align 16\ndefine hidden fastcc i8 @main() {\nentry:\n  ret i8 0\n}\n"
+    let result = validate_raw_ir(source)
+    assert result.ok
+    let found = false
+    for d in result.diagnostics {
+        if d.severity is .Warning && d.message.contains("thread_local external") {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "validate: rejects i128 in instructions" {
+    let source = "define i128 @f(i128 %a, i128 %b) {\nentry:\n  %r = add i128 %a, %b\n  ret i128 %r\n}\n"
+    let result = validate_raw_ir(source)
+    assert !result.ok
+    let found = false
+    for d in result.diagnostics {
+        if d.severity is .Error && d.message.contains("i128") {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "validate: allows i128 in datalayout string only" {
+    // The raw wasm datalayout contains "i128:128" which the transform rewrites.
+    let source = "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm32-unknown-unknown\"\ndefine hidden fastcc i8 @main() {\nentry:\n  ret i8 0\n}\n"
+    let result = validate_raw_ir(source)
+    assert result.ok
+    // No i128 error should be reported
+    for d in result.diagnostics {
+        if d.severity is .Error {
+            assert !d.message.contains("i128")
+        }
+    }
+}
+
+test "validate: warns on available_externally" {
+    let source = "define available_externally fastcc i8 @helper(i64 %x) {\nentry:\n  ret i8 0\n}\n"
+    let result = validate_raw_ir(source)
+    assert result.ok
+    let found = false
+    for d in result.diagnostics {
+        if d.severity is .Warning && d.message.contains("available_externally") {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "validate: warns on external global declarations" {
+    let source = "@.fn_abc123 = external hidden constant i8\n@__blood_buf_empty = external hidden global [8 x i8], align 64\ndefine hidden fastcc i8 @main() {\nentry:\n  ret i8 0\n}\n"
+    let result = validate_raw_ir(source)
+    assert result.ok
+    let warning_count: u64 = 0
+    for d in result.diagnostics {
+        if d.severity is .Warning && d.message.contains("external global") {
+            warning_count = warning_count + 1
+        }
+    }
+    assert warning_count == 2
+}
+
+test "validate: known-good C3 pattern passes" {
+    // Mimics the known-good C3 raw IR: no thread_local, i128 only in
+    // datalayout, one available_externally, several external globals.
+    let source = "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm32-unknown-unknown\"\n@.blame_caller = external hidden unnamed_addr constant [7 x i8], align 1\n@.fn_abc = external hidden constant i8\n@__blood_buf_empty = external hidden global [8 x i8], align 64\ndefine available_externally fastcc i8 @blood$$std.ffi.ffi_ptr_nonnull$$hash(i64 %x) {\nentry:\n  ret i8 0\n}\ndefine hidden fastcc i8 @blood$$pkg_main$$hash() {\nentry:\n  ret i8 0\n}\nattributes #0 = { \"target-features\"=\"+simd128,+bulk-memory\" }\n"
+    let result = validate_raw_ir(source)
+    assert result.ok
+}
+
+test "validate: known-good C6 pattern passes (with thread_local externals)" {
+    // Mimics the known-good C6 raw IR: four thread_local external
+    // declarations from @export wrapper stripping, plus the C3 patterns.
+    let source = "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm32-unknown-unknown\"\n@__blood_arena_base = external hidden thread_local global ptr, align 8\n@__blood_arena_drops = external hidden thread_local global ptr, align 8\n@__blood_arena_wm = external hidden thread_local global i64, align 8\n@__blood_rt_tls = external thread_local global [512 x i8], align 16\n@.blame_caller = external hidden unnamed_addr constant [7 x i8], align 1\n@.fn_abc = external hidden constant i8\ndefine available_externally fastcc i8 @helper(i64 %x) {\nentry:\n  ret i8 0\n}\ndefine hidden fastcc i8 @main() {\nentry:\n  ret i8 0\n}\n"
+    let result = validate_raw_ir(source)
+    assert result.ok
+}
+
+test "validate: ignores patterns inside string literals and comments" {
+    let source = "@.str = private constant [51 x i8] c\"call @llvm.wasm.memory.grow i128 thread_local\\00\"\n@.x = global i32 0 ; i128 thread_local\n"
+    let result = validate_raw_ir(source)
+    assert result.ok
+    for d in result.diagnostics {
+        assert d.severity is .Warning
+    }
+}
+
+test "validate: escaped quotes do not expose string payloads" {
+    let source = "@.str = private constant [19 x i8] c\"quoted \\\"i128\\\" text\\00\"\n"
+    let result = validate_raw_ir(source)
+    assert result.ok
+    for d in result.diagnostics {
+        assert d.severity is .Warning
+    }
+}
+
+test "freestanding transform strips wrappers and harvests exact Blood callees" {
+    let target = "blood$$pkg.runtime.memcpy$$0123456789abcdef"
+    let source = "define internal fastcc i32 @blood$$pkg.runtime.memcpy$$0123456789abcdef(i32 %x) {\nentry:\n  ret i32 %x\n}\ndefine ccc i32 @blood_esp32_rt_memcpy(i32 %p0) \"wasm-export-name\"=\"blood_esp32_rt_memcpy\" #0 {\nentry:\n  %xframe = alloca [12 x i64], align 8\n  %r = call fastcc i32 @blood$$pkg.runtime.memcpy$$0123456789abcdef(i32 %p0)\n  ret i32 %r\n}\ndefine ccc i8 @host_entry() \"wasm-export-name\"=\"host_entry\" #0 {\nentry:\n  %tls = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  ret i8 0\n}\n"
+    let result = transform_freestanding(source, "+m,+c", "blood$$none$$", Map.new<str, str>())
+    assert (result.runtime_symbols.get_cloned("memcpy") ?? "") == target
+    assert result.text.contains("define hidden fastcc i32 @blood$$pkg.runtime.memcpy$$0123456789abcdef")
+    assert !result.text.contains("define internal fastcc i32 @blood$$pkg.runtime.memcpy")
+    assert !result.text.contains("wasm-export-name")
+    assert !result.text.contains("xframe")
+    assert !result.text.contains("llvm.threadlocal.address")
+    assert !result.text.contains("host_entry")
+}
+
+test "freestanding transform preserves the explicit phase3 handler callee" {
+    let target = "blood$$pkg.phase3.trap_handler$$0123456789abcdef"
+    let source = "define internal fastcc i32 @blood$$pkg.phase3.trap_handler$$0123456789abcdef(i32 %x) {\nentry:\n  ret i32 %x\n}\ndefine ccc i32 @blood_esp32_rt_phase3_handler(i32 %p0) \"wasm-export-name\"=\"blood_esp32_rt_phase3_handler\" #0 {\nentry:\n  %r = call fastcc i32 @blood$$pkg.phase3.trap_handler$$0123456789abcdef(i32 %p0)\n  ret i32 %r\n}\n"
+    let result = transform_freestanding(source, "+m,+c,+zicsr", "blood$$none$$", Map.new<str, str>())
+    assert (result.runtime_symbols.get_cloned("blood_esp32_rt_phase3_handler") ?? "") == target
+    assert result.text.contains("define hidden fastcc i32 @blood$$pkg.phase3.trap_handler$$0123456789abcdef")
+    assert !result.text.contains("wasm-export-name")
+}
+
+test "runtime symbol names are distinct from frontend wrapper names" {
+    assert runtime_symbol("blood_esp32_rt_memcpy") == "memcpy"
+    assert runtime_symbol("blood_esp32_rt_exit") == "_exit"
+    assert runtime_symbol("blood_esp32_rt_blame") == "__blood_blame"
+    assert runtime_symbol("blood_esp32_rt_trap_integer_overflow_id") == "__blood_trap_integer_overflow_id"
+    assert runtime_symbol("blood_esp32_rt_abi_probe") == "_blood_abi_probe"
+}
+
+test "freestanding validation allows dead host declarations" {
+    let source = "@__blood_rt_tls = external thread_local global [512 x i8], align 16\ndeclare void @__blood_export_enter(ptr, ptr, i64)\ndeclare double @strtod(ptr, ptr)\ndeclare i32 @printf(ptr, ...)\ndeclare void @llvm.trap()\ndefine hidden fastcc i32 @main() {\nentry:\n  ret i32 0\n}\n"
+    let result = validate_freestanding_ir(source)
+    assert result.ok
+}
+
+test "freestanding validation rejects executable TLS host and trap dependencies" {
+    let tls = "define void @f() {\nentry:\n  %x = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  ret void\n}\n"
+    let host = "define void @f() {\nentry:\n  call void @__blood_export_enter(ptr null, ptr null, i64 0)\n  ret void\n}\n"
+    let alloc = "define void @f() {\nentry:\n  %x = call ptr @blood_alloc(i64 8)\n  ret void\n}\n"
+    let trap = "define void @f() {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n"
+    for source in [tls, host, alloc, trap] {
+        let result = validate_freestanding_ir(source)
+        assert !result.ok
+        let found = false
+        for d in result.diagnostics {
+            if d.severity is .Error { found = true }
+        }
+        assert found
+    }
+}
+
+test "freestanding validation rejects floating point and varargs code" {
+    let float = "define float @f(float %x) {\nentry:\n  ret float %x\n}\n"
+    let float_result = validate_freestanding_ir(float)
+    assert !float_result.ok
+    let float_found = false
+    for d in float_result.diagnostics {
+        if d.severity is .Error && d.message.contains("floating-point") { float_found = true }
+    }
+    assert float_found
+
+    let varargs = "define void @f() {\nentry:\n  %x = call i32 (ptr, ...) @printf(ptr null, ...)\n  ret void\n}\n"
+    let varargs_result = validate_freestanding_ir(varargs)
+    assert !varargs_result.ok
+    let varargs_found = false
+    for d in varargs_result.diagnostics {
+        if d.severity is .Error && d.message.contains("varargs") { varargs_found = true }
+    }
+    assert varargs_found
+}
+
+test "transform tracks phi incoming values with SSA boundaries" {
+    assert phi_references_raw_ptr("  %p = phi ptr [ %raw, %left ], [ %other, %right ]", "raw")
+    assert phi_references_raw_ptr("  %p = phi ptr [   %raw , %left ]", "raw")
+    assert !phi_references_raw_ptr("  %p = phi ptr [ %other, %raw ]", "raw")
+    assert !phi_references_raw_ptr("  %p = phi ptr [ %raw2, %left ]", "raw")
+    assert !phi_references_raw_ptr("  %p = phi ptr [ %raw-suffix, %left ]", "raw")
+
+    let source = "define internal fastcc i32 @phi_read(i64 %address, ptr %other, ptr %raw2, i1 %condition) {\nentry:\n  %raw = inttoptr i64 %address to ptr\n  br i1 %condition, label %left, label %right\nleft:\n  br label %join\nright:\n  br label %join\njoin:\n  %p = phi ptr [ %raw, %left ], [ %other, %right ]\n  %p2 = phi ptr [ %raw2, %left ], [ %other, %right ]\n  %a = load i32, ptr %p\n  %b = load i32, ptr %p2\n  ret i32 %a\n}\n"
+    let result = transform(source, "+m,+c", "blood$$nonexistent$$")
+    assert result.text.contains("%a = load volatile i32, ptr %p")
+    assert result.text.contains("%b = load i32, ptr %p2")
+    assert !result.text.contains("%b = load volatile i32, ptr %p2")
+}
+
+test "transform clears raw pointer tracking between functions" {
+    let source = "define internal fastcc i32 @first(i64 %address) {\nentry:\n  %raw = inttoptr i64 %address to ptr\n  %first_value = load i32, ptr %raw\n  ret i32 %first_value\n}\ndefine internal fastcc i32 @second(ptr %raw) {\nentry:\n  %second_value = load i32, ptr %raw\n  ret i32 %second_value\n}\n"
+    let result = transform(source, "+m,+c", "blood$$nonexistent$$")
+    assert result.text.contains("%first_value = load volatile i32, ptr %raw")
+    assert result.text.contains("%second_value = load i32, ptr %raw")
+    assert !result.text.contains("%second_value = load volatile i32, ptr %raw")
+}

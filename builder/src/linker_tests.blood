@@ -1,0 +1,103 @@
+namespace blood_esp32_builder.linker
+
+// Tests for reset/trampoline assembly rendering and explicit runtime roots.
+
+test "runtime trampoline surface is explicit and complete" {
+    let names = expected_runtime_symbols()
+    assert names.len() == 20u64
+    let symbols: Map<str, str> = Map.new()
+    for name in names {
+        symbols.insert(name.clone(), "blood$$pkg.runtime.item$$0123456789abcdef")
+    }
+    let asm = runtime_trampolines(symbols)?
+    assert std.text.count(asm, "module asm \".globl ") == 20u64
+    assert std.text.count(asm, "module asm \"jr t0\"") == 20u64
+    assert asm.contains("module asm \"_blood_abi_probe:\"")
+    assert std.text.count(asm, "module asm \"lw t3, 0(sp)\"") == 1u64
+    assert std.text.count(asm, "module asm \"lw t4, 4(sp)\"") == 1u64
+    assert asm.contains("module asm \"memcpy:\"")
+    assert !asm.contains("__blood_export")
+    assert !asm.contains("threadlocal")
+}
+
+test "runtime trampolines reject missing or extra mappings" {
+    let empty: Map<str, str> = Map.new()
+    let missing = try {
+        let _ = runtime_trampolines(empty)?
+        false
+    } catch {
+        _ => true
+    }
+    assert missing
+
+    let symbols: Map<str, str> = Map.new()
+    for name in expected_runtime_symbols() {
+        symbols.insert(name.clone(), "blood$$pkg.runtime.item$$0123456789abcdef")
+    }
+    symbols.insert("unexpected", "blood$$pkg.runtime.extra$$0123456789abcdef")
+    let extra = try {
+        let _ = runtime_trampolines(symbols)?
+        false
+    } catch {
+        _ => true
+    }
+    assert extra
+}
+
+test "reset stub establishes stack and preserves the incoming return address" {
+    let asm = reset_stub("blood$$pkg.entry$$0123456789abcdef")
+    assert asm.contains("la sp, _stack_top")
+    assert asm.contains("sw ra, 0(sp)")
+    assert asm.contains("la ra, _blood_return")
+    assert asm.contains("lw ra, 0(sp)")
+    assert asm.contains("la t0, blood$$pkg.entry$$0123456789abcdef")
+    assert asm.contains(".size _blood_reset, .-_blood_reset")
+    assert asm.contains("\\22ax\\22")
+}
+
+test "phase3 handler is an explicit optional runtime mapping" {
+    let symbols: Map<str, str> = Map.new()
+    for name in expected_runtime_symbols() {
+        symbols.insert(name.clone(), "blood$$pkg.runtime.item$$0123456789abcdef")
+    }
+    symbols.insert(PHASE3_HANDLER_SYMBOL.clone(), "blood$$pkg.phase3.handler$$0123456789abcdef")
+    let asm = runtime_trampolines(symbols.clone())?
+    assert std.text.count(asm, "module asm \".globl ") == 20u64
+    assert !asm.contains("blood_esp32_rt_phase3_handler:")
+
+    let glue = phase3_glue(symbols)?
+    assert glue.contains("_blood_phase3_handler:")
+    assert glue.contains("blood$$pkg.phase3.handler$$0123456789abcdef")
+    assert glue.contains(".word 0xffffffff")
+    assert glue.contains("csrw mtvec, t0")
+    assert glue.contains("csrw mepc, a0")
+    assert glue.contains("mret")
+    assert std.text.count(glue, "module asm \"sw ") == 30u64
+    assert std.text.count(glue, "module asm \"lw ") == 30u64
+    assert phase3_requested("blood$$pkg.phase3.c3_main$$")
+    assert !phase3_requested("blood$$pkg.phase3.c3_input$$")
+}
+
+test "phase3 glue rejects a missing handler and unknown extra mappings" {
+    let symbols: Map<str, str> = Map.new()
+    for name in expected_runtime_symbols() {
+        symbols.insert(name.clone(), "blood$$pkg.runtime.item$$0123456789abcdef")
+    }
+    let missing = try {
+        let _ = phase3_glue(symbols.clone())?
+        false
+    } catch {
+        _ => true
+    }
+    assert missing
+
+    symbols.insert(PHASE3_HANDLER_SYMBOL.clone(), "blood$$pkg.phase3.handler$$0123456789abcdef")
+    symbols.insert("unexpected", "blood$$pkg.phase3.extra$$0123456789abcdef")
+    let extra = try {
+        let _ = runtime_trampolines(symbols)?
+        false
+    } catch {
+        _ => true
+    }
+    assert extra
+}

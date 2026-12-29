@@ -1,0 +1,317 @@
+namespace blood_esp32_web
+
+/// Kind of placeable part. Motor/speaker kinds are deliberately future work.
+@derive(Copy, Eq, Show, std.Hash)
+pub enum PartKind {
+    Led,
+    Resistor,
+    /// Momentary SPST input; released HIGH/pressed LOW via the workbench
+    /// pull-up assumption. It is never an LED solver current source.
+    Button,
+}
+
+/// A part terminal. LEDs are directional (anode/cathode); resistors are
+/// bidirectional (A/B).
+@derive(Copy, Eq, Show, std.Hash)
+pub enum Terminal {
+    Anode,
+    Cathode,
+    A,
+    B,
+}
+
+/// A wire endpoint: either a board pin or a part terminal.
+@derive(Copy, Eq, Show, std.Hash)
+pub enum TerminalRef {
+    Board(BoardPin),
+    Part { part_id: u64, terminal: Terminal },
+}
+
+pub fn terminals_for(kind: PartKind) -> [Terminal; 2] {
+    match kind {
+        .Led => [Terminal.Anode, Terminal.Cathode],
+        .Resistor => [Terminal.A, Terminal.B],
+        .Button => [Terminal.A, Terminal.B],
+    }
+}
+
+pub fn is_valid_terminal(kind: PartKind, t: Terminal) -> bool {
+    match kind {
+        .Led => t is .Anode || t is .Cathode,
+        .Resistor => t is .A || t is .B,
+        .Button => t is .A || t is .B,
+    }
+}
+
+pub fn terminal_label(t: Terminal) -> str {
+    match t {
+        .Anode => "anode",
+        .Cathode => "cathode",
+        .A => "a",
+        .B => "b",
+    }
+}
+
+pub fn kind_label(kind: PartKind) -> str {
+    match kind {
+        .Led => "LED",
+        .Resistor => "Resistor",
+        .Button => "Button",
+    }
+}
+
+/// Stable slug used in snapshot JSON ("led", "resistor", "button").
+pub fn kind_slug(kind: PartKind) -> str {
+    match kind {
+        .Led => "led",
+        .Resistor => "resistor",
+        .Button => "button",
+    }
+}
+
+pub fn kind_from_slug(s: str) -> Option<PartKind> {
+    if s == "led" { return .Some(PartKind.Led) }
+    if s == "resistor" { return .Some(PartKind.Resistor) }
+    if s == "button" { return .Some(PartKind.Button) }
+    .None
+}
+
+/// Stable string id for a terminal ref, echoed by the JS shell in event
+/// payloads ("gpio2", "gnd", "part:3:anode"). Parse with `parse_terminal_ref`.
+pub fn terminal_ref_id(t: TerminalRef) -> str {
+    match t {
+        .Board(pin) => pin_id(pin),
+        .Part { part_id, terminal } => "part:${part_id}:${terminal_label(terminal)}",
+    }
+}
+
+/// Inverse of `terminal_ref_id`. Returns `.None` for malformed input.
+pub fn parse_terminal_ref(s: str) -> Option<TerminalRef> {
+    if s == "gnd" {
+        return .Some(TerminalRef.Board(BoardPin.Gnd))
+    }
+    if s.starts_with("gpio") {
+        let digits = s[4..s.len()]
+        let .Some(n) = (try std.num.parse_u64(digits)).ok() else { return .None }
+        if n > 255u64 { return .None }
+        return .Some(TerminalRef.Board(BoardPin.Gpio(n.to_u8())))
+    }
+    if s.starts_with("part:") {
+        let rest = s[5..s.len()].clone()
+        let fields = rest.split(":")
+        if fields.len() != 2u64 { return .None }
+        let .Some(id) = (try std.num.parse_u64(fields[0])).ok() else { return .None }
+        let name = fields[1]
+        let term: Terminal = if name == "anode" {
+            Terminal.Anode
+        } else if name == "cathode" {
+            Terminal.Cathode
+        } else if name == "a" {
+            Terminal.A
+        } else if name == "b" {
+            Terminal.B
+        } else {
+            return .None
+        }
+        return .Some(TerminalRef.Part { part_id: id, terminal: term })
+    }
+    .None
+}
+
+/// Part id carried by a terminal ref, or 0 for board pins (part ids start at 1).
+pub fn ref_part_id(t: TerminalRef) -> u64 {
+    match t {
+        .Part { part_id, .. } => part_id,
+        .Board(_) => 0u64,
+    }
+}
+
+/// Catalog entry shown in the shell's parts palette.
+pub struct PartDef {
+    kind: PartKind,
+    name: str,
+    description: str,
+}
+
+pub fn part_catalog() -> Vec<PartDef> {
+    let defs = Vec.new<PartDef>()
+    defs.push(PartDef {
+        kind: PartKind.Led,
+        name: "LED",
+        description: "Directional, 2.0 V forward drop, 20 mA rated",
+    })
+    defs.push(PartDef {
+        kind: PartKind.Resistor,
+        name: "Resistor",
+        description: "Bidirectional, 220 ohm default",
+    })
+    defs.push(PartDef {
+        kind: PartKind.Button,
+        name: "Button",
+        description: "Momentary SPST, direct GPIO to GND, active-low",
+    })
+    defs
+}
+
+pub const DEFAULT_RESISTOR_OHMS: u64 = 220u64
+/// Shared by the workbench setter, diagram importer, and diagram exporter so
+/// every mutation path enforces the same representable resistor range.
+pub const MIN_RESISTOR_OHMS: u64 = 1u64
+pub const MAX_RESISTOR_OHMS: u64 = 10_000_000u64
+pub const DEFAULT_LED_FORWARD_MV: u64 = 2000u64
+/// Rated LED current; brightness is current / rated, clamped to 1000 per-mille.
+pub const LED_RATED_CURRENT_UA: u64 = 20_000u64
+
+/// A placed part on the workbench canvas. `pos` is the body center.
+@derive(Copy, Eq, Show)
+pub struct Part {
+    id: u64,
+    kind: PartKind,
+    pos: Point,
+    /// Resistor value in ohms (meaningful for resistors only).
+    ohms: u64,
+    /// LED forward drop in millivolts (meaningful for LEDs only).
+    forward_mv: u64,
+    /// Transient momentary state (meaningful for buttons only).
+    pressed: bool,
+}
+
+pub fn Part.new(id: u64, kind: PartKind, pos: Point) -> Part {
+    match kind {
+        .Led => Part { id, kind, pos, ohms: 0u64, forward_mv: DEFAULT_LED_FORWARD_MV, pressed: false },
+        .Resistor => Part { id, kind, pos, ohms: DEFAULT_RESISTOR_OHMS, forward_mv: 0u64, pressed: false },
+        .Button => Part { id, kind, pos, ohms: 0u64, forward_mv: 0u64, pressed: false },
+    }
+}
+
+/// Body size (width, height) per kind, in canvas pixels.
+pub fn part_size(kind: PartKind) -> (i64, i64) {
+    match kind {
+        .Led => (64, 72),
+        .Resistor => (90, 30),
+        .Button => (72, 56),
+    }
+}
+
+pub fn part_bounds(p: Part) -> Rect {
+    let (w, h) = part_size(p.kind)
+    Rect { x: p.pos.x - w / 2, y: p.pos.y - h / 2, w, h }
+}
+
+/// Terminal offset from the part center. Resistor leads stick out left/right;
+/// LED leads stick down, with the anode on the left and cathode on the right.
+pub fn terminal_offset(kind: PartKind, t: Terminal) -> Point {
+    let (w, h) = part_size(kind)
+    if kind is .Led {
+        let dy: i64 = h / 2 + 22
+        return match t {
+            .Anode => Point { x: 0 - 12, y: dy },
+            .Cathode => Point { x: 12, y: dy },
+            _ => Point { x: 0, y: 0 },
+        }
+    }
+    let lead: i64 = 24
+    let dx: i64 = match t {
+        .A => 0 - w / 2 - lead,
+        .B => w / 2 + lead,
+        _ => 0,
+    }
+    Point { x: dx, y: 0 }
+}
+
+/// Absolute canvas position of a part terminal.
+pub fn terminal_position(p: Part, t: Terminal) -> Point {
+    let o = terminal_offset(p.kind, t)
+    Point { x: p.pos.x + o.x, y: p.pos.y + o.y }
+}
+
+pub fn part_label(p: Part) -> str {
+    match p.kind {
+        .Led => "LED",
+        .Resistor => "${p.ohms} ohm",
+        .Button => if p.pressed { "Button · pressed" } else { "Button · released" },
+    }
+}
+
+/// Topmost part whose body contains `p` (later parts draw on top).
+pub fn part_at_point(parts: [Part], p: Point) -> Option<u64> {
+    let found: Option<u64> = .None
+    for part in parts {
+        if part_bounds(part).contains(p) {
+            found = .Some(part.id)
+        }
+    }
+    found
+}
+
+test "part catalog and terminals" {
+    let defs = part_catalog()
+    assert defs.len() == 3u64
+    assert defs[0].kind is .Led
+    assert defs[1].kind is .Resistor
+    assert defs[2].kind is .Button
+    assert is_valid_terminal(PartKind.Led, Terminal.Anode)
+    assert is_valid_terminal(PartKind.Led, Terminal.Cathode)
+    assert !is_valid_terminal(PartKind.Led, Terminal.A)
+    assert is_valid_terminal(PartKind.Resistor, Terminal.A)
+    assert !is_valid_terminal(PartKind.Resistor, Terminal.Anode)
+    let ts = terminals_for(PartKind.Led)
+    assert ts[0] == Terminal.Anode && ts[1] == Terminal.Cathode
+    assert kind_slug(PartKind.Led) == "led"
+    assert kind_from_slug("resistor") == .Some(PartKind.Resistor)
+    assert kind_from_slug("button") == .Some(PartKind.Button)
+    assert is_valid_terminal(PartKind.Button, Terminal.A)
+    assert is_valid_terminal(PartKind.Button, Terminal.B)
+    assert !is_valid_terminal(PartKind.Button, Terminal.Anode)
+    assert kind_from_slug("motor") == .None
+}
+
+test "terminal ref id round trip" {
+    let refs = [
+        TerminalRef.Board(BoardPin.Gpio(2u8)),
+        TerminalRef.Board(BoardPin.Gnd),
+        TerminalRef.Part { part_id: 3u64, terminal: Terminal.Anode },
+        TerminalRef.Part { part_id: 12u64, terminal: Terminal.B },
+    ]
+    for r in refs {
+        let s = terminal_ref_id(r)
+        assert parse_terminal_ref(s) == .Some(r)
+    }
+    assert terminal_ref_id(TerminalRef.Board(BoardPin.Gpio(2u8))) == "gpio2"
+    assert terminal_ref_id(TerminalRef.Part { part_id: 3u64, terminal: Terminal.Anode }) == "part:3:anode"
+    assert parse_terminal_ref("gpio99x") == .None
+    assert parse_terminal_ref("part:3") == .None
+    assert parse_terminal_ref("part:x:anode") == .None
+    assert parse_terminal_ref("part:3:bogus") == .None
+    assert parse_terminal_ref("") == .None
+    assert ref_part_id(TerminalRef.Board(BoardPin.Gnd)) == 0u64
+    assert ref_part_id(TerminalRef.Part { part_id: 7u64, terminal: Terminal.A }) == 7u64
+}
+
+test "part geometry and hit testing" {
+    let p = Part.new(1u64, PartKind.Resistor, Point { x: 300, y: 200 })
+    assert p.ohms == 220u64
+    let led = Part.new(2u64, PartKind.Led, Point { x: 500, y: 200 })
+    assert led.forward_mv == 2000u64
+    assert part_label(p) == "220 ohm"
+    assert part_label(led) == "LED"
+    // resistor body 90x30 centered at (300,200)
+    assert part_bounds(p) == Rect { x: 255, y: 185, w: 90, h: 30 }
+    let parts = [p, led]
+    assert part_at_point(parts, Point { x: 300, y: 200 }) == .Some(1u64)
+    assert part_at_point(parts, Point { x: 500, y: 200 }) == .Some(2u64)
+    assert part_at_point(parts, Point { x: 400, y: 200 }) == .None
+    // later parts win overlaps
+    let overlap = Part.new(3u64, PartKind.Led, Point { x: 300, y: 200 })
+    let parts2 = [p, overlap]
+    assert part_at_point(parts2, Point { x: 300, y: 200 }) == .Some(3u64)
+    // terminals stick out on both sides
+    let a = terminal_position(p, Terminal.A)
+    let b = terminal_position(p, Terminal.B)
+    assert a.x < p.pos.x && b.x > p.pos.x
+    assert a.y == p.pos.y && b.y == p.pos.y
+    let anode = terminal_position(led, Terminal.Anode)
+    let cathode = terminal_position(led, Terminal.Cathode)
+    assert anode.x < led.pos.x && cathode.x > led.pos.x
+    assert anode.y > led.pos.y && cathode.y == anode.y
+}

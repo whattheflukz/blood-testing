@@ -1,0 +1,243 @@
+namespace blood_esp32_web
+
+// Native integration tests: drive Sim (core machine + workbench) with the
+// real builder-produced firmware ELFs from ../build. Requires test_caps [.Fs].
+// The demo is intentionally infinite, so every test uses a bounded step budget.
+
+priv fn load_elf(chip_dir: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rel = "../build/${chip_dir}/firmware.elf"
+    if std.sys.Fs.exists(rel)? {
+        return std.sys.Fs.read(rel)?
+    }
+    std.sys.Fs.read("build/${chip_dir}/firmware.elf")?
+}
+
+priv fn load_input_elf(chip_dir: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rel = "../build/${chip_dir}/input/firmware.elf"
+    if std.sys.Fs.exists(rel)? {
+        return std.sys.Fs.read(rel)?
+    }
+    std.sys.Fs.read("build/${chip_dir}/input/firmware.elf")?
+}
+
+priv fn step_until_uart_len(mut sim: Sim, wanted: u64, max_chunks: u64) -> bool {
+    for _ in 0..max_chunks {
+        let _ = sim.step_budget(100u64)
+        if sim.uart.len() >= wanted { return true }
+        if sim.halted { return false }
+    }
+    false
+}
+
+/// Steps in small chunks until GPIO2 has the wanted drive, or the bounded
+/// budget is exhausted. Small chunks ensure a short transition is not skipped.
+priv fn step_until_drive(mut sim: Sim, wanted: PinDrive, max_chunks: u64, chunk: u64) -> bool {
+    loop (i: u64 = 0u64) {
+        if i >= max_chunks {
+            break false
+        }
+        let n = sim.step_budget(chunk)
+        let drives = sim.drive_map()
+        if drives.lookup(2u8) == .Some(wanted) {
+            break true
+        }
+        if sim.halted || n == 0u64 {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+/// Verifies two complete high/low transitions and the start of a third high
+/// phase: HIGH -> LOW -> HIGH, with matching LED brightness and UART output.
+priv fn verify_repeating_blinky(mut sim: Sim, greeting: str) {
+    assert step_until_drive(mut sim, PinDrive.High, 2000u64, 200u64)
+    let lit = sim.snapshot(Point { x: 0, y: 0 })
+    assert lit.parts[1].kind == "led"
+    assert lit.parts[1].brightness == 295u64
+    assert lit.diagnostics.is_empty()
+    assert lit.uart.contains(greeting)
+
+    assert step_until_drive(mut sim, PinDrive.Low, 2000u64, 200u64)
+    let dark = sim.snapshot(Point { x: 0, y: 0 })
+    assert dark.parts[1].brightness == 0u64
+    assert dark.pins[2].drive == "low"
+
+    assert step_until_drive(mut sim, PinDrive.High, 2000u64, 200u64)
+    let _ = sim.step_budget(500u64) // finish the UART message for the new high phase
+    let again = sim.snapshot(Point { x: 0, y: 0 })
+    assert again.parts[1].brightness == 295u64
+    assert !sim.halted
+    assert again.run.status == "paused"
+    assert again.run.instructions > 200_000u64
+
+    let transitions = Vec.new<bool>()
+    for e in sim.gpio_events {
+        if e.pin == 2u32 {
+            transitions.push(e.high)
+        }
+    }
+    assert transitions.len() >= 3u64
+    assert transitions[0]
+    assert !transitions[1]
+    assert transitions[2]
+    assert sim.uart_text().contains("LED ON\nLED OFF\nLED ON\n")
+}
+
+test "sim c3 firmware repeats blinky end to end" {
+    provide { std.sys.Host } {
+        let data = load_elf("c3")?
+        let sim = Sim.new(Chip.C3)
+        let _ = sim.workbench.load_led_example()?
+        assert sim.load_firmware(data.view_of())
+        verify_repeating_blinky(mut sim, "hello from Blood on ESP32-C3")
+    }
+}
+
+test "sim c6 firmware repeats blinky end to end" {
+    provide { std.sys.Host } {
+        let data = load_elf("c6")?
+        let sim = Sim.new(Chip.C6)
+        let _ = sim.workbench.load_led_example()?
+        assert sim.load_firmware(data.view_of())
+        verify_repeating_blinky(mut sim, "hello from Blood on ESP32-C6")
+    }
+}
+
+test "led follows repeated gpio2 high and low phases" {
+    provide { std.sys.Host } {
+        let data = load_elf("c3")?
+        let sim = Sim.new(Chip.C3)
+        let ex = sim.workbench.load_led_example()?
+        assert sim.load_firmware(data.view_of())
+
+        assert step_until_drive(mut sim, PinDrive.High, 2000u64, 200u64)
+        let lit = sim.snapshot(Point { x: 0, y: 0 })
+        assert !lit.mock
+        assert lit.parts[1].id == ex.led_id
+        assert lit.parts[1].brightness == 295u64
+        assert lit.diagnostics.is_empty()
+        assert lit.pins[2].id == "gpio2"
+        assert lit.pins[2].drive == "high"
+
+        assert step_until_drive(mut sim, PinDrive.Low, 2000u64, 200u64)
+        let dark = sim.snapshot(Point { x: 0, y: 0 })
+        assert dark.parts[1].brightness == 0u64
+        assert dark.pins[2].drive == "low"
+
+        assert step_until_drive(mut sim, PinDrive.High, 2000u64, 200u64)
+        let relit = sim.snapshot(Point { x: 0, y: 0 })
+        assert relit.parts[1].brightness == 295u64
+        assert relit.pins[2].drive == "high"
+        assert !sim.halted
+    }
+}
+
+test "sim reset reloads infinite firmware and keeps wiring" {
+    provide { std.sys.Host } {
+        let data = load_elf("c3")?
+        let sim = Sim.new(Chip.C3)
+        let _ = sim.workbench.load_led_example()?
+        assert sim.load_firmware(data.view_of())
+        assert step_until_drive(mut sim, PinDrive.Low, 2000u64, 200u64)
+        let _ = sim.step_budget(500u64) // finish the UART message for the low phase
+        assert sim.uart_text().contains("LED OFF")
+        assert sim.reset()
+        assert !sim.halted
+        assert sim.uart_text() == ""
+        assert sim.workbench.wires.len() == 3u64
+        assert step_until_drive(mut sim, PinDrive.High, 2000u64, 200u64)
+        assert sim.uart_text().contains("hello from Blood on ESP32-C3")
+        assert !sim.halted
+    }
+}
+
+test "sim without firmware is inert" {
+    let sim = Sim.new(Chip.C3)
+    assert sim.step_budget(1000u64) == 0u64
+    assert !sim.reset()
+    let snap = sim.snapshot(Point { x: 0, y: 0 })
+    assert snap.run.status == "idle"
+    assert snap.run.pc == 0u64
+    assert snap.uart == ""
+    assert snap.gpio_events.is_empty()
+}
+
+test "wasm export layer natively" {
+    provide { std.sys.Host } {
+        let slug = std.bytes.of_str("esp32-c3")
+        let h = wb_new(slug.view_of())
+        assert h != 0u64
+        assert wb_new(std.bytes.of_str("esp32-h2").view_of()) == 0u64
+        assert wb_load_led_example(h) == 0
+        let data = load_elf("c3")?
+        assert wb_load_firmware(h, data.view_of()) == 0
+        let stepped = wb_step(h, 4000u64)
+        assert stepped > 0
+        let buf = Vec.filled<u8>(1_000_000u64, 0u8)
+        let needed = wb_snapshot_json(h, 0i64, 0i64, mut buf.items.slice_mut(0u64, 0u64))
+        assert needed < 0
+        let size = (0i64 - needed).to_u64()
+        assert size > 100u64
+        let written = wb_snapshot_json(h, 0i64, 0i64, mut buf.items.slice_mut(0u64, size))
+        assert written == needed * -1
+        let json = std.text.from_utf8_slice(buf.view_of()[0..size])?
+        assert json.contains("\"chip\":\"esp32-c3\"")
+        assert json.contains("\"mock\":false")
+        assert json.contains("\"role\":\"signal\"")
+        assert wb_step(0u64, 1u64) == -1
+        assert wb_snapshot_json(0u64, 0i64, 0i64, mut buf.items.slice_mut(0u64, 0u64)) == -1
+        assert wb_free(h) == 1
+        assert wb_free(h) == 0
+    }
+}
+
+test "sim phase3 input echo button and reset" {
+    provide { std.sys.Host } {
+        for chip in [Chip.C3, Chip.C6] {
+            let dir = if chip is .C3 { "c3" } else { "c6" }
+            let data = load_input_elf(dir)?
+            let sim = Sim.new(chip)
+            let _ = sim.workbench.load_led_example()?
+            assert sim.load_firmware(data.view_of())
+            assert sim.set_gpio_input(4u64, true)
+            assert step_until_uart_len(mut sim, 13u64, 500u64)
+            assert sim.uart_text() == "PHASE3 INPUT\n"
+
+            assert sim.inject_uart_rx([0x41u8, 0x42u8])
+            assert sim.uart_text() == "PHASE3 INPUT\n" // no host-side local echo
+            assert step_until_uart_len(mut sim, 15u64, 500u64)
+            assert sim.uart_text() == "PHASE3 INPUT\nAB"
+
+            assert sim.set_gpio_input(4u64, false)
+            assert step_until_drive(mut sim, PinDrive.High, 100u64, 100u64)
+            assert sim.set_gpio_input(4u64, true)
+            assert step_until_drive(mut sim, PinDrive.Low, 100u64, 100u64)
+
+            assert sim.inject_uart_rx([0x58u8])
+            assert sim.reset()
+            assert sim.uart_rx_count() == 0u32
+            assert sim.host_inputs.len() == 0u64
+            assert sim.uart_text() == ""
+        }
+    }
+}
+
+test "input wasm export validation and fifo overflow" {
+    provide { std.sys.Host } {
+        let slug = std.bytes.of_str("esp32-c3")
+        let h = wb_new(slug.view_of())
+        assert h != 0u64
+        assert wb_set_gpio_input(0u64, 4u64, 1u64) == -1
+        assert wb_uart_rx(0u64, []) == -1
+        let data = load_input_elf("c3")?
+        assert wb_load_firmware(h, data.view_of()) == 0
+        assert wb_set_gpio_input(h, 4u64, 1u64) == 1
+        assert wb_set_gpio_input(h, 255u64, 1u64) == 0
+        assert wb_uart_rx(h, []) == 0
+        let full = Vec.filled<u8>(128u64, 0x41u8)
+        assert wb_uart_rx(h, full.view_of()) == 0
+        assert wb_uart_rx(h, [0x42u8]) == 2
+        assert wb_free(h) == 1
+    }
+}

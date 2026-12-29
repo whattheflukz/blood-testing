@@ -1,0 +1,613 @@
+namespace blood_esp32_core
+
+/// Machine-level errors (CPU and MMU errors propagate directly).
+@derive(Copy, Show)
+pub enum MachineError {
+    /// Instruction limit exceeded (possible infinite loop).
+    InstructionLimitExceeded { limit: u64 },
+}
+
+/// Run result: exit code and statistics.
+@derive(Copy)
+pub struct RunResult {
+    exit_code: u8,
+    instructions_executed: u64,
+}
+
+/// Status returned by a single cooperative step.
+@derive(Copy, Show)
+pub enum StepStatus {
+    /// More instructions can be executed.
+    Running,
+    /// The machine halted (pc reached the halt sentinel).
+    Halted { exit_code: u8 },
+}
+
+/// Outcome of a single cooperative step.
+@derive(Copy, Show)
+pub struct StepOutcome {
+    /// Whether the machine is still running or has halted.
+    status: StepStatus,
+    /// Total instructions executed since reset (including this step).
+    instructions_executed: u64,
+}
+
+/// A complete emulated machine: CPU + MMU + chip profile.
+///
+/// Designed for both batch (`run`) and cooperative (`step_once`) execution.
+/// A browser animation loop can call `step_once` per frame, inspect state via
+/// `pc`/`reg`/`gpio_pin_state`, and drain structured `GpioEvent`s via
+/// `drain_gpio_events` — stopping after a specific transition (e.g. the first
+/// pin-high event) instead of running the whole firmware at once.
+pub struct Machine {
+    profile: ChipProfile,
+    cpu: Cpu,
+    mmu: Mmu,
+    /// Total instructions executed since reset.
+    instruction_count: u64,
+    /// Buffered UART TX bytes (drained to stdout by the caller).
+    uart_out: Vec<u8>,
+    /// Buffered GPIO diagnostics (drained to stderr by the caller).
+    diag_out: Vec<u8>,
+}
+
+/// Default maximum instruction count.
+pub const DEFAULT_MAX_INSTRUCTIONS: u64 = 10_000_000u64
+
+/// Halt sentinel: when pc reaches this value, the machine halts.
+/// Note: JALR clears bit 0 of the target, so `ret` with ra=0xffffffff
+/// lands on 0xfffffffe. Both values are treated as halt.
+pub const HALT_PC: u32 = 0xffff_ffffu32
+pub const HALT_PC_JALR: u32 = 0xffff_fffeu32
+
+/// True if `pc` is a halt address.
+pub fn is_halt_pc(pc: u32) -> bool {
+    pc == HALT_PC || pc == HALT_PC_JALR
+}
+
+pub fn Machine.new(profile: ChipProfile, entry: u32) -> Machine {
+    Machine {
+        profile,
+        cpu: Cpu.new(entry, profile.stack_top),
+        mmu: Mmu.new(profile),
+        instruction_count: 0u64,
+        uart_out: Vec.new<u8>(),
+        diag_out: Vec.new<u8>(),
+    }
+}
+
+/// Loads an ELF into the machine's MMU and resets the CPU to the ELF entry point.
+/// Existing peripheral state (including injected GPIO/RX) is preserved; web
+/// `Sim.load_firmware` instead constructs a fresh Machine for a full reset.
+/// Returns the load result.
+pub fn Machine.load_elf_and_reset(mut m: Machine, data: [u8]) -> ElfLoadResult fails { ElfError, AccessFault } {
+    let result: ElfLoadResult = elf_load(mut m.mmu, data)?
+    m.cpu = Cpu.new(result.entry, m.profile.stack_top)
+    m.instruction_count = 0u64
+    result
+}
+
+/// Executes exactly one instruction, draining UART/GPIO outputs into internal
+/// buffers. Returns the step outcome with running/halted status and the total
+/// instruction count. If the machine is already halted, returns `.Halted`
+/// immediately without executing anything.
+///
+/// This is the cooperative entry point for browser/animation loops: call once
+/// per frame, inspect `status`, and stop when `.Halted` or when a desired
+/// `GpioEvent` arrives via `drain_gpio_events`.
+pub fn Machine.step_once(mut m: Machine) -> StepOutcome fails { AccessFault, CpuError } {
+    if is_halt_pc(m.cpu.pc()) {
+        let exit_code: u8 = (m.cpu.reg(10u32) & 0xffu32).to_u8()
+        m.drain_outputs()
+        return StepOutcome {
+            status: .Halted { exit_code },
+            instructions_executed: m.instruction_count,
+        }
+    }
+    let _ = m.cpu.step(mut m.mmu, m.profile)?
+    m.instruction_count += 1u64
+    m.drain_outputs()
+    if is_halt_pc(m.cpu.pc()) {
+        let exit_code: u8 = (m.cpu.reg(10u32) & 0xffu32).to_u8()
+        StepOutcome {
+            status: .Halted { exit_code },
+            instructions_executed: m.instruction_count,
+        }
+    } else {
+        StepOutcome {
+            status: .Running,
+            instructions_executed: m.instruction_count,
+        }
+    }
+}
+
+/// Runs the machine until halt or instruction limit, using `step_once` for each
+/// instruction. Preserves the same instruction counts and limit semantics as the
+/// original batch loop.
+///
+/// Legacy raw-ELF fallback: pc = ELF entry, sp = stack top, ra = 0xffffffff.
+/// Builder-produced ELFs enter _blood_reset, which establishes its own stack
+/// and return trampoline before entering the Blood entry. For either path,
+/// reaching the halt sentinel exits with code a0 & 0xff.
+pub fn Machine.run(mut m: Machine, max_instructions: u64) -> RunResult
+    fails { AccessFault, CpuError, MachineError }
+{
+    loop {
+        // Check halted FIRST: a program that halts on exactly the Nth instruction
+        // must succeed with run(N), and run(0) on an already-halted machine must
+        // return its exit code rather than failing the limit check.
+        if m.is_halted() {
+            let exit_code: u8 = (m.reg(10u32) & 0xffu32).to_u8()
+            m.drain_outputs()
+            break RunResult { exit_code, instructions_executed: m.instruction_count }
+        }
+        if m.instruction_count >= max_instructions {
+            m.drain_outputs()
+            fail .InstructionLimitExceeded { limit: max_instructions }
+        }
+        let outcome: StepOutcome = m.step_once()?
+        match outcome.status {
+            .Halted { exit_code } => {
+                break RunResult {
+                    exit_code,
+                    instructions_executed: outcome.instructions_executed,
+                }
+            }
+            .Running => continue,
+        }
+    }
+}
+
+/// Drains peripheral buffers into the machine's output buffers.
+priv fn Machine.drain_outputs(mut m: Machine) {
+    let _ = m.mmu.drain_uart(mut m.uart_out)
+    let _ = m.mmu.drain_gpio_diag(mut m.diag_out)
+}
+
+/// Takes the buffered UART output bytes.
+pub fn Machine.take_uart_out(mut m: Machine) -> Vec<u8> {
+    std.mem.take(mut m.uart_out)
+}
+
+/// Takes the buffered diagnostic bytes.
+pub fn Machine.take_diag_out(mut m: Machine) -> Vec<u8> {
+    std.mem.take(mut m.diag_out)
+}
+
+/// Drains pending structured GPIO events into `out`. Returns events drained.
+/// Events have monotonically increasing sequence numbers across the machine
+/// lifetime, so a consumer can track exactly which transitions it has seen.
+pub fn Machine.drain_gpio_events(mut m: Machine, mut out: Vec<GpioEvent>) -> u64 {
+    m.mmu.drain_gpio_events(mut out)
+}
+
+/// Total instructions executed since reset.
+pub fn Machine.instructions_executed(m: Machine) -> u64 {
+    m.instruction_count
+}
+
+/// Current pc for inspection.
+pub fn Machine.pc(m: Machine) -> u32 {
+    m.cpu.pc()
+}
+
+/// CPU register access for inspection (x0..x31).
+pub fn Machine.reg(m: Machine, idx: u32) -> u32 {
+    m.cpu.reg(idx)
+}
+
+/// CSR file access for inspection and cooperative debugger frontends.
+pub fn Machine.csrs(m: Machine) -> CsrFile {
+    m.cpu.csrs()
+}
+
+/// Returns the chip profile (memory map, ISA caps, MMIO bases).
+pub fn Machine.profile(m: Machine) -> ChipProfile {
+    m.profile
+}
+
+/// True if the machine has halted (pc at the halt sentinel).
+pub fn Machine.is_halted(m: Machine) -> bool {
+    is_halt_pc(m.cpu.pc())
+}
+
+/// Returns a snapshot of GPIO `pin`'s current state (output level, output
+/// enable, function select).
+pub fn Machine.gpio_pin_state(m: Machine, pin: u32) -> GpioPinState {
+    m.mmu.gpio_pin_state(pin)
+}
+
+/// Number of GPIO pins modelled for this chip.
+pub fn Machine.gpio_pin_count(m: Machine) -> u32 {
+    m.mmu.gpio_pin_count()
+}
+
+/// Injects one deterministic GPIO input level between instructions.
+pub fn Machine.set_gpio_input(mut m: Machine, pin: u32, high: bool) -> bool {
+    m.mmu.set_gpio_input(pin, high)
+}
+
+/// Clears one host-injected GPIO input level.
+pub fn Machine.clear_gpio_input(mut m: Machine, pin: u32) -> bool {
+    m.mmu.clear_gpio_input(pin)
+}
+
+/// Injects an entire UART RX buffer between instructions, or none on overflow.
+pub fn Machine.inject_uart_rx(mut m: Machine, data: [u8]) -> bool {
+    m.mmu.inject_uart_rx(data)
+}
+
+/// Current queued UART RX byte count.
+pub fn Machine.uart_rx_count(m: Machine) -> u32 {
+    m.mmu.uart_rx_count()
+}
+
+/// Loads raw code bytes at `addr` into the machine's MMU (for tests).
+pub fn Machine.load_code(mut m: Machine, addr: u32, code: [u8]) fails { AccessFault } {
+    m.mmu.load_bytes(addr, code)?
+}
+
+// --- Tests ---
+
+test "machine halt on ra sentinel" {
+    // Program: addi a0, x0, 42; ret (jalr x0, ra, 0)
+    // ra = 0xffffffff, so ret jumps to 0xffffffff -> halt with exit code 42.
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let entry: u32 = profile.iram_base
+    let machine: Machine = Machine.new(profile, entry)
+    let addi_a0: u32 = (42u32 << 20u32) | (0u32 << 15u32) | (0u32 << 12u32) | (10u32 << 7u32) | 0x13u32
+    let ret: u32 = (0u32 << 20u32) | (1u32 << 15u32) | (0u32 << 12u32) | (0u32 << 7u32) | 0x67u32
+    let code: [u8; 8] = [
+        addi_a0.to_u8(), (addi_a0 >> 8u32).to_u8(), (addi_a0 >> 16u32).to_u8(), (addi_a0 >> 24u32).to_u8(),
+        ret.to_u8(), (ret >> 8u32).to_u8(), (ret >> 16u32).to_u8(), (ret >> 24u32).to_u8(),
+    ]
+    machine.load_code(entry, code)?
+    let result: RunResult = machine.run(DEFAULT_MAX_INSTRUCTIONS)?
+    assert result.exit_code == 42u8
+    assert result.instructions_executed == 2u64
+}
+
+/// Builds a machine with the two-instruction program: `addi a0, x0, 42; ret`.
+/// Halts after exactly 2 instructions with exit code 42.
+priv fn setup_two_insn_halt_machine() -> Machine fails { AccessFault } {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let entry: u32 = profile.iram_base
+    let machine: Machine = Machine.new(profile, entry)
+    let addi_a0: u32 = (42u32 << 20u32) | (0u32 << 15u32) | (0u32 << 12u32) | (10u32 << 7u32) | 0x13u32
+    let ret: u32 = (0u32 << 20u32) | (1u32 << 15u32) | (0u32 << 12u32) | (0u32 << 7u32) | 0x67u32
+    let code: [u8; 8] = [
+        addi_a0.to_u8(), (addi_a0 >> 8u32).to_u8(), (addi_a0 >> 16u32).to_u8(), (addi_a0 >> 24u32).to_u8(),
+        ret.to_u8(), (ret >> 8u32).to_u8(), (ret >> 16u32).to_u8(), (ret >> 24u32).to_u8(),
+    ]
+    machine.load_code(entry, code)?
+    machine
+}
+
+test "machine retired count matches CSR counters and halt does not tick" {
+    let machine: Machine = setup_two_insn_halt_machine()?
+    assert machine.instructions_executed() == 0u64
+    assert machine.csrs().minstret() == 0u64
+    assert machine.csrs().mcycle() == 0u64
+
+    let result: RunResult = machine.run(2u64)?
+    assert result.instructions_executed == 2u64
+    assert machine.instructions_executed() == 2u64
+    assert machine.csrs().minstret() == 2u64
+    assert machine.csrs().mcycle() == 2u64
+
+    // Cooperative stepping on an already-halted machine is a no-op for both
+    // the legacy instruction counter and the new CSR counters.
+    let outcome: StepOutcome = machine.step_once()?
+    assert outcome.status is .Halted { exit_code: 42u8 }
+    assert outcome.instructions_executed == 2u64
+    assert machine.instructions_executed() == 2u64
+    assert machine.csrs().minstret() == 2u64
+    assert machine.csrs().mcycle() == 2u64
+}
+
+test "run boundary: run(2) on 2-instruction halt program succeeds" {
+    // Regression: limit was checked before halt, so run(2) failed on a program
+    // that halts on exactly the 2nd instruction. Halt must be checked first.
+    let machine: Machine = setup_two_insn_halt_machine()?
+    let result: RunResult = machine.run(2u64)?
+    assert result.exit_code == 42u8
+    assert result.instructions_executed == 2u64
+}
+
+test "run boundary: run(1) on 2-instruction halt program fails limit" {
+    // One instruction short of halting: the limit must fire.
+    let machine: Machine = setup_two_insn_halt_machine()?
+    let is_limit: bool = try {
+        let _ = machine.run(1u64)?
+        false
+    } catch {
+        MachineError.InstructionLimitExceeded { limit: 1u64 } => true,
+        _ => false,
+    }
+    assert is_limit
+    assert machine.instructions_executed() == 1u64
+}
+
+test "run boundary: run(0) on already-halted machine returns exit code" {
+    // Regression: run(0) on a halted machine failed the limit check (0 >= 0)
+    // instead of returning the halt result. Halt must be checked first.
+    let machine: Machine = setup_two_insn_halt_machine()?
+    let _ = machine.run(DEFAULT_MAX_INSTRUCTIONS)? // run to halt
+    assert machine.is_halted()
+    let result: RunResult = machine.run(0u64)?
+    assert result.exit_code == 42u8
+    assert result.instructions_executed == 2u64
+}
+
+test "run boundary: run(0) on fresh non-halted machine fails limit" {
+    // Contrast case: run(0) on a machine that has NOT halted must fail.
+    let machine: Machine = setup_two_insn_halt_machine()?
+    assert !machine.is_halted()
+    let is_limit: bool = try {
+        let _ = machine.run(0u64)?
+        false
+    } catch {
+        MachineError.InstructionLimitExceeded { limit: 0u64 } => true,
+        _ => false,
+    }
+    assert is_limit
+    assert machine.instructions_executed() == 0u64
+}
+
+test "machine instruction limit" {
+    // Infinite loop: jal x0, 0 (jump to self)
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let entry: u32 = profile.iram_base
+    let machine: Machine = Machine.new(profile, entry)
+    let jal_self: u32 = 0x0000_006fu32
+    let code: [u8; 4] = [
+        jal_self.to_u8(), (jal_self >> 8u32).to_u8(), (jal_self >> 16u32).to_u8(), (jal_self >> 24u32).to_u8(),
+    ]
+    machine.load_code(entry, code)?
+    let is_limit: bool = try {
+        let _ = machine.run(100u64)?
+        false
+    } catch {
+        MachineError.InstructionLimitExceeded { limit: 100u64 } => true,
+        _ => false,
+    }
+    assert is_limit
+}
+
+test "machine uart output captured" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let entry: u32 = profile.iram_base
+    let machine: Machine = Machine.new(profile, entry)
+    let lui_uart: u32 = (0x6000_0000u32 & 0xffff_f000u32) | (5u32 << 7u32) | 0x37u32
+    let addi_h: u32 = (72u32 << 20u32) | (0u32 << 15u32) | (0u32 << 12u32) | (6u32 << 7u32) | 0x13u32
+    let sw: u32 = (0u32 << 25u32) | (6u32 << 20u32) | (5u32 << 15u32) | (2u32 << 12u32) | (0u32 << 7u32) | 0x23u32
+    let addi_i: u32 = (105u32 << 20u32) | (0u32 << 15u32) | (0u32 << 12u32) | (6u32 << 7u32) | 0x13u32
+    let addi_a0: u32 = (0u32 << 20u32) | (0u32 << 15u32) | (0u32 << 12u32) | (10u32 << 7u32) | 0x13u32
+    let ret: u32 = (0u32 << 20u32) | (1u32 << 15u32) | (0u32 << 12u32) | (0u32 << 7u32) | 0x67u32
+    let words: [u32; 7] = [lui_uart, addi_h, sw, addi_i, sw, addi_a0, ret]
+    let code: Vec<u8> = Vec.with_capacity<u8>(28u64)
+    for w in words {
+        code.push(w.to_u8())
+        code.push((w >> 8u32).to_u8())
+        code.push((w >> 16u32).to_u8())
+        code.push((w >> 24u32).to_u8())
+    }
+    machine.load_code(entry, code.view_of())?
+    let result: RunResult = machine.run(DEFAULT_MAX_INSTRUCTIONS)?
+    assert result.exit_code == 0u8
+    let uart: Vec<u8> = machine.take_uart_out()
+    assert uart.len() == 2u64
+    assert uart[0] == 72u8 // 'H'
+    assert uart[1] == 105u8 // 'i'
+}
+
+test "machine gpio diagnostics captured" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let entry: u32 = profile.iram_base
+    let machine: Machine = Machine.new(profile, entry)
+    let gpio: u32 = 0x6000_4000u32
+    let lui_gpio: u32 = (gpio & 0xffff_f000u32) | (5u32 << 7u32) | 0x37u32
+    let addi_mask: u32 = (4u32 << 20u32) | (0u32 << 15u32) | (0u32 << 12u32) | (6u32 << 7u32) | 0x13u32
+    let sw_enable: u32 = ((0x24u32 >> 5u32) << 25u32) | (6u32 << 20u32) | (5u32 << 15u32) | (2u32 << 12u32) | ((0x24u32 & 0x1fu32) << 7u32) | 0x23u32
+    let sw_high: u32 = ((0x08u32 >> 5u32) << 25u32) | (6u32 << 20u32) | (5u32 << 15u32) | (2u32 << 12u32) | ((0x08u32 & 0x1fu32) << 7u32) | 0x23u32
+    let sw_low: u32 = ((0x0cu32 >> 5u32) << 25u32) | (6u32 << 20u32) | (5u32 << 15u32) | (2u32 << 12u32) | ((0x0cu32 & 0x1fu32) << 7u32) | 0x23u32
+    let addi_a0: u32 = (0u32 << 20u32) | (0u32 << 15u32) | (0u32 << 12u32) | (10u32 << 7u32) | 0x13u32
+    let ret: u32 = (0u32 << 20u32) | (1u32 << 15u32) | (0u32 << 12u32) | (0u32 << 7u32) | 0x67u32
+    let words: [u32; 7] = [lui_gpio, addi_mask, sw_enable, sw_high, sw_low, addi_a0, ret]
+    let code: Vec<u8> = Vec.with_capacity<u8>(28u64)
+    for w in words {
+        code.push(w.to_u8())
+        code.push((w >> 8u32).to_u8())
+        code.push((w >> 16u32).to_u8())
+        code.push((w >> 24u32).to_u8())
+    }
+    machine.load_code(entry, code.view_of())?
+    let _ = machine.run(DEFAULT_MAX_INSTRUCTIONS)?
+    let diag: Vec<u8> = machine.take_diag_out()
+    let text: str = std.text.from_utf8_lossy(diag.view_of())
+    assert text.contains("pin 2 high")
+    assert text.contains("pin 2 low")
+}
+
+// --- Cooperative API tests ---
+
+/// Builds a machine with a GPIO toggle program: enable pin 2, high, low, halt.
+priv fn setup_gpio_toggle_machine() -> Machine fails { AccessFault } {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let entry: u32 = profile.iram_base
+    let machine: Machine = Machine.new(profile, entry)
+    let gpio: u32 = 0x6000_4000u32
+    let lui_gpio: u32 = (gpio & 0xffff_f000u32) | (5u32 << 7u32) | 0x37u32
+    let addi_mask: u32 = (4u32 << 20u32) | (0u32 << 15u32) | (0u32 << 12u32) | (6u32 << 7u32) | 0x13u32
+    let sw_enable: u32 = ((0x24u32 >> 5u32) << 25u32) | (6u32 << 20u32) | (5u32 << 15u32) | (2u32 << 12u32) | ((0x24u32 & 0x1fu32) << 7u32) | 0x23u32
+    let sw_high: u32 = ((0x08u32 >> 5u32) << 25u32) | (6u32 << 20u32) | (5u32 << 15u32) | (2u32 << 12u32) | ((0x08u32 & 0x1fu32) << 7u32) | 0x23u32
+    let sw_low: u32 = ((0x0cu32 >> 5u32) << 25u32) | (6u32 << 20u32) | (5u32 << 15u32) | (2u32 << 12u32) | ((0x0cu32 & 0x1fu32) << 7u32) | 0x23u32
+    let addi_a0: u32 = (7u32 << 20u32) | (0u32 << 15u32) | (0u32 << 12u32) | (10u32 << 7u32) | 0x13u32
+    let ret: u32 = (0u32 << 20u32) | (1u32 << 15u32) | (0u32 << 12u32) | (0u32 << 7u32) | 0x67u32
+    let words: [u32; 7] = [lui_gpio, addi_mask, sw_enable, sw_high, sw_low, addi_a0, ret]
+    let code: Vec<u8> = Vec.with_capacity<u8>(28u64)
+    for w in words {
+        code.push(w.to_u8())
+        code.push((w >> 8u32).to_u8())
+        code.push((w >> 16u32).to_u8())
+        code.push((w >> 24u32).to_u8())
+    }
+    machine.load_code(entry, code.view_of())?
+    machine
+}
+
+test "step_once executes exactly one instruction per call" {
+    let machine: Machine = setup_gpio_toggle_machine()?
+    assert machine.instructions_executed() == 0u64
+    assert !machine.is_halted()
+    // Step 1: lui x5, gpio_base
+    let o1: StepOutcome = machine.step_once()?
+    assert o1.status is .Running
+    assert o1.instructions_executed == 1u64
+    assert machine.instructions_executed() == 1u64
+    // Step 2: addi x6, x0, 4
+    let o2: StepOutcome = machine.step_once()?
+    assert o2.status is .Running
+    assert o2.instructions_executed == 2u64
+    // Step 3: sw enable
+    let o3: StepOutcome = machine.step_once()?
+    assert o3.status is .Running
+    assert o3.instructions_executed == 3u64
+    // Pin 2 should now be enabled but still low.
+    let s: GpioPinState = machine.gpio_pin_state(2u32)
+    assert s.output_enable
+    assert !s.output_level
+}
+
+test "step_once reports halted with exit code" {
+    let machine: Machine = setup_gpio_toggle_machine()?
+    // Execute all 7 instructions.
+    let outcome: StepOutcome = loop {
+        let o: StepOutcome = machine.step_once()?
+        if o.status is .Halted { break o }
+        continue
+    }
+    assert outcome.status is .Halted { exit_code: 7u8 }
+    assert outcome.instructions_executed == 7u64
+    assert machine.is_halted()
+    assert machine.instructions_executed() == 7u64
+    // Further steps are no-ops returning the same halted status.
+    let o2: StepOutcome = machine.step_once()?
+    assert o2.status is .Halted { exit_code: 7u8 }
+    assert o2.instructions_executed == 7u64
+}
+
+test "step_once instruction count matches run" {
+    // Same program via step_once and via run must produce identical counts.
+    let m1: Machine = setup_gpio_toggle_machine()?
+    let run_result: RunResult = m1.run(DEFAULT_MAX_INSTRUCTIONS)?
+    let m2: Machine = setup_gpio_toggle_machine()?
+    let step_count: u64 = loop (n: u64 = 0u64) {
+        let o: StepOutcome = m2.step_once()?
+        if o.status is .Halted { break n + 1u64 }
+        continue(n + 1u64)
+    }
+    assert run_result.instructions_executed == step_count
+    assert run_result.instructions_executed == 7u64
+}
+
+test "step_once drains GPIO events incrementally" {
+    let machine: Machine = setup_gpio_toggle_machine()?
+    let events = Vec.new<GpioEvent>()
+    // Step through the program, collecting events after each step.
+    // Stop after seeing the high transition (browser animation use case).
+    let seen_high: bool = loop (n: u64 = 0u64) {
+        let _ = machine.step_once()?
+        let _ = machine.drain_gpio_events(mut events)
+        let found: bool = false
+        for e in events {
+            if e.pin == 2u32 && e.high { found = true }
+        }
+        if found { break true }
+        if n > 20u64 { break false }
+        continue(n + 1u64)
+    }
+    assert seen_high
+    // We stopped early: the low transition may not have happened yet.
+    // Events collected so far have correct sequencing.
+    assert events.len() >= 1u64
+    let first: GpioEvent = events[0]
+    assert first.seq == 0u64
+    assert first.pin == 2u32
+    assert first.high
+    assert first.enabled
+}
+
+test "run and step_once produce same GPIO events" {
+    let m1: Machine = setup_gpio_toggle_machine()?
+    let _ = m1.run(DEFAULT_MAX_INSTRUCTIONS)?
+    let ev1 = Vec.new<GpioEvent>()
+    m1.drain_gpio_events(mut ev1)
+    let m2: Machine = setup_gpio_toggle_machine()?
+    let ev2 = Vec.new<GpioEvent>()
+    loop {
+        let o: StepOutcome = m2.step_once()?
+        let _ = m2.drain_gpio_events(mut ev2)
+        if o.status is .Halted { break }
+        continue
+    }
+    assert ev1.len() == ev2.len()
+    assert ev1.len() == 2u64 // high + low
+    for i in 0..ev1.len() {
+        assert ev1[i].seq == ev2[i].seq
+        assert ev1[i].pin == ev2[i].pin
+        assert ev1[i].high == ev2[i].high
+    }
+    // Verify the exact sequence: seq 0 = high, seq 1 = low.
+    assert ev1[0].seq == 0u64 && ev1[0].high
+    assert ev1[1].seq == 1u64 && !ev1[1].high
+}
+
+test "machine profile and pin count exposed" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let machine: Machine = Machine.new(profile, 0u32)
+    let p: ChipProfile = machine.profile()
+    assert p.chip == Chip.C3
+    assert p.uart_base == 0x6000_0000u32
+    assert p.gpio_base == 0x6000_4000u32
+    assert machine.gpio_pin_count() == 22u32
+    let m6: Machine = Machine.new(ChipProfile.for_chip(Chip.C6), 0u32)
+    assert m6.gpio_pin_count() == 31u32
+    assert m6.profile().chip == Chip.C6
+}
+
+test "machine pc and reg inspection" {
+    let machine: Machine = setup_gpio_toggle_machine()?
+    let entry: u32 = machine.profile().iram_base
+    assert machine.pc() == entry
+    // sp should be initialized to stack top.
+    assert machine.reg(2u32) == machine.profile().stack_top
+    // ra should be the halt sentinel.
+    assert machine.reg(1u32) == 0xffff_ffffu32
+    // After one step (lui x5, gpio_base), pc advances and x5 is set.
+    let _ = machine.step_once()?
+    assert machine.pc() == entry + 4u32
+    assert machine.reg(5u32) == 0x6000_4000u32
+}
+
+test "run preserves instruction limit via step_once path" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let entry: u32 = profile.iram_base
+    let machine: Machine = Machine.new(profile, entry)
+    let jal_self: u32 = 0x0000_006fu32
+    let code: [u8; 4] = [
+        jal_self.to_u8(), (jal_self >> 8u32).to_u8(), (jal_self >> 16u32).to_u8(), (jal_self >> 24u32).to_u8(),
+    ]
+    machine.load_code(entry, code)?
+    // Limit of 5: should fail after 5 instructions.
+    let is_limit: bool = try {
+        let _ = machine.run(5u64)?
+        false
+    } catch {
+        MachineError.InstructionLimitExceeded { limit: 5u64 } => true,
+        _ => false,
+    }
+    assert is_limit
+    // The machine executed exactly 5 instructions before the limit check.
+    assert machine.instructions_executed() == 5u64
+}

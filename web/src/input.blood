@@ -1,0 +1,194 @@
+namespace blood_esp32_web
+
+// Blood-owned momentary-button input model. This is deliberately separate
+// from the LED current solver: a button only supplies a host-input level to
+// the emulated GPIO peripheral and is never a voltage/current source.
+
+pub struct ButtonLevel {
+    part_id: u64,
+    pin: u8,
+    high: bool,
+}
+
+pub struct ButtonInputResult {
+    levels: Vec<ButtonLevel>,
+    diagnostics: Vec<str>,
+}
+
+struct ButtonValidation {
+    pin: Option<u8>,
+    error: Option<str>,
+}
+
+priv fn button_connections(w: Workbench, part_id: u64, terminal: Terminal) -> Vec<TerminalRef> {
+    let mine = TerminalRef.Part { part_id, terminal }
+    let found = Vec.new<TerminalRef>()
+    for wire in w.wires {
+        if wire.from == mine {
+            found.push(wire.to)
+        } else if wire.to == mine {
+            found.push(wire.from)
+        }
+    }
+    found
+}
+
+/// Returns the GPIO pin only for direct GPIO -> button terminal and
+/// button other-terminal -> GND, in either A/B orientation.
+priv fn direct_button_pin(a: TerminalRef, b: TerminalRef) -> Option<u8> {
+    let ground = TerminalRef.Board(BoardPin.Gnd)
+    match a {
+        .Board(BoardPin.Gpio(pin)) => if b == ground { .Some(pin) } else { .None },
+        .Board(BoardPin.Gnd) => match b {
+            .Board(BoardPin.Gpio(pin)) => .Some(pin),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Counts GPIO connections other than direct wires to a button terminal.
+/// Multiple direct button wires are handled by the global/conflict passes.
+priv fn gpio_nonbutton_wire_count(w: Workbench, pin: u8) -> u64 {
+    let board_ref = TerminalRef.Board(BoardPin.Gpio(pin))
+    let count: u64 = 0u64
+    for wire in w.wires {
+        if wire.from == board_ref && !w.ref_is_button(wire.to) {
+            count = count + 1u64
+        } else if wire.to == board_ref && !w.ref_is_button(wire.from) {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Local validation for one Button. Global GPIO validation below additionally
+/// ensures that an invalid Button cannot leave another Button enabled on the
+/// same GPIO.
+priv fn validate_button(w: Workbench, part: Part) -> ButtonValidation {
+    let a = button_connections(w, part.id, Terminal.A)
+    let b = button_connections(w, part.id, Terminal.B)
+    if a.len() != 1u64 || b.len() != 1u64 {
+        return ButtonValidation { pin: .None, error: .Some("expected exactly one wire on A and one on B") }
+    }
+    let .Some(pin) = direct_button_pin(a[0], b[0]) else {
+        return ButtonValidation { pin: .None, error: .Some("unsupported topology; use direct GPIO to A/B and the other terminal to GND") }
+    }
+    if !is_valid_gpio(w.chip, pin) {
+        return ButtonValidation { pin: .Some(pin), error: .Some("GPIO is not present on this board") }
+    }
+    if gpio_nonbutton_wire_count(w, pin) != 0u64 {
+        return ButtonValidation { pin: .Some(pin), error: .Some("GPIO has a non-button or indirect connection") }
+    }
+    ButtonValidation { pin: .Some(pin), error: .None }
+}
+
+priv fn push_input_diag(mut result: ButtonInputResult, text: str) {
+    if !result.diagnostics.contains(text) {
+        result.diagnostics.push(text.clone())
+    }
+}
+
+priv fn other_board_endpoint(wire: Wire, board_ref: TerminalRef) -> Option<TerminalRef> {
+    if wire.from == board_ref { return .Some(wire.to) }
+    if wire.to == board_ref { return .Some(wire.from) }
+    .None
+}
+
+/// Validates every button and returns effective active-low input levels.
+/// Supported topology is exactly one direct GPIO wire and one direct GND wire
+/// on opposite A/B terminals. Validation is global per GPIO: any invalid or
+/// indirect button wire disables all button overrides on that GPIO, while
+/// unrelated GPIOs retain their own valid overrides. Multiple otherwise-valid
+/// buttons on one GPIO are also all disabled as a conflict.
+pub fn evaluate_button_inputs(w: Workbench) -> ButtonInputResult {
+    let result = ButtonInputResult {
+        levels: Vec.new<ButtonLevel>(),
+        diagnostics: Vec.new<str>(),
+    }
+    for part in w.parts {
+        if !(part.kind is .Button) { continue }
+        let validation = validate_button(w, part)
+        let pin = validation.pin
+        if validation.error is .Some(reason) {
+            push_input_diag(mut result, "button #${part.id}: ${reason}")
+        }
+        if validation.error is .None {
+            let .Some(pin) = pin else { continue }
+            result.levels.push(ButtonLevel { part_id: part.id, pin, high: !part.pressed })
+        }
+    }
+
+    // Every GPIO touched by any Button wire is suspect, including wires on an
+    // incomplete/invalid second Button that a per-button-only check would miss.
+    let suspect_pins: Map<u8, bool> = Map.new<u8, bool>()
+    for wire in w.wires {
+        match wire.from {
+            .Board(BoardPin.Gpio(pin)) => if w.ref_is_button(wire.to) { suspect_pins.insert(pin, true) },
+            _ => {},
+        }
+        match wire.to {
+            .Board(BoardPin.Gpio(pin)) => if w.ref_is_button(wire.from) { suspect_pins.insert(pin, true) },
+            _ => {},
+        }
+    }
+
+    let disabled_pins: Map<u8, bool> = Map.new<u8, bool>()
+    let pins = suspect_pins.keys_view()
+    for pin in pins {
+        let board_ref = TerminalRef.Board(BoardPin.Gpio(pin))
+        let globally_valid = true
+        for wire in w.wires {
+            let .Some(other) = other_board_endpoint(wire, board_ref) else { continue }
+            if !w.ref_is_button(other) {
+                globally_valid = false
+                push_input_diag(mut result, "GPIO${pin}: non-button or indirect connection disables all button overrides")
+                continue
+            }
+            let part_id = ref_part_id(other)
+            let .Some(part) = w.find_part(part_id) else {
+                globally_valid = false
+                continue
+            }
+            let validation = validate_button(w, part)
+            if validation.error is .Some(_) || validation.pin != .Some(pin) {
+                globally_valid = false
+                push_input_diag(mut result, "GPIO${pin}: invalid button #${part_id} disables all button overrides")
+            }
+        }
+        if !globally_valid {
+            disabled_pins.insert(pin, true)
+        }
+    }
+
+    if disabled_pins.len() != 0u64 {
+        let accepted = Vec.new<ButtonLevel>()
+        for level in result.levels {
+            if !disabled_pins.contains(level.pin) {
+                accepted.push(move level)
+            }
+        }
+        result.levels = accepted
+    }
+
+    let conflicts: Map<u8, bool> = Map.new<u8, bool>()
+    for i in 0..result.levels.len() {
+        for j in i + 1u64..result.levels.len() {
+            if result.levels[i].pin == result.levels[j].pin {
+                let pin = result.levels[i].pin
+                conflicts.insert(pin, true)
+                push_input_diag(mut result, "GPIO${pin}: multiple buttons conflict; button overrides disabled")
+            }
+        }
+    }
+    if conflicts.len() != 0u64 {
+        let accepted = Vec.new<ButtonLevel>()
+        for level in result.levels {
+            if !conflicts.contains(level.pin) {
+                accepted.push(move level)
+            }
+        }
+        result.levels = accepted
+    }
+    result
+}

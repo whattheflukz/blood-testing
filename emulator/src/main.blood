@@ -1,0 +1,181 @@
+namespace blood_esp32_emulator
+
+// Thin native CLI for the blood_esp32_core emulator core.
+// All emulation logic lives in the host-independent core package; this file
+// only handles argument parsing, file I/O, and stdio.
+
+/// CLI argument parsing result.
+priv enum CliAction {
+    Run { chip: blood_esp32_core.Chip, elf_path: str, max_instructions: u64, trace: bool },
+    Help,
+    Error { msg: str },
+}
+
+/// Parses command-line arguments.
+/// Usage: emulator [--chip c3|c6] --elf PATH [--max-instructions N] [--trace]
+priv fn parse_args(args: [str]) -> CliAction {
+    let chip: blood_esp32_core.Chip = blood_esp32_core.Chip.C3
+    let elf_path: str = ""
+    let max_instructions: u64 = blood_esp32_core.DEFAULT_MAX_INSTRUCTIONS
+    let trace: bool = false
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let arg: str = args[i]
+        match arg {
+            "--chip" => {
+                i += 1u64
+                if i >= n { return .Error { msg: "--chip requires a value (c3|c6)" } }
+                match blood_esp32_core.Chip.parse(args[i]) {
+                    .Some(c) => chip = c,
+                    .None => return .Error { msg: "invalid chip: ${args[i]} (expected c3|c6)" },
+                }
+            }
+            "--elf" => {
+                i += 1u64
+                if i >= n { return .Error { msg: "--elf requires a path" } }
+                elf_path = args[i].clone()
+            }
+            "--max-instructions" => {
+                i += 1u64
+                if i >= n { return .Error { msg: "--max-instructions requires a value" } }
+                let parsed: Option<u64> = try { std.num.parse_u64(args[i])? }
+                match parsed {
+                    .Some(v) => max_instructions = v,
+                    .None => return .Error { msg: "invalid --max-instructions: ${args[i]}" },
+                }
+            }
+            "--trace" => trace = true,
+            "--help" | "-h" => return .Help,
+            _ => {
+                if arg.starts_with("--chip=") {
+                    match blood_esp32_core.Chip.parse(arg[7..arg.len()]) {
+                        .Some(c) => chip = c,
+                        .None => return .Error { msg: "invalid chip: ${arg[7..arg.len()]}" },
+                    }
+                } else if arg.starts_with("--elf=") {
+                    elf_path = arg[6..arg.len()].clone()
+                } else if arg.starts_with("--max-instructions=") {
+                    let val: str = arg[19..arg.len()]
+                    let parsed: Option<u64> = try { std.num.parse_u64(val)? }
+                    match parsed {
+                        .Some(v) => max_instructions = v,
+                        .None => return .Error { msg: "invalid --max-instructions: $val" },
+                    }
+                } else {
+                    return .Error { msg: "unknown argument: $arg" }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if elf_path.len() == 0u64 {
+        return .Error { msg: "--elf PATH is required" }
+    }
+    .Run { chip, elf_path, max_instructions, trace }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: emulator [--chip c3|c6] --elf PATH [--max-instructions N] [--trace]")
+    std.sys.Stdio.eprintln("  --chip c3|c6          chip profile (default: c3)")
+    std.sys.Stdio.eprintln("  --elf PATH             ELF32 RISC-V executable to load")
+    std.sys.Stdio.eprintln("  --max-instructions N   instruction limit (default: ${blood_esp32_core.DEFAULT_MAX_INSTRUCTIONS})")
+    std.sys.Stdio.eprintln("  --trace                per-instruction trace to stderr")
+}
+
+/// Formats a u32 as 8-digit hex for diagnostics.
+priv fn hex32(v: u32) -> str {
+    let s: str = ""
+    let digits: str = "0123456789abcdef"
+    let shift: u32 = 28u32
+    while shift > 0u32 {
+        let nibble: u32 = (v >> shift) & 0xfu32
+        s.push(digits[nibble.to_u64()..nibble.to_u64() + 1u64])
+        shift -= 4u32
+    }
+    let nibble: u32 = v & 0xfu32
+    s.push(digits[nibble.to_u64()..nibble.to_u64() + 1u64])
+    s
+}
+
+/// Runs the emulator with the given arguments. Returns the process exit code.
+priv fn run_emulator(chip: blood_esp32_core.Chip, elf_path: str, max_instructions: u64, trace: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let _ = trace // per-instruction tracing not yet wired into the run loop
+    let profile: blood_esp32_core.ChipProfile = blood_esp32_core.ChipProfile.for_chip(chip)
+    let chip_name: str = match chip {
+        blood_esp32_core.Chip.C3 => "c3",
+        blood_esp32_core.Chip.C6 => "c6",
+    }
+    std.sys.Stdio.eprintln("emulator: chip=$chip_name elf=$elf_path max_instructions=$max_instructions")
+    // Read the ELF file.
+    let elf_data: Option<Vec<u8>> = try { std.sys.Fs.read(elf_path)? }
+    let data: Vec<u8> = match elf_data {
+        .Some(d) => d,
+        .None => {
+            std.sys.Stdio.eprintln("emulator: failed to read '$elf_path'")
+            return 1u8
+        }
+    }
+    // Create the machine and load the ELF (resets CPU to entry point).
+    let machine: blood_esp32_core.Machine = blood_esp32_core.Machine.new(profile, 0u32)
+    let load_result: Option<blood_esp32_core.ElfLoadResult> = try { machine.load_elf_and_reset(data.view_of())? }
+    let result: blood_esp32_core.ElfLoadResult = match load_result {
+        .Some(r) => r,
+        .None => {
+            std.sys.Stdio.eprintln("emulator: ELF load failed (bad magic/class/machine/segment)")
+            return 1u8
+        }
+    }
+    std.sys.Stdio.eprintln("emulator: loaded ${result.segments_loaded} segment(s), entry=0x${hex32(result.entry)}")
+    // Run.
+    let run_result: Option<blood_esp32_core.RunResult> = try { machine.run(max_instructions)? }
+    match run_result {
+        .Some(r) => {
+            // Drain outputs: UART bytes to stdout, diagnostics to stderr.
+            let uart: Vec<u8> = machine.take_uart_out()
+            if uart.len() > 0u64 {
+                let _ = try { std.sys.Stdio.write_out(uart.view_of())? }
+            }
+            let diag: Vec<u8> = machine.take_diag_out()
+            if diag.len() > 0u64 {
+                let _ = try { std.sys.Stdio.write_err_bytes(diag.view_of())? }
+            }
+            std.sys.Stdio.eprintln("emulator: halted after ${r.instructions_executed} instructions, exit_code=${r.exit_code}")
+            r.exit_code
+        }
+        .None => {
+            std.sys.Stdio.eprintln("emulator: execution failed (instruction limit, access fault, or illegal instruction)")
+            let uart: Vec<u8> = machine.take_uart_out()
+            if uart.len() > 0u64 {
+                let _ = try { std.sys.Stdio.write_out(uart.view_of())? }
+            }
+            let diag: Vec<u8> = machine.take_diag_out()
+            if diag.len() > 0u64 {
+                let _ = try { std.sys.Stdio.write_err_bytes(diag.view_of())? }
+            }
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    // std.os.args() returns only the arguments (no argv[0]).
+    let rest: [str] = args.view_of()
+    match parse_args(rest) {
+        .Help => {
+            print_usage()
+            0u8
+        }
+        .Error { msg } => {
+            std.sys.Stdio.eprintln("emulator: $msg")
+            print_usage()
+            1u8
+        }
+        .Run { chip, elf_path, max_instructions, trace } => {
+            run_emulator(chip, elf_path, max_instructions, trace)
+        }
+    }
+}

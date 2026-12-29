@@ -1,0 +1,235 @@
+namespace blood_esp32_builder
+
+// Real C3/C6 Phase 2 acceptance tests. These call the same build(Config)
+// pipeline as the CLI, inspect the linked artifacts, and execute them through
+// blood_esp32_core.Machine. No emulator-only test hooks are required.
+
+priv fn core_chip(chip: blood_esp32_builder.chip.Chip) -> blood_esp32_core.Chip {
+    match chip {
+        .C3 => blood_esp32_core.Chip.C3,
+        .C6 => blood_esp32_core.Chip.C6,
+    }
+}
+
+priv fn target_directory() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("target/package.blood")? { return std.sys.Fs.resolve("target")? }
+    std.sys.Fs.resolve("../target")?
+}
+
+priv fn fresh_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+}
+
+priv fn fixture_config(chip: blood_esp32_builder.chip.Chip, opt: str, entry: str, out: str) -> Config
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    fresh_directory(out)?
+    Config {
+        chip: chip,
+        target_dir: target_directory()?,
+        opt: opt.clone(),
+        entry_override: entry.clone(),
+        out_dir: out.clone(),
+    }
+}
+
+priv fn run_nm(elf_path: str, option: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd: std.sys.Command = std.sys.command("llvm-nm")
+    std.sys.arg(mut cmd, option)
+    std.sys.arg(mut cmd, elf_path)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code }) || code != 0 {
+        fail std.Malformed { at: 0 }
+    }
+    result.stdout
+}
+
+priv fn parse_hex_u32(text: str) -> u32 fails { std.Malformed } {
+    let value: u32 = 0u32
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit: u32 = if b >= b"0"[0] && b <= b"9"[0] {
+            (b - b"0"[0]).to_u32()
+        } else if b >= b"a"[0] && b <= b"f"[0] {
+            (b - b"a"[0] + 10u8).to_u32()
+        } else if b >= b"A"[0] && b <= b"F"[0] {
+            (b - b"A"[0] + 10u8).to_u32()
+        } else {
+            fail std.Malformed { at: i }
+        }
+        value = (value << 4u32) | digit
+    }
+    value
+}
+
+priv fn symbol_address(elf_path: str, symbol: str) -> u32 needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let output = run_nm(elf_path, "--defined-only")?
+    for line in output.lines() {
+        let parts = line.split(" ")
+        if parts.len() >= 3u64 && parts[parts.len() - 1u64] == symbol {
+            return parse_hex_u32(parts[0])?
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn symbol_count(output: str, symbol: str) -> u64 {
+    let count: u64 = 0u64
+    for line in output.lines() {
+        let parts = line.split(" ")
+        if parts.len() >= 3u64 && parts[parts.len() - 1u64] == symbol {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn assert_artifact(elf_path: str) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let undefined = run_nm(elf_path, "-u")?
+    assert undefined.trim().is_empty()
+    let defined = run_nm(elf_path, "--defined-only")?
+    for symbol in blood_esp32_builder.linker.expected_runtime_symbols() {
+        assert symbol_count(defined, symbol) == 1u64
+    }
+    assert defined.contains("_blood_reset")
+    assert defined.contains("_stack_top")
+    assert !defined.contains("__blood_export_")
+    assert !defined.contains("__blood_arena_")
+    assert !defined.contains("__blood_rt_tls")
+}
+
+/// Executes an ELF, optionally poisoning the initialized-data and BSS runtime
+/// words after loading but before the first instruction. Returns clean-halt,
+/// exit code, instruction count, and all UART bytes. Access/CPU errors propagate.
+priv fn execute_elf(chip: blood_esp32_core.Chip, elf_path: str, poison_reset: bool, max_instructions: u64) -> (bool, u8, u64, Vec<u8>)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, blood_esp32_core.ElfError, blood_esp32_core.AccessFault, blood_esp32_core.CpuError }
+{
+    let data = std.sys.Fs.read(elf_path)?
+    let profile = blood_esp32_core.ChipProfile.for_chip(chip)
+    let machine = blood_esp32_core.Machine.new(profile, 0u32)
+    let _ = machine.load_elf_and_reset(data.view_of())?
+
+    if poison_reset {
+        let magic = symbol_address(elf_path, "_blood_runtime_magic")?
+        let mask = symbol_address(elf_path, "_blood_runtime_tx_mask")?
+        machine.load_code(magic, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8])?
+        machine.load_code(mask, [0xffu8, 0xffu8, 0xffu8, 0xffu8])?
+    }
+
+    let clean: bool = false
+    let exit_code: u8 = 0u8
+    let i: u64 = 0u64
+    while i < max_instructions {
+        if machine.is_halted() {
+            clean = true
+            exit_code = (machine.reg(10u32) & 0xffu32).to_u8()
+            break
+        }
+        let outcome = machine.step_once()?
+        if outcome.status is .Halted { exit_code: code } {
+            clean = true
+            exit_code = code
+            break
+        }
+        i = i + 1u64
+    }
+    let instructions = machine.instructions_executed()
+    let uart = machine.take_uart_out()
+    (clean, exit_code, instructions, uart)
+}
+
+priv fn bytes_equal(actual: Vec<u8>, expected: str) -> bool {
+    let wanted = std.bytes.of_str(expected)
+    actual.view_of().eq(wanted.view_of())
+}
+
+/// Native/Web tests consume the shipped build/ ELFs directly. Compare each
+/// one with the fresh O1 acceptance build so a stale artifact cannot satisfy
+/// those consumers while the /tmp acceptance copy passes independently.
+priv fn assert_shipped_elf_fresh(chip: blood_esp32_builder.chip.Chip, fixture: str, fresh_elf: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let relative = if fixture.is_empty() {
+        "build/${chip.name()}/firmware.elf"
+    } else {
+        "build/${chip.name()}/$fixture/firmware.elf"
+    }
+    let shipped = if std.sys.Fs.exists(relative)? {
+        std.sys.Fs.read(relative)?
+    } else {
+        std.sys.Fs.read("../$relative")?
+    }
+    let fresh = std.sys.Fs.read(fresh_elf)?
+    assert shipped.view_of().eq(fresh.view_of())
+}
+
+priv fn bytes_starts_with(actual: Vec<u8>, expected: str) -> bool {
+    let wanted = std.bytes.of_str(expected)
+    if actual.len() < wanted.len() { return false }
+    for i in 0..wanted.len() {
+        if actual[i] != wanted[i] { return false }
+    }
+    true
+}
+
+test "phase2 memory reset and ABI acceptance matrix" {
+    provide { std.sys.Host } {
+        for chip in [blood_esp32_builder.chip.Chip.C3, blood_esp32_builder.chip.Chip.C6] {
+            for opt in ["0", "1"] {
+                let out = "/tmp/blood-esp32-phase2-acceptance/memory-${chip.name()}-o$opt"
+                let entry = "blood_esp32_target.phase2.${chip.name()}_main"
+                let cfg = fixture_config(chip, opt, entry, out)?
+                assert build(cfg)? == 0u8
+                let elf = "$out/firmware.elf"
+                assert_artifact(elf)?
+                let (clean, code, instructions, uart) = execute_elf(core_chip(chip), elf, true, 500_000u64)?
+                assert clean
+                assert code == 42u8
+                assert instructions > 0u64 && instructions < 500_000u64
+                assert bytes_equal(uart, "PHASE2 OK\n")
+            }
+        }
+    }
+}
+
+test "phase2 deliberate trap acceptance matrix" {
+    provide { std.sys.Host } {
+        for chip in [blood_esp32_builder.chip.Chip.C3, blood_esp32_builder.chip.Chip.C6] {
+            for opt in ["0", "1"] {
+                let out = "/tmp/blood-esp32-phase2-acceptance/trap-${chip.name()}-o$opt"
+                let entry = "blood_esp32_target.phase2.${chip.name()}_trap"
+                let cfg = fixture_config(chip, opt, entry, out)?
+                assert build(cfg)? == 0u8
+                let elf = "$out/firmware.elf"
+                assert_artifact(elf)?
+                let (clean, _, instructions, uart) = execute_elf(core_chip(chip), elf, false, 100_000u64)?
+                assert !clean
+                assert instructions > 0u64
+                assert bytes_equal(uart, "Blood trap kind=0x00000004 a=0x00001234 b=0x00005678\n")
+            }
+        }
+    }
+}
+
+test "default blinky remains a regression fixture" {
+    provide { std.sys.Host } {
+        for chip in [blood_esp32_builder.chip.Chip.C3, blood_esp32_builder.chip.Chip.C6] {
+            let out = "/tmp/blood-esp32-phase2-acceptance/default-${chip.name()}"
+            let cfg = fixture_config(chip, "1", "", out)?
+            assert build(cfg)? == 0u8
+            let elf = "$out/firmware.elf"
+            assert_artifact(elf)?
+            assert_shipped_elf_fresh(chip, "", elf)?
+            let (clean, _, _, uart) = execute_elf(core_chip(chip), elf, false, 20_000u64)?
+            assert !clean
+            let greeting = if chip is .C3 {
+                "hello from Blood on ESP32-C3\nLED ON\n"
+            } else {
+                "hello from Blood on ESP32-C6\nLED ON\n"
+            }
+            assert bytes_starts_with(uart, greeting)
+        }
+    }
+}

@@ -1,0 +1,116 @@
+namespace blood_esp32_web
+
+// Fatal execution latching and independent simulator/diagram diagnostics.
+
+priv fn make_fatal_sim() -> Sim fails { blood_esp32_core.AccessFault } {
+    let sim = Sim.new(Chip.C3)
+    let profile = blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C3)
+    let base = profile.iram_base
+    let machine = blood_esp32_core.Machine.new(profile, base)
+    machine.load_code(base, [0xffu8, 0xffu8, 0xffu8, 0xffu8])?
+    sim.machine = .Some(machine)
+    sim.running = true
+    sim
+}
+
+priv fn handle_snapshot_json(h: u64) -> str {
+    let buf = Vec.filled<u8>(1_000_000u64, 0u8)
+    let needed = snapshot_json_handle(h, 0i64, 0i64, mut buf.items.slice_mut(0u64, 0u64))
+    assert needed < 0
+    let size = (0i64 - needed).to_u64()
+    let written = snapshot_json_handle(h, 0i64, 0i64, mut buf.items.slice_mut(0u64, size))
+    assert written == needed * -1
+    let text = std.text.from_utf8_slice(buf.view_of()[0..size]) catch { _ => "" }
+    text.clone()
+}
+
+test "fatal CPU step latches structured failure and blocks later execution" {
+    provide { std.sys.Host } {
+        let sim = make_fatal_sim()?
+        let base = blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C3).iram_base
+        assert sim.step_budget(10u64) == 0u64
+        assert !sim.running
+        let run = sim.run_state()
+        assert run.status == "failed"
+        assert !run.running
+        assert run.pc == base.to_u64()
+        let .Some(failure) = run.failure else { assert false }
+        assert failure.kind == "trap-vector"
+        assert failure.pc == base.to_u64()
+        assert failure.cause == .Some(2u64)
+        assert failure.detail.contains("invalid vector 0")
+        assert failure.detail.contains("mepc=")
+        assert failure.detail.contains("mtval=4294967295")
+        assert sim.step_budget(10u64) == 0u64
+        let snap = sim.snapshot(Point { x: 0, y: 0 })
+        assert snap.run.status == "failed"
+        assert std.text.join(snap.diagnostics, "; ").contains("trap-vector")
+
+        // A successful reload is the explicit recovery boundary.
+        let data = load_elf("c3")?
+        assert sim.load_firmware(data.view_of())
+        assert sim.failure is .None
+        assert sim.last_error == ""
+        assert sim.run_state().status == "paused"
+        assert sim.step_budget(10u64) > 0u64
+    }
+}
+
+test "diagram success clears only diagram errors and preserves simulator errors" {
+    provide { std.sys.Host } {
+        let slug = std.bytes.of_str("esp32-c3")
+        let h = wb_new(slug.view_of())
+        assert h != 0u64
+        assert wb_load_firmware(h, [0x00u8]) == 2
+        let valid = read_fixture("diagram_blinky.json")?
+        assert wb_import_diagram(h, valid.view_of()) == 0
+        let after_import = handle_snapshot_json(h)
+        assert after_import.contains("ELF load failed")
+
+        assert wb_import_diagram(h, [0x7bu8]) == -2
+        let after_bad_import = handle_snapshot_json(h)
+        assert after_bad_import.contains("ELF load failed")
+        assert after_bad_import.contains("malformed JSON")
+        assert wb_import_diagram(h, valid.view_of()) == 0
+        let after_valid_import = handle_snapshot_json(h)
+        assert after_valid_import.contains("ELF load failed")
+        assert !after_valid_import.contains("malformed JSON")
+
+        assert wb_load_input_example(h) == 0
+        let empty = Vec.filled<u8>(0u64, 0u8)
+        assert wb_export_diagram(h, mut empty.items.slice_mut(0u64, 0u64)) == -2
+        assert handle_snapshot_json(h).contains("not supported by this export subset")
+        assert wb_load_led_example(h) == 0
+        let needed = wb_export_diagram(h, mut empty.items.slice_mut(0u64, 0u64))
+        assert needed < -2 // successful size query, not the -2 rejection code
+        let after_export = handle_snapshot_json(h)
+        assert after_export.contains("ELF load failed")
+        assert !after_export.contains("not supported by this export subset")
+        assert wb_free(h) == 1
+    }
+}
+
+test "firmware load and reset preserve the independent diagram error" {
+    provide { std.sys.Host } {
+        let slug = std.bytes.of_str("esp32-c3")
+        let h = wb_new(slug.view_of())
+        assert h != 0u64
+        assert wb_load_input_example(h) == 0
+        let empty = Vec.filled<u8>(0u64, 0u8)
+        assert wb_export_diagram(h, mut empty.items.slice_mut(0u64, 0u64)) == -2
+        assert handle_snapshot_json(h).contains("not supported by this export subset")
+
+        let data = load_elf("c3")?
+        assert wb_load_firmware(h, data.view_of()) == 0
+        assert handle_snapshot_json(h).contains("not supported by this export subset")
+        assert wb_reset(h) == 0
+        assert handle_snapshot_json(h).contains("not supported by this export subset")
+
+        // Only a successful diagram operation clears that independent channel.
+        assert wb_load_led_example(h) == 0
+        let needed = wb_export_diagram(h, mut empty.items.slice_mut(0u64, 0u64))
+        assert needed < -2
+        assert !handle_snapshot_json(h).contains("not supported by this export subset")
+        assert wb_free(h) == 1
+    }
+}

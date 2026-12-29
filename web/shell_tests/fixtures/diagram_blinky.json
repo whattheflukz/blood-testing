@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "author": "Blood workbench fixture",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "wokwi-esp32-devkit-v1", "id": "U1", "top": 0, "left": 0, "attrs": {} },
+    { "type": "wokwi-resistor", "id": "R1", "top": 120, "left": 260, "attrs": { "value": "220" } },
+    { "type": "wokwi-led", "id": "LED1", "top": 120, "left": 420, "attrs": { "color": "red" } }
+  ],
+  "connections": [
+    [ "U1:D2", "R1:1", "green", [] ],
+    [ "R1:2", "LED1:A", "green", [] ],
+    [ "LED1:C", "U1:GND.1", "black", [] ]
+  ],
+  "dependencies": {}
+}

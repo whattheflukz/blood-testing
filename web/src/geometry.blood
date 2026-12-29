@@ -1,0 +1,43 @@
+namespace blood_esp32_web
+
+/// A point in canvas coordinates (pixels, origin top-left).
+@derive(Copy, Eq, Show)
+pub struct Point {
+    x: i64,
+    y: i64,
+}
+
+/// An axis-aligned rectangle in canvas coordinates.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+pub fn Rect.contains(r: Rect, p: Point) -> bool {
+    p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h
+}
+
+/// Squared euclidean distance; canvas coordinates keep this far from overflow.
+pub fn dist_squared(a: Point, b: Point) -> u64 {
+    let dx: i64 = a.x - b.x
+    let dy: i64 = a.y - b.y
+    (dx * dx + dy * dy).to_u64()
+}
+
+pub fn within_radius(p: Point, center: Point, radius: i64) -> bool {
+    dist_squared(p, center) <= (radius * radius).to_u64()
+}
+
+test "geometry" {
+    let r = Rect { x: 10, y: 10, w: 20, h: 20 }
+    assert r.contains(Point { x: 10, y: 10 })
+    assert r.contains(Point { x: 29, y: 29 })
+    assert !r.contains(Point { x: 30, y: 30 })
+    assert !r.contains(Point { x: 9, y: 10 })
+    assert dist_squared(Point { x: 0, y: 0 }, Point { x: 3, y: 4 }) == 25u64
+    assert within_radius(Point { x: 3, y: 4 }, Point { x: 0, y: 0 }, 5)
+    assert !within_radius(Point { x: 4, y: 4 }, Point { x: 0, y: 0 }, 5)
+}

@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blood ESP32 Blinky Workbench</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand" aria-label="Blood ESP32 Workbench">
+      <span class="brand-mark">B</span>
+      <span class="brand-name">Blood <strong>ESP32</strong></span>
+    </div>
+    <div class="project-name">
+      <span>esp32-blinky</span>
+      <small>Blood + WebAssembly</small>
+    </div>
+    <div class="topbar-spacer"></div>
+    <label class="board-picker">Board
+      <select id="chip-select" aria-label="Board">
+        <option value="esp32-c3">ESP32-C3</option>
+        <option value="esp32-c6">ESP32-C6</option>
+      </select>
+    </label>
+    <span id="mode-banner" class="banner">loading Wasm core&hellip;</span>
+  </header>
+
+  <main id="workspace">
+    <section id="editor-panel" class="panel" aria-label="Firmware source">
+      <div class="panel-tabs">
+        <span class="file-tab active"><span class="file-dot blood-dot"></span>app.blood</span>
+        <span class="tab-note">BLINKY DEMO</span>
+      </div>
+      <div class="editor-scroll">
+        <pre id="code-editor" aria-label="Blood blinky firmware excerpt"><code><span class="code-line"><span class="comment">// target/src/app.blood — repeating GPIO2 blinky</span></span>
+<span class="code-line"><span class="keyword">pub const</span> <span class="type">DEMO_PIN</span>: <span class="type">u64</span> = <span class="number">2</span></span>
+<span class="code-line"><span class="keyword">pub const</span> <span class="type">BLINK_PHASE_WRITES</span>: <span class="type">u64</span> = <span class="number">20_000</span></span>
+<span class="code-line"> </span>
+<span class="code-line"><span class="keyword">pub fn</span> <span class="fn">run</span>(chip: <span class="type">Chip</span>) <span class="keyword">needs</span> { std.<span class="type">Unsafe</span> } {</span>
+<span class="code-line">    <span class="keyword">let</span> uart = <span class="type">Uart0</span>.<span class="fn">new</span>(chip.<span class="fn">uart0_base</span>(),</span>
+<span class="code-line">        chip.<span class="fn">uart_tx_fifo_mask</span>())</span>
+<span class="code-line">    <span class="keyword">let</span> gpio = <span class="type">Gpio</span>.<span class="fn">new</span>(chip.<span class="fn">gpio_base</span>())</span>
+<span class="code-line">    uart.<span class="fn">write_bytes</span>(msg[<span class="number">0</span>..])</span>
+<span class="code-line"> </span>
+<span class="code-line">    gpio.<span class="fn">enable_output</span>(<span class="type">DEMO_PIN</span>)</span>
+<span class="code-line">    gpio.<span class="fn">route_output</span>(<span class="type">DEMO_PIN</span>, <span class="type">GPIO_SIGNAL_OUT</span>)</span>
+<span class="code-line"> </span>
+<span class="code-line">    <span class="keyword">while true</span> {</span>
+<span class="code-line">        gpio.<span class="fn">set_high</span>(<span class="type">DEMO_PIN</span>)</span>
+<span class="code-line">        uart.<span class="fn">write_bytes</span>(on_msg[<span class="number">0</span>..])</span>
+<span class="code-line">        <span class="keyword">for</span> _i <span class="keyword">in</span> <span class="number">0</span>..<span class="type">BLINK_PHASE_WRITES</span> {</span>
+<span class="code-line">            gpio.<span class="fn">set_high</span>(<span class="type">DEMO_PIN</span>)</span>
+<span class="code-line">        }</span>
+<span class="code-line"> </span>
+<span class="code-line">        gpio.<span class="fn">set_low</span>(<span class="type">DEMO_PIN</span>)</span>
+<span class="code-line">        uart.<span class="fn">write_bytes</span>(off_msg[<span class="number">0</span>..])</span>
+<span class="code-line">        <span class="keyword">for</span> _i <span class="keyword">in</span> <span class="number">0</span>..<span class="type">BLINK_PHASE_WRITES</span> {</span>
+<span class="code-line">            gpio.<span class="fn">set_low</span>(<span class="type">DEMO_PIN</span>)</span>
+<span class="code-line">        }</span>
+<span class="code-line">    }</span>
+<span class="code-line">}</span></code></pre>
+      </div>
+      <div class="editor-note">
+        <span class="note-icon">i</span>
+        <span>Real RISC-V instructions. The busy-wait is emulated in Blood — not a JavaScript timer.</span>
+      </div>
+      <details id="event-log-wrap">
+        <summary>Core event log</summary>
+        <pre id="event-log"></pre>
+      </details>
+    </section>
+
+    <section id="simulation-panel" class="panel" aria-label="Simulation">
+      <div id="sim-header">
+        <div class="sim-title"><span class="sim-dot"></span><h2>Simulation</h2></div>
+        <div id="run-controls">
+          <button id="btn-run" class="run-button" type="button" title="Run or pause the demo"><span>▶</span> Run</button>
+          <button id="btn-pause" type="button" title="Pause"><span>Ⅱ</span> Pause</button>
+          <button id="btn-step" type="button" title="Execute one instruction">Step</button>
+          <button id="btn-reset" type="button" title="Reload firmware">↻ Reset</button>
+          <label class="budget" title="Emulated instructions per animation frame">
+            <input id="budget-input" type="number" value="5000" min="1" max="1000000" step="500" aria-label="Instructions per frame">
+            <span>instr/frame</span>
+          </label>
+          <span id="run-status" class="status-pill">idle</span>
+        </div>
+      </div>
+
+      <div id="toolstrip">
+        <span class="tool-label">Parts</span>
+        <div id="catalog"><!-- filled from snapshot.catalog --></div>
+        <button id="btn-led-example" class="tool-button accent-button" type="button">↻ Load blinky</button>
+        <button id="btn-input-example" class="tool-button accent-button" type="button" title="Load the GPIO2 LED + GPIO4 button + UART echo demo, paused">Load input demo</button>
+        <span class="tool-separator"></span>
+        <button id="btn-demo-firmware" class="tool-button" type="button">Load demo ELF</button>
+        <label class="file-button" for="firmware-file" title="Load an ELF32 RISC-V firmware">Open ELF</label>
+        <input id="firmware-file" type="file" accept=".elf">
+        <span class="tool-separator"></span>
+        <label class="file-button" for="diagram-file" title="Import a Wokwi diagram.json (documented subset)">Import diagram</label>
+        <input id="diagram-file" type="file" accept=".json,application/json">
+        <button id="btn-export-diagram" class="tool-button" type="button" title="Export the current scene as diagram.json (documented subset)">Export diagram</button>
+      </div>
+
+      <div id="canvas-wrap">
+        <canvas id="board-canvas" width="960" height="540" tabindex="0" aria-label="Interactive ESP32 circuit. Select a button and hold Space or Enter to press it."></canvas>
+      </div>
+
+      <div id="statusbar">
+        <span id="firmware-status" class="firmware-status">loading demo firmware…</span>
+        <span class="status-item">PC <strong id="status-pc">-</strong></span>
+        <span class="status-item">Instructions <strong id="status-instructions">0</strong></span>
+        <span class="status-item">State <strong id="status-state">idle</strong></span>
+      </div>
+
+      <div id="diagnostics-wrap">
+        <span class="diagnostics-label">Circuit</span>
+        <ul id="diagnostics"></ul>
+        <ul id="gpio-events" class="events" aria-label="Recent GPIO events"></ul>
+      </div>
+
+      <section id="console-panel" aria-label="UART serial console">
+        <div class="console-header">
+          <span><span class="console-dot"></span> Serial Monitor</span>
+          <span>UART0 · 115200 baud</span>
+        </div>
+        <pre id="uart-console" aria-live="polite"></pre>
+        <form id="serial-form" autocomplete="off">
+          <input id="serial-input" type="text" aria-label="Exact UTF-8 bytes to send to UART RX" placeholder="Send exact UTF-8 to UART RX; no local echo">
+          <button type="submit">Send RX</button>
+        </form>
+      </section>
+    </section>
+  </main>
+
+  <!-- Phase 1 mock data (fallback only, generated from Blood; clearly labeled). -->
+  <script src="mock_snapshot.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

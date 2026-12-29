@@ -1,0 +1,223 @@
+namespace blood_esp32_core
+
+// Architectural synchronous-trap tests using hand-encoded RISC-V instructions.
+
+priv fn setup_for_chip(chip: Chip, code: [u32]) -> (Cpu, Mmu, ChipProfile) fails { AccessFault } {
+    if chip is .C3 { setup_c3(code)? } else { setup_c6(code)? }
+}
+
+priv fn code_base(profile: ChipProfile) -> u32 {
+    if profile.chip is .C3 { profile.iram_base } else { profile.ram_base }
+}
+
+/// Installs a handler, faults on 0xffffffff, advances mepc by four in the
+/// handler, and resumes at a Blood-test marker instruction.
+priv fn verify_handler_resume(chip: Chip, mode: u32) fails { AccessFault, CpuError } {
+    let profile: ChipProfile = ChipProfile.for_chip(chip)
+    let base: u32 = code_base(profile)
+    let handler: u32 = base + 0x100u32
+    let main = [
+        enc_u(handler & 0xffff_f000u32, 5u32, 0x37u32),
+        enc_i(handler & 0xfffu32, 5u32, 0u32, 5u32, 0x13u32),
+        enc_i(mode, 5u32, 0u32, 5u32, 0x13u32),
+        enc_csr(CSR_MTVEC, 5u32, 1u32, 0u32),
+        0xffff_ffffu32,
+        enc_i(42u32, 0u32, 0u32, 7u32, 0x13u32),
+    ]
+    let (cpu, mmu, profile) = setup_for_chip(chip, main)?
+    let handler_code = [
+        enc_csr(CSR_MEPC, 0u32, 2u32, 8u32),
+        enc_i(4u32, 8u32, 0u32, 8u32, 0x13u32),
+        enc_csr(CSR_MEPC, 8u32, 1u32, 0u32),
+        enc_csr(CSR_MCAUSE, 0u32, 2u32, 9u32),
+        enc_csr(CSR_MTVAL, 0u32, 2u32, 10u32),
+        0x3020_0073u32, // mret
+    ]
+    load_code(mut mmu, handler, handler_code)?
+    step_n(mut cpu, mut mmu, profile, 12u64)?
+    assert cpu.reg(7u32) == 42u32
+    assert cpu.reg(9u32) == 2u32
+    assert cpu.reg(10u32) == 0xffff_ffffu32
+    assert cpu.pc() == base + 24u32
+    assert !cpu.in_trap()
+    let csrs = cpu.csrs()
+    assert csrs.read(CSR_MEPC) == .Some(base + 20u32)
+    assert csrs.read(CSR_MCAUSE) == .Some(2u32)
+    assert csrs.read(CSR_MTVAL) == .Some(0xffff_ffffu32)
+    assert csrs.read(CSR_MTVEC) == .Some(handler | mode)
+    assert csrs.read(CSR_MSTATUS) == .Some(MSTATUS_MPP_M | MSTATUS_MPIE)
+    // Twelve host steps include one trap entry; the faulting instruction did
+    // not retire, so both counters advance only eleven times in this test.
+    assert csrs.mcycle() == 11u64
+    assert csrs.minstret() == 11u64
+}
+
+test "trap handler resumes illegal instruction on c3 direct vector" {
+    verify_handler_resume(Chip.C3, 0u32)?
+}
+
+test "trap handler uses base for synchronous exception on c6 vectored mtvec" {
+    verify_handler_resume(Chip.C6, 1u32)?
+}
+
+test "trap invalid nonzero vector is fatal after recording state" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0x1000u32, 5u32, 0x37u32),
+        enc_csr(CSR_MTVEC, 5u32, 1u32, 0u32),
+        0xffff_ffffu32,
+    ])?
+    step_n(mut cpu, mut mmu, profile, 2u64)?
+    let caught: bool = try {
+        let _ = cpu.step(mut mmu, profile)?
+        false
+    } catch {
+        CpuError.TrapVector { pc } => pc == 0x1000u32,
+        _ => false,
+    }
+    assert caught
+    assert cpu.csrs().read(CSR_MEPC) == .Some(base + 8u32)
+    assert cpu.csrs().read(CSR_MCAUSE) == .Some(2u32)
+    assert cpu.csrs().read(CSR_MTVAL) == .Some(0xffff_ffffu32)
+}
+
+test "trap nested exception before mret is explicitly fatal" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = profile.iram_base
+    let handler: u32 = base + 0x100u32
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(handler & 0xffff_f000u32, 5u32, 0x37u32),
+        enc_i(handler & 0xfffu32, 5u32, 0u32, 5u32, 0x13u32),
+        enc_i(0u32, 5u32, 0u32, 5u32, 0x13u32),
+        enc_csr(CSR_MTVEC, 5u32, 1u32, 0u32),
+        0xffff_ffffu32,
+    ])?
+    load_code(mut mmu, handler, [0xffff_ffffu32])?
+    step_n(mut cpu, mut mmu, profile, 5u64)? // includes first trap entry
+    let caught: bool = try {
+        let _ = cpu.step(mut mmu, profile)?
+        false
+    } catch {
+        CpuError.NestedTrap { pc } => pc == handler,
+        _ => false,
+    }
+    assert caught
+    assert cpu.in_trap()
+    assert cpu.csrs().read(CSR_MEPC) == .Some(base + 16u32)
+    assert cpu.csrs().read(CSR_MCAUSE) == .Some(2u32)
+}
+
+test "trap fetch access and alignment causes" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let mmu: Mmu = Mmu.new(profile)
+    let cpu: Cpu = Cpu.new(0x1000u32, profile.stack_top)
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 1u32, 0x1000u32)
+
+    let (cpu2, mmu2, profile2) = setup_c3([0x0000_0013u32])?
+    let base: u32 = code_base(profile2)
+    let odd_cpu: Cpu = Cpu.new(base + 1u32, profile2.stack_top)
+    expect_zero_vector_trap(mut odd_cpu, mut mmu2, profile2, 0u32, base + 1u32)
+}
+
+test "trap load and store access causes" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0x1000_0000u32, 5u32, 0x37u32),
+        enc_i(0u32, 5u32, 2u32, 6u32, 0x03u32),
+    ])?
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 5u32, 0x1000_0000u32)
+
+    let (cpu2, mmu2, profile2) = setup_c3([
+        enc_u(0x1000_0000u32, 5u32, 0x37u32),
+        enc_i(1u32, 0u32, 0u32, 6u32, 0x13u32),
+        enc_s(0u32, 6u32, 5u32, 2u32, 0x23u32),
+    ])?
+    step_n(mut cpu2, mut mmu2, profile2, 2u64)?
+    expect_zero_vector_trap(mut cpu2, mut mmu2, profile2, 7u32, 0x1000_0000u32)
+}
+
+test "trap store misalignment cause" {
+    let (cpu, mmu, profile) = setup_c3([
+        enc_u(0x3fc8_0000u32, 5u32, 0x37u32),
+        enc_i(1u32, 5u32, 0u32, 5u32, 0x13u32),
+        enc_i(1u32, 0u32, 0u32, 6u32, 0x13u32),
+        enc_s(0u32, 6u32, 5u32, 2u32, 0x23u32),
+    ])?
+    step_n(mut cpu, mut mmu, profile, 3u64)?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 6u32, 0x3fc8_0001u32)
+}
+
+test "trap reserved wfi and compressed system encodings" {
+    let (cpu, mmu, profile) = setup_c3([0x1050_0073u32])?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 2u32, 0x1050_0073u32)
+
+    let profile2: ChipProfile = ChipProfile.for_chip(Chip.C3)
+    let base: u32 = code_base(profile2)
+    let (cpu2, mmu2, profile2) = setup_c3([0x0001_9002u32])? // c.ebreak
+    expect_zero_vector_trap(mut cpu2, mut mmu2, profile2, 3u32, base)
+
+    let (cpu3, mmu3, profile3) = setup_c3([0x0001_0000u32])? // illegal c.addi4spn imm=0
+    expect_zero_vector_trap(mut cpu3, mut mmu3, profile3, 2u32, 0u32)
+}
+
+priv fn enc_atomic(funct5: u32, rs2: u32, rs1: u32, rd: u32) -> u32 {
+    (funct5 << 27u32) | (rs2 << 20u32) | (rs1 << 15u32) | (2u32 << 12u32) | (rd << 7u32) | 0x2fu32
+}
+
+test "trap AMO misaligned initial read uses store AMO cause" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let ram: u32 = profile.ram_base
+    let (cpu, mmu, profile) = setup_c6([
+        enc_u(ram, 6u32, 0x37u32),
+        enc_i(1u32, 6u32, 0u32, 6u32, 0x13u32),
+        enc_atomic(0x01u32, 8u32, 6u32, 9u32), // amoswap.w x9, x8, (x6)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 2u64)?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 6u32, ram + 1u32)
+}
+
+test "trap AMO unmapped initial read uses store AMO cause" {
+    let (cpu, mmu, profile) = setup_c6([
+        enc_u(0x1000_0000u32, 6u32, 0x37u32),
+        enc_atomic(0x00u32, 8u32, 6u32, 9u32), // amoadd.w x9, x8, (x6)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 7u32, 0x1000_0000u32)
+}
+
+test "trap LR unmapped read remains an ordinary load fault" {
+    let (cpu, mmu, profile) = setup_c6([
+        enc_u(0x1000_0000u32, 6u32, 0x37u32),
+        enc_atomic(0x02u32, 0u32, 6u32, 5u32), // lr.w x5, (x6)
+    ])?
+    step_n(mut cpu, mut mmu, profile, 1u64)?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 5u32, 0x1000_0000u32)
+}
+
+test "trap misaligned SC without LR cannot hide behind rd one" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let ram: u32 = profile.ram_base
+    let (cpu, mmu, profile) = setup_c6([
+        enc_u(ram, 6u32, 0x37u32),
+        enc_i(1u32, 6u32, 0u32, 6u32, 0x13u32),
+        enc_atomic(0x03u32, 8u32, 6u32, 9u32), // sc.w x9, x8, (x6), no LR
+    ])?
+    step_n(mut cpu, mut mmu, profile, 2u64)?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 6u32, ram + 1u32)
+    assert cpu.reg(9u32) == 0u32 // faulting SC did not retire an rd result
+}
+
+test "trap misaligned SC after valid LR still reports alignment" {
+    let profile: ChipProfile = ChipProfile.for_chip(Chip.C6)
+    let ram: u32 = profile.ram_base
+    let (cpu, mmu, profile) = setup_c6([
+        enc_u(ram, 6u32, 0x37u32),
+        enc_atomic(0x02u32, 0u32, 6u32, 5u32), // lr.w x5, (x6), aligned reservation
+        enc_i(1u32, 6u32, 0u32, 6u32, 0x13u32),
+        enc_atomic(0x03u32, 8u32, 6u32, 9u32), // sc.w to misaligned address
+    ])?
+    step_n(mut cpu, mut mmu, profile, 3u64)?
+    expect_zero_vector_trap(mut cpu, mut mmu, profile, 6u32, ram + 1u32)
+    assert cpu.reg(9u32) == 0u32
+}

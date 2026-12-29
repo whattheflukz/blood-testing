@@ -1,0 +1,9 @@
+Package {
+    name: "blood_esp32_builder"
+    version: "0.1.0"
+    entry: "blood_esp32_builder.main"
+    caps: [.Fs, .Process, .Env, .Stdio]
+    deps: [
+        Dep { name: "blood_esp32_core", source: .Path { path: "../core" } }
+    ]
+}
