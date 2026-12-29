@@ -1,0 +1,143 @@
+namespace blood_esp32_emulator
+
+// Regression tests for emulator CLI argument parsing. These exercise
+// parse_args directly (same namespace, priv access) without spawning
+// processes or touching the filesystem.
+
+priv fn expect_run(action: CliAction) -> (blood_esp32_core.Board, str, u64, bool) {
+    match action {
+        .Run { board, elf_path, max_instructions, trace } => (board, elf_path.clone(), max_instructions, trace),
+        .Help => {
+            assert false // expected Run, got Help
+            (blood_esp32_core.Board.GenericC3, "", 0u64, false)
+        }
+        .Error { msg } => {
+            assert false // expected Run, got Error: $msg
+            (blood_esp32_core.Board.GenericC3, "", 0u64, false)
+        }
+    }
+}
+
+priv fn expect_error(action: CliAction) -> str {
+    match action {
+        .Error { msg } => msg.clone(),
+        .Run { .. } => {
+            assert false // expected Error, got Run
+            ""
+        }
+        .Help => {
+            assert false // expected Error, got Help
+            ""
+        }
+    }
+}
+
+test "cli: --board xiao-esp32c6 selects XIAO board" {
+    let (board, elf_path, _, _) = expect_run(parse_args(["--board", "xiao-esp32c6", "--elf", "fw.elf"]))
+    assert board == blood_esp32_core.Board.XiaoEsp32C6
+    assert elf_path == "fw.elf"
+}
+
+test "cli: --board=xiao-esp32c6 equals-form selects XIAO board" {
+    let (board, elf_path, _, _) = expect_run(parse_args(["--board=xiao-esp32c6", "--elf=fw.elf"]))
+    assert board == blood_esp32_core.Board.XiaoEsp32C6
+    assert elf_path == "fw.elf"
+}
+
+test "cli: --board with underscore variant accepted" {
+    let (board, _, _, _) = expect_run(parse_args(["--board", "xiao_esp32c6", "--elf", "fw.elf"]))
+    assert board == blood_esp32_core.Board.XiaoEsp32C6
+}
+
+test "cli: --chip c6 backward compatibility yields generic-c6" {
+    let (board, _, _, _) = expect_run(parse_args(["--chip", "c6", "--elf", "fw.elf"]))
+    assert board == blood_esp32_core.Board.GenericC6
+}
+
+test "cli: --chip c3 backward compatibility yields generic-c3" {
+    let (board, _, _, _) = expect_run(parse_args(["--chip", "c3", "--elf", "fw.elf"]))
+    assert board == blood_esp32_core.Board.GenericC3
+}
+
+test "cli: --chip=c6 equals-form backward compatibility" {
+    let (board, _, _, _) = expect_run(parse_args(["--chip=c6", "--elf=fw.elf"]))
+    assert board == blood_esp32_core.Board.GenericC6
+}
+
+test "cli: no chip or board flag defaults to generic-c3" {
+    let (board, _, _, _) = expect_run(parse_args(["--elf", "fw.elf"]))
+    assert board == blood_esp32_core.Board.GenericC3
+}
+
+test "cli: matching board+chip accepted (xiao-esp32c6 + c6)" {
+    let (board, _, _, _) = expect_run(parse_args(["--board", "xiao-esp32c6", "--chip", "c6", "--elf", "fw.elf"]))
+    assert board == blood_esp32_core.Board.XiaoEsp32C6
+}
+
+test "cli: matching board+chip accepted (generic-c6 + c6)" {
+    let (board, _, _, _) = expect_run(parse_args(["--board", "generic-c6", "--chip", "c6", "--elf", "fw.elf"]))
+    assert board == blood_esp32_core.Board.GenericC6
+}
+
+test "cli: conflicting board+chip rejected (xiao-esp32c6 + c3)" {
+    let msg = expect_error(parse_args(["--board", "xiao-esp32c6", "--chip", "c3", "--elf", "fw.elf"]))
+    assert msg.contains("implies chip c6")
+    assert msg.contains("--chip c3")
+}
+
+test "cli: conflicting board+chip rejected (generic-c3 + c6)" {
+    let msg = expect_error(parse_args(["--board", "generic-c3", "--chip", "c6", "--elf", "fw.elf"]))
+    assert msg.contains("implies chip c3")
+    assert msg.contains("--chip c6")
+}
+
+test "cli: --board without value is an error" {
+    let msg = expect_error(parse_args(["--board"]))
+    assert msg.contains("--board requires a value")
+}
+
+test "cli: --board with invalid value is an error" {
+    let msg = expect_error(parse_args(["--board", "not-a-board", "--elf", "fw.elf"]))
+    assert msg.contains("invalid board")
+}
+
+test "cli: --board= with invalid value is an error" {
+    let msg = expect_error(parse_args(["--board=invalid", "--elf", "fw.elf"]))
+    assert msg.contains("invalid board")
+}
+
+test "cli: --chip with invalid value is an error" {
+    let msg = expect_error(parse_args(["--chip", "c5", "--elf", "fw.elf"]))
+    assert msg.contains("invalid chip")
+}
+
+test "cli: missing --elf is an error" {
+    let msg = expect_error(parse_args(["--board", "xiao-esp32c6"]))
+    assert msg.contains("--elf PATH is required")
+}
+
+test "cli: --help returns Help" {
+    assert parse_args(["--help"]) is .Help
+    assert parse_args(["-h"]) is .Help
+}
+
+test "cli: unknown argument is an error" {
+    let msg = expect_error(parse_args(["--bogus", "--elf", "fw.elf"]))
+    assert msg.contains("unknown argument")
+}
+
+test "cli: --max-instructions and --trace parsed correctly" {
+    let (_, _, max_instr, trace) = expect_run(parse_args(["--elf", "fw.elf", "--max-instructions", "12345", "--trace"]))
+    assert max_instr == 12345u64
+    assert trace
+}
+
+test "cli: --max-instructions= equals form parsed correctly" {
+    let (_, _, max_instr, _) = expect_run(parse_args(["--elf=fw.elf", "--max-instructions=999"]))
+    assert max_instr == 999u64
+}
+
+test "cli: invalid --max-instructions is an error" {
+    let msg = expect_error(parse_args(["--elf", "fw.elf", "--max-instructions", "abc"]))
+    assert msg.contains("invalid --max-instructions")
+}

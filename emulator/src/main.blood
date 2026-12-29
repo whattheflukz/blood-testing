@@ -6,15 +6,21 @@ namespace blood_esp32_emulator
 
 /// CLI argument parsing result.
 priv enum CliAction {
-    Run { chip: blood_esp32_core.Chip, elf_path: str, max_instructions: u64, trace: bool },
+    Run { board: blood_esp32_core.Board, elf_path: str, max_instructions: u64, trace: bool },
     Help,
     Error { msg: str },
 }
 
 /// Parses command-line arguments.
-/// Usage: emulator [--chip c3|c6] --elf PATH [--max-instructions N] [--trace]
+/// Usage: emulator [--board BOARD] [--chip c3|c6] --elf PATH [--max-instructions N] [--trace]
+///
+/// `--board` selects a board profile (e.g. `xiao-esp32c6`) and implies its
+/// base chip. `--chip` selects a bare chip profile. If both are given, the
+/// board's chip must match the explicit chip or an error is reported.
 priv fn parse_args(args: [str]) -> CliAction {
+    let board: Option<blood_esp32_core.Board> = .None
     let chip: blood_esp32_core.Chip = blood_esp32_core.Chip.C3
+    let chip_explicit: bool = false
     let elf_path: str = ""
     let max_instructions: u64 = blood_esp32_core.DEFAULT_MAX_INSTRUCTIONS
     let trace: bool = false
@@ -23,11 +29,19 @@ priv fn parse_args(args: [str]) -> CliAction {
     while i < n {
         let arg: str = args[i]
         match arg {
+            "--board" => {
+                i += 1u64
+                if i >= n { return .Error { msg: "--board requires a value (c3|c6|generic-c3|generic-c6|xiao-esp32c6)" } }
+                match blood_esp32_core.Board.parse(args[i]) {
+                    .Some(b) => board = .Some(b),
+                    .None => return .Error { msg: "invalid board: ${args[i]} (expected c3|c6|generic-c3|generic-c6|xiao-esp32c6)" },
+                }
+            }
             "--chip" => {
                 i += 1u64
                 if i >= n { return .Error { msg: "--chip requires a value (c3|c6)" } }
                 match blood_esp32_core.Chip.parse(args[i]) {
-                    .Some(c) => chip = c,
+                    .Some(c) => { chip = c; chip_explicit = true },
                     .None => return .Error { msg: "invalid chip: ${args[i]} (expected c3|c6)" },
                 }
             }
@@ -48,9 +62,14 @@ priv fn parse_args(args: [str]) -> CliAction {
             "--trace" => trace = true,
             "--help" | "-h" => return .Help,
             _ => {
-                if arg.starts_with("--chip=") {
+                if arg.starts_with("--board=") {
+                    match blood_esp32_core.Board.parse(arg[8..arg.len()]) {
+                        .Some(b) => board = .Some(b),
+                        .None => return .Error { msg: "invalid board: ${arg[8..arg.len()]}" },
+                    }
+                } else if arg.starts_with("--chip=") {
                     match blood_esp32_core.Chip.parse(arg[7..arg.len()]) {
-                        .Some(c) => chip = c,
+                        .Some(c) => { chip = c; chip_explicit = true },
                         .None => return .Error { msg: "invalid chip: ${arg[7..arg.len()]}" },
                     }
                 } else if arg.starts_with("--elf=") {
@@ -72,12 +91,41 @@ priv fn parse_args(args: [str]) -> CliAction {
     if elf_path.len() == 0u64 {
         return .Error { msg: "--elf PATH is required" }
     }
-    .Run { chip, elf_path, max_instructions, trace }
+    // Resolve the effective board: explicit --board wins; otherwise derive a
+    // generic board from --chip (default c3).
+    let effective_board: blood_esp32_core.Board = match board {
+        .Some(b) => {
+            if chip_explicit && b.chip() != chip {
+                let want: str = match b.chip() {
+                    blood_esp32_core.Chip.C3 => "c3",
+                    blood_esp32_core.Chip.C6 => "c6",
+                }
+                let got: str = match chip {
+                    blood_esp32_core.Chip.C3 => "c3",
+                    blood_esp32_core.Chip.C6 => "c6",
+                }
+                return .Error { msg: "board ${b.slug()} implies chip $want but --chip $got was given" }
+            }
+            b
+        }
+        .None => {
+            if chip_explicit {
+                match chip {
+                    blood_esp32_core.Chip.C3 => blood_esp32_core.Board.GenericC3,
+                    blood_esp32_core.Chip.C6 => blood_esp32_core.Board.GenericC6,
+                }
+            } else {
+                blood_esp32_core.Board.GenericC3
+            }
+        }
+    }
+    .Run { board: effective_board, elf_path, max_instructions, trace }
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: emulator [--chip c3|c6] --elf PATH [--max-instructions N] [--trace]")
-    std.sys.Stdio.eprintln("  --chip c3|c6          chip profile (default: c3)")
+    std.sys.Stdio.eprintln("usage: emulator [--board BOARD] [--chip c3|c6] --elf PATH [--max-instructions N] [--trace]")
+    std.sys.Stdio.eprintln("  --board BOARD          board profile: c3|c6|generic-c3|generic-c6|xiao-esp32c6")
+    std.sys.Stdio.eprintln("  --chip c3|c6           chip profile (default: c3); must match --board chip if both given")
     std.sys.Stdio.eprintln("  --elf PATH             ELF32 RISC-V executable to load")
     std.sys.Stdio.eprintln("  --max-instructions N   instruction limit (default: ${blood_esp32_core.DEFAULT_MAX_INSTRUCTIONS})")
     std.sys.Stdio.eprintln("  --trace                per-instruction trace to stderr")
@@ -99,16 +147,15 @@ priv fn hex32(v: u32) -> str {
 }
 
 /// Runs the emulator with the given arguments. Returns the process exit code.
-priv fn run_emulator(chip: blood_esp32_core.Chip, elf_path: str, max_instructions: u64, trace: bool) -> u8
+priv fn run_emulator(board: blood_esp32_core.Board, elf_path: str, max_instructions: u64, trace: bool) -> u8
     needs { std.sys.Fs, std.sys.Stdio }
 {
     let _ = trace // per-instruction tracing not yet wired into the run loop
-    let profile: blood_esp32_core.ChipProfile = blood_esp32_core.ChipProfile.for_chip(chip)
-    let chip_name: str = match chip {
-        blood_esp32_core.Chip.C3 => "c3",
-        blood_esp32_core.Chip.C6 => "c6",
-    }
-    std.sys.Stdio.eprintln("emulator: chip=$chip_name elf=$elf_path max_instructions=$max_instructions")
+    let board_profile: blood_esp32_core.BoardProfile = blood_esp32_core.BoardProfile.for_board(board)
+    let profile: blood_esp32_core.ChipProfile = board_profile.chip_profile
+    let board_name: str = board.name()
+    let board_slug: str = board.slug()
+    std.sys.Stdio.eprintln("emulator: board=$board_slug ($board_name) elf=$elf_path max_instructions=$max_instructions")
     // Read the ELF file.
     let elf_data: Option<Vec<u8>> = try { std.sys.Fs.read(elf_path)? }
     let data: Vec<u8> = match elf_data {
@@ -174,8 +221,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             print_usage()
             1u8
         }
-        .Run { chip, elf_path, max_instructions, trace } => {
-            run_emulator(chip, elf_path, max_instructions, trace)
+        .Run { board, elf_path, max_instructions, trace } => {
+            run_emulator(board, elf_path, max_instructions, trace)
         }
     }
 }

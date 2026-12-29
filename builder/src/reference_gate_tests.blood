@@ -1,0 +1,139 @@
+namespace blood_esp32_builder
+
+// Versioned reference-ELF emulator gate.
+//
+// Gate version 1 runs every shipped build/ ELF through blood_esp32_core.Machine
+// and checks the exact UART byte stream and halt behavior. These are Blood-built
+// self-reference artifacts, NOT independent esp-idf/esp-hal reference images.
+// See references/README.md for the independent-reference blocker and the exact
+// approvals required to unblock it.
+//
+// To advance the gate version, update GATE_VERSION and the expected outputs
+// below, then re-run `blood test --release` from the repository root.
+
+/// Gate version. Bump when expected outputs or covered artifacts change.
+pub const GATE_VERSION: u32 = 1u32
+
+/// Returns the repository-root-relative path of a shipped ELF fixture.
+priv fn shipped_elf_path(chip: blood_esp32_builder.chip.Chip, fixture: str) -> str {
+    if fixture.is_empty() {
+        "build/${chip.name()}/firmware.elf"
+    } else {
+        "build/${chip.name()}/$fixture/firmware.elf"
+    }
+}
+
+/// Reads a shipped ELF, trying both root-relative and builder-relative paths.
+priv fn read_shipped_elf(chip: blood_esp32_builder.chip.Chip, fixture: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let relative = shipped_elf_path(chip, fixture)
+    if std.sys.Fs.exists(relative)? {
+        return std.sys.Fs.read(relative)?
+    }
+    std.sys.Fs.read("../$relative")?
+}
+
+/// Executes a shipped ELF in-memory through the core Machine. Returns
+/// (clean_halt, exit_code, instructions_executed, uart_bytes).
+priv fn execute_shipped_elf(chip: blood_esp32_core.Chip, data: Vec<u8>, max_instructions: u64) -> (bool, u8, u64, Vec<u8>)
+    fails { blood_esp32_core.ElfError, blood_esp32_core.AccessFault, blood_esp32_core.CpuError }
+{
+    let profile = blood_esp32_core.ChipProfile.for_chip(chip)
+    let machine = blood_esp32_core.Machine.new(profile, 0u32)
+    let _ = machine.load_elf_and_reset(data.view_of())?
+    let clean: bool = false
+    let exit_code: u8 = 0u8
+    let i: u64 = 0u64
+    while i < max_instructions {
+        if machine.is_halted() {
+            clean = true
+            exit_code = (machine.reg(10u32) & 0xffu32).to_u8()
+            break
+        }
+        let outcome = machine.step_once()?
+        if outcome.status is .Halted { exit_code: code } {
+            clean = true
+            exit_code = code
+            break
+        }
+        i = i + 1u64
+    }
+    let instructions = machine.instructions_executed()
+    let uart = machine.take_uart_out()
+    (clean, exit_code, instructions, uart)
+}
+
+test "gate v1: default blinky ELFs produce expected UART greeting" {
+    provide { std.sys.Host } {
+        for chip in [blood_esp32_builder.chip.Chip.C3, blood_esp32_builder.chip.Chip.C6] {
+            let data = read_shipped_elf(chip, "")?
+            let (clean, _, instructions, uart) = execute_shipped_elf(core_chip(chip), data, 20_000u64)?
+            // The blinky never halts; it runs until the instruction limit.
+            assert !clean
+            assert instructions > 0u64
+            let greeting = if chip is .C3 {
+                "hello from Blood on ESP32-C3\nLED ON\n"
+            } else {
+                "hello from Blood on ESP32-C6\nLED ON\n"
+            }
+            assert bytes_starts_with(uart, greeting)
+        }
+    }
+}
+
+test "gate v1: phase3 input ELFs produce the expected greeting" {
+    provide { std.sys.Host } {
+        for chip in [blood_esp32_builder.chip.Chip.C3, blood_esp32_builder.chip.Chip.C6] {
+            let data = read_shipped_elf(chip, "input")?
+            let profile = blood_esp32_core.ChipProfile.for_chip(core_chip(chip))
+            let machine = blood_esp32_core.Machine.new(profile, 0u32)
+            let _ = machine.load_elf_and_reset(data.view_of())?
+            // The input fixture writes its greeting before entering the polled
+            // RX/GPIO loop. Run enough instructions for the greeting to appear.
+            let i: u64 = 0u64
+            while i < 50_000u64 {
+                if machine.is_halted() { break }
+                let _ = machine.step_once()?
+                i = i + 1u64
+            }
+            let uart = machine.take_uart_out()
+            assert bytes_starts_with(uart, "PHASE3 INPUT\n")
+        }
+    }
+}
+
+test "gate v1: phase3 trap ELFs report the deliberate illegal instruction" {
+    provide { std.sys.Host } {
+        for chip in [blood_esp32_builder.chip.Chip.C3, blood_esp32_builder.chip.Chip.C6] {
+            let data = read_shipped_elf(chip, "trap")?
+            let (clean, code, instructions, uart) = execute_shipped_elf(core_chip(chip), data, 500_000u64)?
+            assert clean
+            assert code == 42u8
+            assert instructions > 0u64
+            assert bytes_equal(uart, "PHASE3 OK\n")
+        }
+    }
+}
+
+test "gate v1: C6 ELFs load under the XIAO ESP32-C6 board profile" {
+    provide { std.sys.Host } {
+        // The XIAO ESP32-C6 board uses the generic C6 chip profile; the board
+        // contract adds pad-level mapping on top. Verify the board profile
+        // composes correctly and the C6 ELF runs identically under it.
+        let bp = blood_esp32_core.BoardProfile.for_board(blood_esp32_core.Board.XiaoEsp32C6)
+        assert bp.chip_profile.chip == blood_esp32_core.Chip.C6
+        assert bp.board.edge_gpio_count() == 11u8
+        let data = read_shipped_elf(blood_esp32_builder.chip.Chip.C6, "")?
+        let machine = blood_esp32_core.Machine.new(bp.chip_profile, 0u32)
+        let _ = machine.load_elf_and_reset(data.view_of())?
+        let i: u64 = 0u64
+        while i < 20_000u64 {
+            if machine.is_halted() { break }
+            let _ = machine.step_once()?
+            i = i + 1u64
+        }
+        let uart = machine.take_uart_out()
+        assert bytes_starts_with(uart, "hello from Blood on ESP32-C6\nLED ON\n")
+    }
+}

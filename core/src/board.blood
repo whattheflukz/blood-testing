@@ -1,0 +1,161 @@
+namespace blood_esp32_core
+
+// Generic board-profile support: composes a ChipProfile with board-level
+// identity and pad metadata. Board-specific pad-to-GPIO contracts (such as
+// the XIAO ESP32-C6 mapping in blood_esp32_target.board) live in the target
+// package; this file provides only the chip-agnostic plumbing the emulator
+// and builder need to reason about boards natively.
+//
+// LIMITATION (milestone 1): selecting a board here (e.g. via the emulator's
+// `--board xiao-esp32c6` flag) selects the base ChipProfile plus board
+// identity and diagnostic metadata ONLY. It does NOT enforce the target
+// package's pad-level contract, does NOT restrict which GPIOs firmware may
+// access, and does NOT model XIAO-specific peripherals (onboard LED, BOOT
+// button wiring, RF switch, USB-serial bridge). The emulator still exposes
+// the full generic C6 GPIO/UART register surface regardless of board
+// selection. Pad-level validation would require a shared-package refactor
+// (moving the pad contract into core or a new shared package) so both
+// target firmware and the emulator can consume it; that refactor is
+// explicitly out of scope for this milestone.
+
+/// A supported board identifier. Each board implies a base chip profile and
+/// adds board-level pad definitions on top.
+@derive(Copy, Eq, Show)
+pub enum Board {
+    /// Generic ESP32-C3 chip profile with no specific board pad contract.
+    GenericC3,
+    /// Generic ESP32-C6 chip profile with no specific board pad contract.
+    GenericC6,
+    /// Seeed Studio XIAO ESP32-C6 board (ESP32-C6 chip + XIAO pad contract).
+    XiaoEsp32C6,
+}
+
+/// Returns the base chip for a board.
+pub fn Board.chip(b: Board) -> Chip {
+    match b {
+        .GenericC3 => Chip.C3,
+        .GenericC6 => Chip.C6,
+        .XiaoEsp32C6 => Chip.C6,
+    }
+}
+
+/// Stable slug used in CLI flags and snapshot payloads.
+pub fn Board.slug(b: Board) -> str {
+    match b {
+        .GenericC3 => "generic-c3",
+        .GenericC6 => "generic-c6",
+        .XiaoEsp32C6 => "xiao-esp32c6",
+    }
+}
+
+/// Human-readable board name.
+pub fn Board.name(b: Board) -> str {
+    match b {
+        .GenericC3 => "Generic ESP32-C3",
+        .GenericC6 => "Generic ESP32-C6",
+        .XiaoEsp32C6 => "Seeed Studio XIAO ESP32-C6",
+    }
+}
+
+/// Parses a `--board` slug. Accepts both board slugs and bare chip names
+/// ("c3"/"c6") for backward compatibility with the existing `--chip` flag.
+pub fn Board.parse(s: str) -> Option<Board> {
+    if s == "generic-c3" || s == "c3" { return .Some(.GenericC3) }
+    if s == "generic-c6" || s == "c6" { return .Some(.GenericC6) }
+    if s == "xiao-esp32c6" || s == "xiao_esp32c6" { return .Some(.XiaoEsp32C6) }
+    .None
+}
+
+/// Number of digital GPIO edge pads exposed by the board. Generic chip
+/// profiles expose all chip GPIOs; the XIAO ESP32-C6 exposes 11 (D0-D10).
+pub fn Board.edge_gpio_count(b: Board) -> u8 {
+    match b {
+        .GenericC3 => 22u8,
+        .GenericC6 => 31u8,
+        .XiaoEsp32C6 => 11u8,
+    }
+}
+
+/// True when the board defines a specific pad-to-GPIO contract beyond the
+/// generic chip profile.
+pub fn Board.has_pad_contract(b: Board) -> bool {
+    match b {
+        .GenericC3 => false,
+        .GenericC6 => false,
+        .XiaoEsp32C6 => true,
+    }
+}
+
+/// A board profile: the chip hardware profile plus board-level identity.
+///
+/// This is deliberately minimal. Pad-level mapping tables stay in the target
+/// package's board contract; the core only needs the chip profile for memory
+/// and peripheral emulation, plus the board identity for diagnostics.
+///
+/// LIMITATION: `BoardProfile` does not carry or enforce pad-level mappings.
+/// Two boards sharing a chip (e.g. `GenericC6` and `XiaoEsp32C6`) produce
+/// identical `ChipProfile` values and therefore identical emulation behavior.
+/// The board identity affects diagnostics output only, not which MMIO
+/// addresses are valid or how GPIO pads are interpreted.
+@derive(Copy)
+pub struct BoardProfile {
+    pub board: Board,
+    pub chip_profile: ChipProfile,
+}
+
+/// Returns the board profile for `board`.
+pub fn BoardProfile.for_board(board: Board) -> BoardProfile {
+    BoardProfile {
+        board: board,
+        chip_profile: ChipProfile.for_chip(board.chip()),
+    }
+}
+
+test "board chip mapping" {
+    assert Board.GenericC3.chip() == Chip.C3
+    assert Board.GenericC6.chip() == Chip.C6
+    assert Board.XiaoEsp32C6.chip() == Chip.C6
+}
+
+test "board slugs and names" {
+    assert Board.GenericC3.slug() == "generic-c3"
+    assert Board.GenericC6.slug() == "generic-c6"
+    assert Board.XiaoEsp32C6.slug() == "xiao-esp32c6"
+    assert Board.XiaoEsp32C6.name() == "Seeed Studio XIAO ESP32-C6"
+}
+
+test "board parse" {
+    assert Board.parse("c3") == .Some(.GenericC3)
+    assert Board.parse("c6") == .Some(.GenericC6)
+    assert Board.parse("generic-c3") == .Some(.GenericC3)
+    assert Board.parse("generic-c6") == .Some(.GenericC6)
+    assert Board.parse("xiao-esp32c6") == .Some(.XiaoEsp32C6)
+    assert Board.parse("xiao_esp32c6") == .Some(.XiaoEsp32C6)
+    assert Board.parse("esp32-c6") is .None
+    assert Board.parse("xiao-esp32c3") is .None
+    assert Board.parse("") is .None
+}
+
+test "board edge GPIO counts" {
+    assert Board.GenericC3.edge_gpio_count() == 22u8
+    assert Board.GenericC6.edge_gpio_count() == 31u8
+    assert Board.XiaoEsp32C6.edge_gpio_count() == 11u8
+}
+
+test "board pad contract presence" {
+    assert !Board.GenericC3.has_pad_contract()
+    assert !Board.GenericC6.has_pad_contract()
+    assert Board.XiaoEsp32C6.has_pad_contract()
+}
+
+test "board profile composes chip profile" {
+    let bp = BoardProfile.for_board(Board.XiaoEsp32C6)
+    assert bp.board == Board.XiaoEsp32C6
+    assert bp.chip_profile.chip == Chip.C6
+    assert bp.chip_profile.uart_base == 0x6000_0000u32
+    assert bp.chip_profile.gpio_base == 0x6009_1000u32
+    assert bp.chip_profile.has_atomic
+    let generic = BoardProfile.for_board(Board.GenericC6)
+    assert generic.chip_profile.chip == Chip.C6
+    assert generic.chip_profile.ram_base == bp.chip_profile.ram_base
+}

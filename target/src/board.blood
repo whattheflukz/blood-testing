@@ -1,0 +1,549 @@
+namespace blood_esp32_target.board
+
+// XIAO ESP32-C6 board contract, separate from the generic C6 chip profile.
+//
+// Verified against the official Seeed Studio wiki "Pin Map" table at
+// https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/ (retrieved
+// 2026-12-28) and the pin-multiplexing page at
+// https://wiki.seeedstudio.com/xiao_pin_multiplexing_esp32c6/.
+// The official schematic (XIAO-ESP32-C6_v1.0_SCH_PDF_24028.pdf) is the
+// authoritative source; the wiki table is treated as verified here because it
+// is Seeed's own published documentation. Physical pad ordering on the PCB
+// edge and internal (non-edge) net ties beyond what the wiki lists remain
+// UNVERIFIED and are called out as explicit unknowns below.
+
+/// A physical pad on the XIAO ESP32-C6 board edge connector.
+///
+/// D0-D10 are the eleven digital pads. V5, V3V3, and Gnd are the power pads.
+/// The XIAO form factor exposes 14 edge pads total (7 per side).
+@derive(Copy, Eq, Show)
+pub enum XiaoPad {
+    D0,
+    D1,
+    D2,
+    D3,
+    D4,
+    D5,
+    D6,
+    D7,
+    D8,
+    D9,
+    D10,
+    /// 5V / VBUS: power input or output (USB bus voltage).
+    V5,
+    /// 3V3: regulated 3.3V output from the onboard regulator (700mA max).
+    V3V3,
+    /// Ground.
+    Gnd,
+}
+
+/// Default peripheral function assigned to a pad by the board design.
+///
+/// These are the Seeed-documented default roles, not the only possible
+/// functions: the ESP32-C6 GPIO matrix can route most peripheral signals to
+/// most GPIOs at runtime.
+@derive(Copy, Eq, Show)
+pub enum PadFunction {
+    /// General-purpose digital GPIO with ADC capability.
+    GpioAdc,
+    /// General-purpose digital GPIO only.
+    Gpio,
+    /// UART transmit (default UART0 TX role on this board).
+    UartTx,
+    /// UART receive (default UART0 RX role on this board).
+    UartRx,
+    /// I2C data (SDA).
+    I2cSda,
+    /// I2C clock (SCL).
+    I2cScl,
+    /// SPI clock (SCK).
+    SpiSck,
+    /// SPI controller data in (MISO).
+    SpiMiso,
+    /// SPI controller data out (MOSI).
+    SpiMosi,
+    /// 5V power input/output (VBUS).
+    Power5V,
+    /// Regulated 3.3V power output.
+    Power3V3,
+    /// Ground return.
+    Ground,
+}
+
+/// Returns the ESP32-C6 GPIO number wired to a digital pad, or `.None` for
+/// power/ground pads that have no GPIO.
+///
+/// Mapping verified from the Seeed Studio wiki Pin Map table:
+///   D0=GPIO0  D1=GPIO1  D2=GPIO2  D3=GPIO21  D4=GPIO22  D5=GPIO23
+///   D6=GPIO16 D7=GPIO17 D8=GPIO19 D9=GPIO20  D10=GPIO18
+pub fn XiaoPad.gpio(pad: XiaoPad) -> Option<u8> {
+    match pad {
+        .D0 => .Some(0u8),
+        .D1 => .Some(1u8),
+        .D2 => .Some(2u8),
+        .D3 => .Some(21u8),
+        .D4 => .Some(22u8),
+        .D5 => .Some(23u8),
+        .D6 => .Some(16u8),
+        .D7 => .Some(17u8),
+        .D8 => .Some(19u8),
+        .D9 => .Some(20u8),
+        .D10 => .Some(18u8),
+        .V5 => .None,
+        .V3V3 => .None,
+        .Gnd => .None,
+    }
+}
+
+/// Returns the digital pad wired to a ESP32-C6 GPIO number, or `.None` when
+/// that GPIO is not broken out to an edge pad on this board.
+///
+/// GPIOs not broken out to edge pads but used internally on the board
+/// (verified from the same wiki table): GPIO3 (RF switch power), GPIO4/5/6/7
+/// (JTAG pads MTMS/MTDI/MTCK/MTDO on the board back), GPIO9 (BOOT button),
+/// GPIO14 (RF switch port select), GPIO15 (user light LED).
+pub fn gpio_to_pad(gpio: u8) -> Option<XiaoPad> {
+    match gpio {
+        0u8 => .Some(.D0),
+        1u8 => .Some(.D1),
+        2u8 => .Some(.D2),
+        21u8 => .Some(.D3),
+        22u8 => .Some(.D4),
+        23u8 => .Some(.D5),
+        16u8 => .Some(.D6),
+        17u8 => .Some(.D7),
+        19u8 => .Some(.D8),
+        20u8 => .Some(.D9),
+        18u8 => .Some(.D10),
+        _ => .None,
+    }
+}
+
+/// Returns the board-design default function for a pad.
+pub fn XiaoPad.default_function(pad: XiaoPad) -> PadFunction {
+    match pad {
+        .D0 => .GpioAdc,
+        .D1 => .GpioAdc,
+        .D2 => .GpioAdc,
+        .D3 => .Gpio,
+        .D4 => .I2cSda,
+        .D5 => .I2cScl,
+        .D6 => .UartTx,
+        .D7 => .UartRx,
+        .D8 => .SpiSck,
+        .D9 => .SpiMiso,
+        .D10 => .SpiMosi,
+        .V5 => .Power5V,
+        .V3V3 => .Power3V3,
+        .Gnd => .Ground,
+    }
+}
+
+/// Stable string id for a pad, used in diagnostics and snapshot payloads
+/// (e.g. "d0", "5v", "3v3", "gnd").
+pub fn XiaoPad.id(pad: XiaoPad) -> str {
+    match pad {
+        .D0 => "d0",
+        .D1 => "d1",
+        .D2 => "d2",
+        .D3 => "d3",
+        .D4 => "d4",
+        .D5 => "d5",
+        .D6 => "d6",
+        .D7 => "d7",
+        .D8 => "d8",
+        .D9 => "d9",
+        .D10 => "d10",
+        .V5 => "5v",
+        .V3V3 => "3v3",
+        .Gnd => "gnd",
+    }
+}
+
+/// Human-readable pad label (e.g. "D0", "5V", "3V3", "GND").
+pub fn XiaoPad.label(pad: XiaoPad) -> str {
+    match pad {
+        .D0 => "D0",
+        .D1 => "D1",
+        .D2 => "D2",
+        .D3 => "D3",
+        .D4 => "D4",
+        .D5 => "D5",
+        .D6 => "D6",
+        .D7 => "D7",
+        .D8 => "D8",
+        .D9 => "D9",
+        .D10 => "D10",
+        .V5 => "5V",
+        .V3V3 => "3V3",
+        .Gnd => "GND",
+    }
+}
+
+/// Parses a pad id string. Accepts only the exact canonical lowercase id
+/// (e.g. "d0", "d10", "5v", "3v3", "gnd") or the exact uppercase label
+/// (e.g. "D0", "D10", "5V", "3V3", "GND"). Mixed-case spellings such as
+/// "Gnd", "gND", or "D0"-with-wrong-casing are rejected. Blood std does not
+/// provide a clean ASCII case-insensitive string comparison, so this
+/// function enumerates the two accepted spellings explicitly rather than
+/// normalizing case. Returns `.None` for unrecognized ids.
+pub fn parse_pad(s: str) -> Option<XiaoPad> {
+    if s == "d0" || s == "D0" { return .Some(.D0) }
+    if s == "d1" || s == "D1" { return .Some(.D1) }
+    if s == "d2" || s == "D2" { return .Some(.D2) }
+    if s == "d3" || s == "D3" { return .Some(.D3) }
+    if s == "d4" || s == "D4" { return .Some(.D4) }
+    if s == "d5" || s == "D5" { return .Some(.D5) }
+    if s == "d6" || s == "D6" { return .Some(.D6) }
+    if s == "d7" || s == "D7" { return .Some(.D7) }
+    if s == "d8" || s == "D8" { return .Some(.D8) }
+    if s == "d9" || s == "D9" { return .Some(.D9) }
+    if s == "d10" || s == "D10" { return .Some(.D10) }
+    if s == "5v" || s == "5V" { return .Some(.V5) }
+    if s == "3v3" || s == "3V3" { return .Some(.V3V3) }
+    if s == "gnd" || s == "GND" { return .Some(.Gnd) }
+    .None
+}
+
+/// All edge pads in numeric order (D0-D10, then power pads).
+pub fn all_pads() -> [XiaoPad; 14] {
+    [.D0, .D1, .D2, .D3, .D4, .D5, .D6, .D7, .D8, .D9, .D10, .V5, .V3V3, .Gnd]
+}
+
+/// All digital pads (D0-D10) that carry a GPIO.
+pub fn digital_pads() -> [XiaoPad; 11] {
+    [.D0, .D1, .D2, .D3, .D4, .D5, .D6, .D7, .D8, .D9, .D10]
+}
+
+/// True when the pad carries a GPIO (i.e. is a digital pad, not power/ground).
+pub fn XiaoPad.is_digital(pad: XiaoPad) -> bool {
+    pad.gpio() is .Some(_)
+}
+
+/// GPIO number used by the BOOT button (strapping pin for download boot).
+/// Verified from the wiki Pin Map: Boot = GPIO9.
+pub const BOOT_BUTTON_GPIO: u8 = 9u8
+
+/// GPIO number driving the user light LED on the board.
+/// Verified from the wiki Pin Map: Light = GPIO15.
+pub const USER_LED_GPIO: u8 = 15u8
+
+/// GPIO number for the RF switch port select (antenna selection).
+/// Verified from the wiki Pin Map: RF Switch Port Select = GPIO14.
+pub const RF_SWITCH_SELECT_GPIO: u8 = 14u8
+
+/// GPIO number for the RF switch power control.
+/// Verified from the wiki Pin Map: RF Switch Power = GPIO3.
+pub const RF_SWITCH_POWER_GPIO: u8 = 3u8
+
+/// GPIO numbers for the JTAG pads exposed on the board back (not edge pads).
+/// Verified from the wiki Pin Map: MTMS=GPIO4, MTDI=GPIO5, MTCK=GPIO6,
+/// MTDO=GPIO7.
+pub const JTAG_MTMS_GPIO: u8 = 4u8
+pub const JTAG_MTDI_GPIO: u8 = 5u8
+pub const JTAG_MTCK_GPIO: u8 = 6u8
+pub const JTAG_MTDO_GPIO: u8 = 7u8
+
+/// True when the given GPIO number is used internally on the XIAO ESP32-C6
+/// board but is NOT broken out to an edge pad. Firmware should avoid these
+/// GPIOs for general-purpose use because they have board-level functions.
+pub fn is_board_internal_gpio(gpio: u8) -> bool {
+    gpio == BOOT_BUTTON_GPIO
+        || gpio == USER_LED_GPIO
+        || gpio == RF_SWITCH_SELECT_GPIO
+        || gpio == RF_SWITCH_POWER_GPIO
+        || gpio == JTAG_MTMS_GPIO
+        || gpio == JTAG_MTDI_GPIO
+        || gpio == JTAG_MTCK_GPIO
+        || gpio == JTAG_MTDO_GPIO
+}
+
+/// Validates a single pad-to-GPIO assignment against the board contract.
+/// Returns `.None` when the assignment is valid, or a diagnostic string
+/// describing the violation.
+///
+/// Rules enforced by this function (single pad+GPIO pair only):
+/// 1. Digital pads must map to their verified GPIO; power pads must not map
+///    to any GPIO.
+/// 2. A GPIO broken out to an edge pad must not also be claimed as
+///    board-internal.
+///
+/// Collection-wide uniqueness (no two digital pads sharing a GPIO) cannot be
+/// checked from a single pair; see `validate_contract()` for whole-contract
+/// validation and the "no two digital pads share a GPIO" test for the
+/// built-in mapping table.
+pub fn validate_mapping(pad: XiaoPad, gpio: Option<u8>) -> Option<str> {
+    let expected = pad.gpio()
+    if expected != gpio {
+        return .Some("pad ${pad.label()} mapping mismatch: expected ${expected}, got ${gpio}")
+    }
+    let .Some(g) = gpio else { return .None }
+    if is_board_internal_gpio(g) {
+        return .Some("pad ${pad.label()} maps to board-internal GPIO$g")
+    }
+    .None
+}
+
+/// Validates the entire built-in pad-to-GPIO contract as a collection.
+/// Returns `.None` when the contract is internally consistent, or a
+/// diagnostic string describing the first violation found.
+///
+/// Rules enforced (whole contract):
+/// 1. Every digital pad maps to its verified GPIO (via `validate_mapping`).
+/// 2. Power pads map to no GPIO (via `validate_mapping`).
+/// 3. No two digital pads share the same GPIO number.
+/// 4. Every digital pad's GPIO round-trips through `gpio_to_pad`.
+///
+/// This function takes no arguments: it validates the contract as defined in
+/// this file. It exists so that callers can assert contract integrity at
+/// runtime rather than relying solely on compile-time tests.
+pub fn validate_contract() -> Option<str> {
+    let pads = all_pads()
+    // Rules 1 and 2: per-pad mapping correctness.
+    for pad in pads {
+        let err = validate_mapping(pad, pad.gpio())
+        if err is .Some(_) { return err }
+    }
+    // Rule 3: collection-wide GPIO uniqueness among digital pads.
+    let digital = digital_pads()
+    for i in 0..digital.len() {
+        for j in i + 1u64..digital.len() {
+            if digital[i].gpio() == digital[j].gpio() {
+                return .Some("pads ${digital[i].label()} and ${digital[j].label()} share a GPIO")
+            }
+        }
+    }
+    // Rule 4: round-trip consistency.
+    for pad in digital {
+        let .Some(g) = pad.gpio() else {
+            return .Some("pad ${pad.label()} has no GPIO")
+        }
+        if gpio_to_pad(g) != .Some(pad) {
+            return .Some("pad ${pad.label()} GPIO$g does not round-trip")
+        }
+    }
+    .None
+}
+
+// --- Tests ---
+
+test "every digital pad maps to its verified GPIO" {
+    assert XiaoPad.D0.gpio() == .Some(0u8)
+    assert XiaoPad.D1.gpio() == .Some(1u8)
+    assert XiaoPad.D2.gpio() == .Some(2u8)
+    assert XiaoPad.D3.gpio() == .Some(21u8)
+    assert XiaoPad.D4.gpio() == .Some(22u8)
+    assert XiaoPad.D5.gpio() == .Some(23u8)
+    assert XiaoPad.D6.gpio() == .Some(16u8)
+    assert XiaoPad.D7.gpio() == .Some(17u8)
+    assert XiaoPad.D8.gpio() == .Some(19u8)
+    assert XiaoPad.D9.gpio() == .Some(20u8)
+    assert XiaoPad.D10.gpio() == .Some(18u8)
+}
+
+test "power pads have no GPIO" {
+    assert XiaoPad.V5.gpio() is .None
+    assert XiaoPad.V3V3.gpio() is .None
+    assert XiaoPad.Gnd.gpio() is .None
+    assert !XiaoPad.V5.is_digital()
+    assert !XiaoPad.V3V3.is_digital()
+    assert !XiaoPad.Gnd.is_digital()
+}
+
+test "reverse mapping gpio to pad" {
+    assert gpio_to_pad(0u8) == .Some(.D0)
+    assert gpio_to_pad(1u8) == .Some(.D1)
+    assert gpio_to_pad(2u8) == .Some(.D2)
+    assert gpio_to_pad(21u8) == .Some(.D3)
+    assert gpio_to_pad(22u8) == .Some(.D4)
+    assert gpio_to_pad(23u8) == .Some(.D5)
+    assert gpio_to_pad(16u8) == .Some(.D6)
+    assert gpio_to_pad(17u8) == .Some(.D7)
+    assert gpio_to_pad(19u8) == .Some(.D8)
+    assert gpio_to_pad(20u8) == .Some(.D9)
+    assert gpio_to_pad(18u8) == .Some(.D10)
+}
+
+test "reverse mapping rejects non-edge GPIOs" {
+    // Board-internal GPIOs are not edge pads.
+    assert gpio_to_pad(3u8) is .None
+    assert gpio_to_pad(4u8) is .None
+    assert gpio_to_pad(5u8) is .None
+    assert gpio_to_pad(6u8) is .None
+    assert gpio_to_pad(7u8) is .None
+    assert gpio_to_pad(9u8) is .None
+    assert gpio_to_pad(14u8) is .None
+    assert gpio_to_pad(15u8) is .None
+    // Unused GPIOs.
+    assert gpio_to_pad(8u8) is .None
+    assert gpio_to_pad(10u8) is .None
+    assert gpio_to_pad(30u8) is .None
+    assert gpio_to_pad(255u8) is .None
+}
+
+test "pad-to-gpio and gpio-to-pad are mutual inverses on digital pads" {
+    for pad in digital_pads() {
+        let .Some(g) = pad.gpio() else { assert false }
+        assert gpio_to_pad(g) == .Some(pad)
+    }
+}
+
+test "no two digital pads share a GPIO" {
+    let pads = digital_pads()
+    for i in 0..pads.len() {
+        for j in i + 1u64..pads.len() {
+            assert pads[i].gpio() != pads[j].gpio()
+        }
+    }
+}
+
+test "default functions match the board design" {
+    assert XiaoPad.D0.default_function() == .GpioAdc
+    assert XiaoPad.D1.default_function() == .GpioAdc
+    assert XiaoPad.D2.default_function() == .GpioAdc
+    assert XiaoPad.D3.default_function() == .Gpio
+    assert XiaoPad.D4.default_function() == .I2cSda
+    assert XiaoPad.D5.default_function() == .I2cScl
+    assert XiaoPad.D6.default_function() == .UartTx
+    assert XiaoPad.D7.default_function() == .UartRx
+    assert XiaoPad.D8.default_function() == .SpiSck
+    assert XiaoPad.D9.default_function() == .SpiMiso
+    assert XiaoPad.D10.default_function() == .SpiMosi
+    assert XiaoPad.V5.default_function() == .Power5V
+    assert XiaoPad.V3V3.default_function() == .Power3V3
+    assert XiaoPad.Gnd.default_function() == .Ground
+}
+
+test "default UART pads are D6 TX and D7 RX" {
+    // Verified from the wiki: UART0 corresponds to D7/D6.
+    assert XiaoPad.D6.default_function() == .UartTx
+    assert XiaoPad.D7.default_function() == .UartRx
+    assert XiaoPad.D6.gpio() == .Some(16u8)
+    assert XiaoPad.D7.gpio() == .Some(17u8)
+}
+
+test "default I2C pads are D4 SDA and D5 SCL" {
+    assert XiaoPad.D4.default_function() == .I2cSda
+    assert XiaoPad.D5.default_function() == .I2cScl
+    assert XiaoPad.D4.gpio() == .Some(22u8)
+    assert XiaoPad.D5.gpio() == .Some(23u8)
+}
+
+test "default SPI pads are D8 SCK, D9 MISO, D10 MOSI" {
+    assert XiaoPad.D8.default_function() == .SpiSck
+    assert XiaoPad.D9.default_function() == .SpiMiso
+    assert XiaoPad.D10.default_function() == .SpiMosi
+    assert XiaoPad.D8.gpio() == .Some(19u8)
+    assert XiaoPad.D9.gpio() == .Some(20u8)
+    assert XiaoPad.D10.gpio() == .Some(18u8)
+}
+
+test "pad ids and labels" {
+    assert XiaoPad.D0.id() == "d0"
+    assert XiaoPad.D10.id() == "d10"
+    assert XiaoPad.V5.id() == "5v"
+    assert XiaoPad.V3V3.id() == "3v3"
+    assert XiaoPad.Gnd.id() == "gnd"
+    assert XiaoPad.D0.label() == "D0"
+    assert XiaoPad.D10.label() == "D10"
+    assert XiaoPad.V5.label() == "5V"
+    assert XiaoPad.V3V3.label() == "3V3"
+    assert XiaoPad.Gnd.label() == "GND"
+}
+
+test "parse_pad accepts valid ids and rejects invalid ones" {
+    assert parse_pad("d0") == .Some(.D0)
+    assert parse_pad("D0") == .Some(.D0)
+    assert parse_pad("d10") == .Some(.D10)
+    assert parse_pad("D10") == .Some(.D10)
+    assert parse_pad("5v") == .Some(.V5)
+    assert parse_pad("3v3") == .Some(.V3V3)
+    assert parse_pad("gnd") == .Some(.Gnd)
+    assert parse_pad("GND") == .Some(.Gnd)
+    assert parse_pad("d11") is .None
+    assert parse_pad("d-1") is .None
+    assert parse_pad("gpio0") is .None
+    assert parse_pad("") is .None
+    assert parse_pad("vin") is .None
+}
+
+test "parse_pad rejects mixed-case spellings" {
+    // Only exact lowercase id or exact uppercase label are accepted.
+    // Mixed-case variants must be rejected (no case normalization).
+    assert parse_pad("Gnd") is .None
+    assert parse_pad("gND") is .None
+    assert parse_pad("GnD") is .None
+    assert parse_pad("D0") == .Some(.D0)   // exact uppercase: accepted
+    assert parse_pad("d0") == .Some(.D0)   // exact lowercase: accepted
+    assert parse_pad("d10") == .Some(.D10)
+    assert parse_pad("D10") == .Some(.D10)
+    assert parse_pad("5V") == .Some(.V5)
+    assert parse_pad("5v") == .Some(.V5)
+    assert parse_pad("3V3") == .Some(.V3V3)
+    assert parse_pad("3v3") == .Some(.V3V3)
+}
+
+test "all_pads returns 14 pads and digital_pads returns 11" {
+    assert all_pads().len() == 14u64
+    assert digital_pads().len() == 11u64
+}
+
+test "board-internal GPIOs are recognized" {
+    assert is_board_internal_gpio(3u8)
+    assert is_board_internal_gpio(4u8)
+    assert is_board_internal_gpio(5u8)
+    assert is_board_internal_gpio(6u8)
+    assert is_board_internal_gpio(7u8)
+    assert is_board_internal_gpio(9u8)
+    assert is_board_internal_gpio(14u8)
+    assert is_board_internal_gpio(15u8)
+    assert !is_board_internal_gpio(0u8)
+    assert !is_board_internal_gpio(2u8)
+    assert !is_board_internal_gpio(16u8)
+    assert !is_board_internal_gpio(21u8)
+    assert !is_board_internal_gpio(23u8)
+}
+
+test "validate_mapping accepts correct assignments" {
+    for pad in digital_pads() {
+        assert validate_mapping(pad, pad.gpio()) is .None
+    }
+    assert validate_mapping(XiaoPad.V5, .None) is .None
+    assert validate_mapping(XiaoPad.V3V3, .None) is .None
+    assert validate_mapping(XiaoPad.Gnd, .None) is .None
+}
+
+test "validate_mapping rejects wrong GPIO for a pad" {
+    assert validate_mapping(XiaoPad.D0, .Some(1u8)) is .Some(_)
+    assert validate_mapping(XiaoPad.D3, .Some(3u8)) is .Some(_)
+    assert validate_mapping(XiaoPad.D6, .Some(17u8)) is .Some(_)
+    assert validate_mapping(XiaoPad.D10, .Some(19u8)) is .Some(_)
+}
+
+test "validate_mapping rejects GPIO on power pads" {
+    assert validate_mapping(XiaoPad.V5, .Some(0u8)) is .Some(_)
+    assert validate_mapping(XiaoPad.V3V3, .Some(1u8)) is .Some(_)
+    assert validate_mapping(XiaoPad.Gnd, .Some(2u8)) is .Some(_)
+}
+
+test "validate_mapping rejects missing GPIO on digital pads" {
+    assert validate_mapping(XiaoPad.D0, .None) is .Some(_)
+    assert validate_mapping(XiaoPad.D7, .None) is .Some(_)
+}
+
+test "onboard constants match the verified wiki pin map" {
+    assert BOOT_BUTTON_GPIO == 9u8
+    assert USER_LED_GPIO == 15u8
+    assert RF_SWITCH_SELECT_GPIO == 14u8
+    assert RF_SWITCH_POWER_GPIO == 3u8
+    assert JTAG_MTMS_GPIO == 4u8
+    assert JTAG_MTDI_GPIO == 5u8
+    assert JTAG_MTCK_GPIO == 6u8
+    assert JTAG_MTDO_GPIO == 7u8
+}
+
+test "validate_contract accepts the built-in contract" {
+    // The contract as defined in this file must be internally consistent:
+    // every pad maps correctly, no GPIO is shared, all round-trips hold.
+    assert validate_contract() is .None
+}
