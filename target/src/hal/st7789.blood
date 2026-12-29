@@ -1,0 +1,223 @@
+namespace blood_esp32_target.hal.st7789
+
+// Waveshare 1.47-inch ST7789T panel helpers.
+//
+// Status: pure geometry/color/backlight policy only. This file does not yet
+// perform MMIO, claim calibrated timing, or validate physical hardware.
+// Panel facts come from the Waveshare ESP32-C6-LCD-1.47 reference driver:
+// 172x320 visible pixels, X offset 34, Y offset 0, RGB565, BGR, mirror X.
+
+pub const CMD_SWRESET: u8 = 0x01u8
+pub const CMD_SLPOUT: u8 = 0x11u8
+pub const CMD_INVON: u8 = 0x21u8
+pub const CMD_DISPON: u8 = 0x29u8
+pub const CMD_CASET: u8 = 0x2au8
+pub const CMD_RASET: u8 = 0x2bu8
+pub const CMD_RAMWR: u8 = 0x2cu8
+pub const CMD_MADCTL: u8 = 0x36u8
+pub const CMD_COLMOD: u8 = 0x3au8
+
+pub const MADCTL_BGR: u8 = 0x08u8
+pub const MADCTL_MX: u8 = 0x40u8
+pub const MADCTL_MY: u8 = 0x80u8
+pub const COLMOD_RGB565: u8 = 0x55u8
+
+pub const LCD_X_OFFSET: u16 = 34u16
+pub const LCD_Y_OFFSET: u16 = 0u16
+
+pub const RGB565_BLACK: u16 = 0x0000u16
+pub const RGB565_RED: u16 = 0xf800u16
+pub const RGB565_GREEN: u16 = 0x07e0u16
+pub const RGB565_BLUE: u16 = 0x001fu16
+pub const RGB565_WHITE: u16 = 0xffffu16
+
+/// A full-width, 64-row test pattern centered vertically on the 320-row
+/// panel. Four 16-row bars make orientation and color order visible without
+/// allocating a framebuffer.
+pub const PATTERN_X: u16 = 0u16
+pub const PATTERN_Y: u16 = 128u16
+pub const PATTERN_WIDTH: u16 = 172u16
+pub const PATTERN_HEIGHT: u16 = 64u16
+pub const PATTERN_BAR_HEIGHT: u16 = 16u16
+
+/// Inclusive physical controller coordinates for a visible-panel rectangle.
+/// The vendor's X/Y offsets are added during construction, exactly once.
+@derive(Copy, Eq, Show)
+pub struct St7789Window {
+    pub x_start: u16,
+    pub y_start: u16,
+    pub x_last: u16,
+    pub y_last: u16,
+}
+
+/// Builds an inclusive controller window from visible-panel coordinates.
+/// Returns `.None` for an empty rectangle or one outside the 172x320 panel.
+/// Intermediate arithmetic is widened so invalid inputs cannot wrap.
+priv fn St7789Window.for_pixels(x: u16, y: u16, width: u16, height: u16) -> Option<St7789Window> {
+    if width == 0u16 || height == 0u16 { return .None }
+    let panel_width: u32 = blood_esp32_target.waveshare_board.LCD_WIDTH.to_u32()
+    let panel_height: u32 = blood_esp32_target.waveshare_board.LCD_HEIGHT.to_u32()
+    let x_end: u32 = x.to_u32() + width.to_u32()
+    let y_end: u32 = y.to_u32() + height.to_u32()
+    if x_end > panel_width || y_end > panel_height { return .None }
+    let x_start: u32 = x.to_u32() + LCD_X_OFFSET.to_u32()
+    let y_start: u32 = y.to_u32() + LCD_Y_OFFSET.to_u32()
+    let x_last: u32 = x_end - 1u32 + LCD_X_OFFSET.to_u32()
+    let y_last: u32 = y_end - 1u32 + LCD_Y_OFFSET.to_u32()
+    .Some(St7789Window {
+        x_start: x_start.to_u16(),
+        y_start: y_start.to_u16(),
+        x_last: x_last.to_u16(),
+        y_last: y_last.to_u16(),
+    })
+}
+
+/// The centered four-bar test window, or `.None` if the board contract and
+/// pattern constants ever disagree.
+priv fn test_pattern_window() -> Option<St7789Window> {
+    St7789Window.for_pixels(PATTERN_X, PATTERN_Y, PATTERN_WIDTH, PATTERN_HEIGHT)
+}
+
+/// Number of RGB565 pixels in the test pattern.
+priv fn test_pattern_pixel_count() -> u32 {
+    PATTERN_WIDTH.to_u32() * PATTERN_HEIGHT.to_u32()
+}
+
+/// Number of bytes streamed for the test pattern (two bytes per pixel).
+priv fn test_pattern_byte_count() -> u32 {
+    test_pattern_pixel_count() * 2u32
+}
+
+/// Returns the bar color for a row relative to the start of the test pattern.
+/// Rows outside the 64-row pattern are rejected rather than wrapped.
+priv fn test_pattern_color(row: u16) -> Option<u16> {
+    if row < PATTERN_BAR_HEIGHT { return .Some(RGB565_RED) }
+    if row < PATTERN_BAR_HEIGHT * 2u16 { return .Some(RGB565_GREEN) }
+    if row < PATTERN_BAR_HEIGHT * 3u16 { return .Some(RGB565_BLUE) }
+    if row < PATTERN_HEIGHT { return .Some(RGB565_WHITE) }
+    .None
+}
+
+/// Encodes one u16 in controller byte order (most-significant byte first).
+priv fn be16_bytes(value: u16) -> [u8; 2] {
+    let wide: u32 = value.to_u32()
+    [(wide >> 8u32).to_u8(), wide.to_u8()]
+}
+
+/// CASET payload: inclusive start and last column, each big-endian.
+priv fn St7789Window.caset_bytes(w: St7789Window) -> [u8; 4] {
+    let start = be16_bytes(w.x_start)
+    let last = be16_bytes(w.x_last)
+    [start[0], start[1], last[0], last[1]]
+}
+
+/// RASET payload: inclusive start and last row, each big-endian.
+priv fn St7789Window.raset_bytes(w: St7789Window) -> [u8; 4] {
+    let start = be16_bytes(w.y_start)
+    let last = be16_bytes(w.y_last)
+    [start[0], start[1], last[0], last[1]]
+}
+
+/// RGB565 pixel bytes in ST7789 wire order (high byte, then low byte).
+priv fn rgb565_bytes(color: u16) -> [u8; 2] {
+    be16_bytes(color)
+}
+
+/// True when an integer PWM duty is within the project's 500-per-mille
+/// backlight cap. Cross-multiplication avoids rounding and division by zero.
+priv fn backlight_duty_within_cap(duty: u32, max_duty: u32) -> bool {
+    if max_duty == 0u32 { return duty == 0u32 }
+    duty.to_u64() * 1000u64 <= max_duty.to_u64() * blood_esp32_target.waveshare_board.LCD_BACKLIGHT_MAX_PERMILLE.to_u64()
+}
+
+/// Converts per-mille brightness to an integer PWM duty, rounding DOWN so the
+/// project cap cannot be exceeded by rounding. Values above 500 per-mille and
+/// a zero full-scale duty are rejected. The caller must still configure the
+/// hardware timer/channel; this helper is only the policy/arithmetic boundary.
+priv fn backlight_duty(per_mille: u16, max_duty: u32) -> Option<u32> {
+    if per_mille > blood_esp32_target.waveshare_board.LCD_BACKLIGHT_MAX_PERMILLE { return .None }
+    if max_duty == 0u32 { return .None }
+    let duty: u64 = max_duty.to_u64() * per_mille.to_u64() / 1000u64
+    if duty > max_duty.to_u64() { return .None }
+    let result: u32 = duty.to_u32()
+    if !backlight_duty_within_cap(result, max_duty) { return .None }
+    .Some(result)
+}
+
+// --- Pure tests ---
+
+test "st7789 full panel window applies the vendor offset exactly once" {
+    let .Some(w) = St7789Window.for_pixels(0u16, 0u16, 172u16, 320u16) else { assert false }
+    assert w.x_start == 34u16
+    assert w.y_start == 0u16
+    assert w.x_last == 205u16
+    assert w.y_last == 319u16
+    assert w.caset_bytes() == [0u8, 34u8, 0u8, 205u8]
+    assert w.raset_bytes() == [0u8, 0u8, 1u8, 63u8]
+}
+
+test "st7789 rejects empty and out-of-panel windows without wrapping" {
+    assert St7789Window.for_pixels(0u16, 0u16, 0u16, 1u16) is .None
+    assert St7789Window.for_pixels(0u16, 0u16, 1u16, 0u16) is .None
+    assert St7789Window.for_pixels(171u16, 0u16, 2u16, 1u16) is .None
+    assert St7789Window.for_pixels(0u16, 319u16, 1u16, 2u16) is .None
+    assert St7789Window.for_pixels(0xffffu16, 0xffffu16, 0xffffu16, 0xffffu16) is .None
+    let .Some(w) = St7789Window.for_pixels(171u16, 319u16, 1u16, 1u16) else { assert false }
+    assert w.x_start == 205u16 && w.x_last == 205u16
+    assert w.y_start == 319u16 && w.y_last == 319u16
+}
+
+test "st7789 test pattern geometry and transfer count" {
+    let .Some(w) = test_pattern_window() else { assert false }
+    assert w.x_start == 34u16 && w.x_last == 205u16
+    assert w.y_start == 128u16 && w.y_last == 191u16
+    assert test_pattern_pixel_count() == 11_008u32
+    assert test_pattern_byte_count() == 22_016u32
+    assert PATTERN_WIDTH == blood_esp32_target.waveshare_board.LCD_WIDTH
+}
+
+test "st7789 test pattern has four exact 16-row color bars" {
+    assert test_pattern_color(0u16) == .Some(RGB565_RED)
+    assert test_pattern_color(15u16) == .Some(RGB565_RED)
+    assert test_pattern_color(16u16) == .Some(RGB565_GREEN)
+    assert test_pattern_color(31u16) == .Some(RGB565_GREEN)
+    assert test_pattern_color(32u16) == .Some(RGB565_BLUE)
+    assert test_pattern_color(47u16) == .Some(RGB565_BLUE)
+    assert test_pattern_color(48u16) == .Some(RGB565_WHITE)
+    assert test_pattern_color(63u16) == .Some(RGB565_WHITE)
+    assert test_pattern_color(64u16) is .None
+    assert test_pattern_color(0xffffu16) is .None
+}
+
+test "st7789 RGB565 and coordinate payloads are big-endian" {
+    assert rgb565_bytes(RGB565_RED) == [0xf8u8, 0x00u8]
+    assert rgb565_bytes(RGB565_GREEN) == [0x07u8, 0xe0u8]
+    assert rgb565_bytes(RGB565_BLUE) == [0x00u8, 0x1fu8]
+    assert rgb565_bytes(RGB565_WHITE) == [0xffu8, 0xffu8]
+    let .Some(w) = St7789Window.for_pixels(1u16, 2u16, 2u16, 3u16) else { assert false }
+    assert w.caset_bytes() == [0u8, 35u8, 0u8, 36u8]
+    assert w.raset_bytes() == [0u8, 2u8, 0u8, 4u8]
+}
+
+test "backlight duty rounds down and enforces the 50 percent cap" {
+    // Vendor timer resolution is 13 bits, so full scale is 8191.
+    assert backlight_duty(0u16, 8191u32) == .Some(0u32)
+    assert backlight_duty(250u16, 8191u32) == .Some(2047u32)
+    assert backlight_duty(500u16, 8191u32) == .Some(4095u32)
+    assert backlight_duty(501u16, 8191u32) is .None
+    assert backlight_duty(1000u16, 8191u32) is .None
+    assert backlight_duty(250u16, 0u32) is .None
+    assert backlight_duty_within_cap(4095u32, 8191u32)
+    assert !backlight_duty_within_cap(4096u32, 8191u32)
+    assert backlight_duty_within_cap(0u32, 0u32)
+    assert !backlight_duty_within_cap(1u32, 0u32)
+}
+
+test "backlight conversion never rounds above the requested capped ratio" {
+    for per_mille in 0..501u64 {
+        let value: u16 = per_mille.to_u16()
+        let .Some(duty) = backlight_duty(value, 8191u32) else { assert false }
+        assert backlight_duty_within_cap(duty, 8191u32)
+        assert duty.to_u64() * 1000u64 <= 8191u64 * value.to_u64()
+    }
+}

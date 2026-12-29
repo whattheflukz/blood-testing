@@ -1,0 +1,695 @@
+namespace blood_esp32_target.waveshare_board
+
+// Waveshare ESP32-C6-LCD-1.47 board contract, separate from the generic C6
+// chip profile and from the XIAO ESP32-C6 contract in
+// blood_esp32_target.board. This file does not duplicate or modify the XIAO
+// mapping; it defines an independent contract for the Waveshare board's U2
+// external header and its internal peripherals.
+//
+// Mapping verified against the official Waveshare documentation and
+// schematic for the ESP32-C6-LCD-1.47 (audit performed by the main session;
+// see docs/WAVESHARE_ESP32C6_LCD147.md for source URLs and caveats).
+//
+// CAVEATS (honest status):
+// - Waveshare docs describe an FH4/4MB flash variant; the user's
+//   detected/confirmed hardware is FH8/8MB. The flash-size discrepancy is
+//   documented but not resolved by this contract.
+// - The physical header variant (base SKU 28563 versus the "-M" header SKU
+//   30381) is UNCONFIRMED.
+// - NO physical validation has been performed and NO firmware has been
+//   flashed. This is a documentation-derived contract only.
+
+/// A physical position on the Waveshare ESP32-C6-LCD-1.47 U2 external
+/// header (18 positions total).
+///
+/// Variant names follow the board's silkscreen signal labels. Positions
+/// 10 (VCC_5V), 11 (GND), and 12 (3V3) are power positions with no GPIO;
+/// the other 15 positions are digital and each carries exactly one GPIO.
+///
+/// Position 17 (IO4) is shared with the TF-card chip select (TF_CS) and
+/// position 18 (IO5) is shared with the TF-card MISO (TF_MISO); see the
+/// TF_* constants below.
+@derive(Copy, Eq, Show)
+pub enum WavesharePad {
+    /// Position 1: BOOT / GPIO9 (strapping pin, active-low boot button).
+    Boot,
+    /// Position 2: IO18 / GPIO18.
+    Io18,
+    /// Position 3: IO19 / GPIO19.
+    Io19,
+    /// Position 4: IO20 / GPIO20.
+    Io20,
+    /// Position 5: IO23 / GPIO23.
+    Io23,
+    /// Position 6: USB_N / GPIO12 (native USB D-).
+    UsbN,
+    /// Position 7: USB_P / GPIO13 (native USB D+).
+    UsbP,
+    /// Position 8: RXD / GPIO17 (UART0 RX).
+    Rxd,
+    /// Position 9: TXD / GPIO16 (UART0 TX).
+    Txd,
+    /// Position 10: VCC_5V (5V power input, no GPIO).
+    Vcc5V,
+    /// Position 11: GND (ground, no GPIO).
+    Gnd,
+    /// Position 12: 3V3 (regulated 3.3V, no GPIO).
+    V3V3,
+    /// Position 13: IO0 / GPIO0.
+    Io0,
+    /// Position 14: IO1 / GPIO1.
+    Io1,
+    /// Position 15: IO2 / GPIO2.
+    Io2,
+    /// Position 16: IO3 / GPIO3.
+    Io3,
+    /// Position 17: IO4 / GPIO4, shared with TF_CS (TF-card chip select).
+    Io4,
+    /// Position 18: IO5 / GPIO5, shared with TF_MISO (TF-card MISO).
+    Io5,
+}
+
+/// Returns the 1-based position number of a pad on the U2 header (1-18).
+pub fn WavesharePad.pin(pad: WavesharePad) -> u8 {
+    match pad {
+        .Boot => 1u8,
+        .Io18 => 2u8,
+        .Io19 => 3u8,
+        .Io20 => 4u8,
+        .Io23 => 5u8,
+        .UsbN => 6u8,
+        .UsbP => 7u8,
+        .Rxd => 8u8,
+        .Txd => 9u8,
+        .Vcc5V => 10u8,
+        .Gnd => 11u8,
+        .V3V3 => 12u8,
+        .Io0 => 13u8,
+        .Io1 => 14u8,
+        .Io2 => 15u8,
+        .Io3 => 16u8,
+        .Io4 => 17u8,
+        .Io5 => 18u8,
+    }
+}
+
+/// Returns the ESP32-C6 GPIO number wired to a digital pad, or `.None` for
+/// the power positions (VCC_5V, GND, 3V3) that have no GPIO.
+///
+/// Mapping verified from the official Waveshare docs/schematic:
+///   pos1 BOOT=GPIO9   pos2 IO18=GPIO18  pos3 IO19=GPIO19  pos4 IO20=GPIO20
+///   pos5 IO23=GPIO23  pos6 USB_N=GPIO12 pos7 USB_P=GPIO13 pos8 RXD=GPIO17
+///   pos9 TXD=GPIO16   pos13 IO0=GPIO0   pos14 IO1=GPIO1   pos15 IO2=GPIO2
+///   pos16 IO3=GPIO3   pos17 IO4=GPIO4   pos18 IO5=GPIO5
+pub fn WavesharePad.gpio(pad: WavesharePad) -> Option<u8> {
+    match pad {
+        .Boot => .Some(9u8),
+        .Io18 => .Some(18u8),
+        .Io19 => .Some(19u8),
+        .Io20 => .Some(20u8),
+        .Io23 => .Some(23u8),
+        .UsbN => .Some(12u8),
+        .UsbP => .Some(13u8),
+        .Rxd => .Some(17u8),
+        .Txd => .Some(16u8),
+        .Vcc5V => .None,
+        .Gnd => .None,
+        .V3V3 => .None,
+        .Io0 => .Some(0u8),
+        .Io1 => .Some(1u8),
+        .Io2 => .Some(2u8),
+        .Io3 => .Some(3u8),
+        .Io4 => .Some(4u8),
+        .Io5 => .Some(5u8),
+    }
+}
+
+/// Returns the U2 header pad wired to an ESP32-C6 GPIO number, or `.None`
+/// when that GPIO is not broken out to the U2 header on this board.
+///
+/// GPIOs used internally but NOT on the U2 header (verified from the
+/// official docs/schematic): GPIO6 (LCD MOSI / TF MOSI), GPIO7 (LCD SCLK /
+/// TF SCLK), GPIO8 (WS2812B RGB data), GPIO14 (LCD CS), GPIO15 (LCD DC),
+/// GPIO21 (LCD RST), GPIO22 (LCD backlight).
+pub fn gpio_to_pad(gpio: u8) -> Option<WavesharePad> {
+    match gpio {
+        0u8 => .Some(.Io0),
+        1u8 => .Some(.Io1),
+        2u8 => .Some(.Io2),
+        3u8 => .Some(.Io3),
+        4u8 => .Some(.Io4),
+        5u8 => .Some(.Io5),
+        9u8 => .Some(.Boot),
+        12u8 => .Some(.UsbN),
+        13u8 => .Some(.UsbP),
+        16u8 => .Some(.Txd),
+        17u8 => .Some(.Rxd),
+        18u8 => .Some(.Io18),
+        19u8 => .Some(.Io19),
+        20u8 => .Some(.Io20),
+        23u8 => .Some(.Io23),
+        _ => .None,
+    }
+}
+
+/// Stable string id for a pad, used in diagnostics and snapshot payloads
+/// (e.g. "boot", "io18", "usb-n", "vcc-5v", "gnd", "3v3").
+pub fn WavesharePad.id(pad: WavesharePad) -> str {
+    match pad {
+        .Boot => "boot",
+        .Io18 => "io18",
+        .Io19 => "io19",
+        .Io20 => "io20",
+        .Io23 => "io23",
+        .UsbN => "usb-n",
+        .UsbP => "usb-p",
+        .Rxd => "rxd",
+        .Txd => "txd",
+        .Vcc5V => "vcc-5v",
+        .Gnd => "gnd",
+        .V3V3 => "3v3",
+        .Io0 => "io0",
+        .Io1 => "io1",
+        .Io2 => "io2",
+        .Io3 => "io3",
+        .Io4 => "io4",
+        .Io5 => "io5",
+    }
+}
+
+/// Human-readable pad label matching the board silkscreen (e.g. "BOOT",
+/// "IO18", "USB_N", "VCC_5V", "GND", "3V3").
+pub fn WavesharePad.label(pad: WavesharePad) -> str {
+    match pad {
+        .Boot => "BOOT",
+        .Io18 => "IO18",
+        .Io19 => "IO19",
+        .Io20 => "IO20",
+        .Io23 => "IO23",
+        .UsbN => "USB_N",
+        .UsbP => "USB_P",
+        .Rxd => "RXD",
+        .Txd => "TXD",
+        .Vcc5V => "VCC_5V",
+        .Gnd => "GND",
+        .V3V3 => "3V3",
+        .Io0 => "IO0",
+        .Io1 => "IO1",
+        .Io2 => "IO2",
+        .Io3 => "IO3",
+        .Io4 => "IO4",
+        .Io5 => "IO5",
+    }
+}
+
+/// Parses a pad id string. Accepts only the exact canonical lowercase id
+/// (e.g. "boot", "io18", "usb-n", "vcc-5v", "gnd", "3v3") or the exact
+/// uppercase silkscreen label (e.g. "BOOT", "IO18", "USB_N", "VCC_5V",
+/// "GND", "3V3"). Mixed-case spellings are rejected: Blood std does not
+/// provide a clean ASCII case-insensitive string comparison, so the two
+/// accepted spellings are enumerated explicitly. Returns `.None` for
+/// unrecognized ids.
+pub fn parse_pad(s: str) -> Option<WavesharePad> {
+    if s == "boot" || s == "BOOT" { return .Some(.Boot) }
+    if s == "io18" || s == "IO18" { return .Some(.Io18) }
+    if s == "io19" || s == "IO19" { return .Some(.Io19) }
+    if s == "io20" || s == "IO20" { return .Some(.Io20) }
+    if s == "io23" || s == "IO23" { return .Some(.Io23) }
+    if s == "usb-n" || s == "USB_N" { return .Some(.UsbN) }
+    if s == "usb-p" || s == "USB_P" { return .Some(.UsbP) }
+    if s == "rxd" || s == "RXD" { return .Some(.Rxd) }
+    if s == "txd" || s == "TXD" { return .Some(.Txd) }
+    if s == "vcc-5v" || s == "VCC_5V" { return .Some(.Vcc5V) }
+    if s == "gnd" || s == "GND" { return .Some(.Gnd) }
+    if s == "3v3" || s == "3V3" { return .Some(.V3V3) }
+    if s == "io0" || s == "IO0" { return .Some(.Io0) }
+    if s == "io1" || s == "IO1" { return .Some(.Io1) }
+    if s == "io2" || s == "IO2" { return .Some(.Io2) }
+    if s == "io3" || s == "IO3" { return .Some(.Io3) }
+    if s == "io4" || s == "IO4" { return .Some(.Io4) }
+    if s == "io5" || s == "IO5" { return .Some(.Io5) }
+    .None
+}
+
+/// All 18 U2 header positions in physical order (position 1 to 18).
+pub fn all_pads() -> [WavesharePad; 18] {
+    [.Boot, .Io18, .Io19, .Io20, .Io23, .UsbN, .UsbP, .Rxd, .Txd, .Vcc5V,
+     .Gnd, .V3V3, .Io0, .Io1, .Io2, .Io3, .Io4, .Io5]
+}
+
+/// All 15 digital pads (every position except VCC_5V, GND, and 3V3).
+pub fn digital_pads() -> [WavesharePad; 15] {
+    [.Boot, .Io18, .Io19, .Io20, .Io23, .UsbN, .UsbP, .Rxd, .Txd,
+     .Io0, .Io1, .Io2, .Io3, .Io4, .Io5]
+}
+
+/// True when the pad carries a GPIO (i.e. is a digital pad, not power).
+pub fn WavesharePad.is_digital(pad: WavesharePad) -> bool {
+    pad.gpio() is .Some(_)
+}
+
+// --- Peripheral GPIO constants (internal, not on the U2 header unless
+// --- noted otherwise). Verified from the official Waveshare docs/schematic.
+
+/// LCD (172x320 ST7789) SPI MOSI. Shared with the TF card (TF MOSI).
+pub const LCD_MOSI_GPIO: u8 = 6u8
+/// LCD (172x320 ST7789) SPI clock. Shared with the TF card (TF SCLK).
+pub const LCD_SCLK_GPIO: u8 = 7u8
+/// LCD chip select (dedicated; the TF card has its own CS on GPIO4).
+pub const LCD_CS_GPIO: u8 = 14u8
+/// LCD data/command select.
+pub const LCD_DC_GPIO: u8 = 15u8
+/// LCD reset.
+pub const LCD_RST_GPIO: u8 = 21u8
+/// LCD backlight. Project bring-up policy keeps this at or below 50% duty
+/// (see LCD_BACKLIGHT_MAX_PERMILLE), even though the vendor reference API
+/// accepts a wider 0-100% range.
+pub const LCD_BL_GPIO: u8 = 22u8
+
+/// LCD panel width in pixels (ST7789, 172x320).
+pub const LCD_WIDTH: u16 = 172u16
+/// LCD panel height in pixels (ST7789, 172x320).
+pub const LCD_HEIGHT: u16 = 320u16
+
+/// Conservative PROJECT bring-up limit in per-mille (500 = 50%), not a claim
+/// about the panel's absolute hardware maximum. The vendor reference accepts
+/// 0-100%; this project deliberately caps its own backlight drive at 50%.
+pub const LCD_BACKLIGHT_MAX_PERMILLE: u16 = 500u16
+
+/// True when a backlight duty value (per-mille, 0-1000) is within this
+/// project's conservative 50% bring-up policy.
+pub fn backlight_per_mille_is_safe(value: u16) -> bool {
+    value <= LCD_BACKLIGHT_MAX_PERMILLE
+}
+
+/// Onboard WS2812B RGB LED data line. Requires precise (RMT-style) timing;
+/// it is NOT a plain GPIO output.
+pub const RGB_DATA_GPIO: u8 = 8u8
+
+/// TF-card SPI MISO. Broken out on U2 position 18 (IO5/GPIO5).
+pub const TF_MISO_GPIO: u8 = 5u8
+/// TF-card SPI MOSI. Shared with the LCD on GPIO6 (not on U2).
+pub const TF_MOSI_GPIO: u8 = 6u8
+/// TF-card SPI clock. Shared with the LCD on GPIO7 (not on U2).
+pub const TF_SCLK_GPIO: u8 = 7u8
+/// TF-card chip select. Broken out on U2 position 17 (IO4/GPIO4); separate
+/// from the LCD chip select on GPIO14.
+pub const TF_CS_GPIO: u8 = 4u8
+
+/// BOOT button / strapping pin, active low. Broken out on U2 position 1.
+pub const BOOT_BUTTON_GPIO: u8 = 9u8
+
+/// UART0 transmit. Broken out on U2 position 9 (TXD).
+pub const UART_TX_GPIO: u8 = 16u8
+/// UART0 receive. Broken out on U2 position 8 (RXD).
+pub const UART_RX_GPIO: u8 = 17u8
+
+/// Native USB D-. Broken out on U2 position 6 (USB_N).
+pub const USB_N_GPIO: u8 = 12u8
+/// Native USB D+. Broken out on U2 position 7 (USB_P).
+pub const USB_P_GPIO: u8 = 13u8
+
+/// True when the given GPIO number is used internally on the Waveshare
+/// ESP32-C6-LCD-1.47 board but is NOT broken out to the U2 header.
+/// Firmware should avoid these GPIOs for general-purpose use because they
+/// have board-level peripheral functions (LCD, RGB LED, shared SPI).
+///
+/// Note: GPIO4 (TF_CS), GPIO5 (TF_MISO), and GPIO9 (BOOT) also have
+/// board-level functions but ARE broken out to the U2 header (positions 17,
+/// 18, and 1), so they are not "internal" by this definition.
+pub fn is_board_internal_gpio(gpio: u8) -> bool {
+    gpio == LCD_MOSI_GPIO
+        || gpio == LCD_SCLK_GPIO
+        || gpio == RGB_DATA_GPIO
+        || gpio == LCD_CS_GPIO
+        || gpio == LCD_DC_GPIO
+        || gpio == LCD_RST_GPIO
+        || gpio == LCD_BL_GPIO
+}
+
+/// True when the given GPIO is shared between the LCD and the TF card on
+/// the same SPI bus (MOSI GPIO6 and SCLK GPIO7). The two devices have
+/// separate chip selects (LCD CS GPIO14, TF CS GPIO4), so exactly one device
+/// must be selected at a time.
+pub fn is_shared_lcd_tf_spi_gpio(gpio: u8) -> bool {
+    gpio == LCD_MOSI_GPIO || gpio == LCD_SCLK_GPIO
+}
+
+/// Validates a single pad-to-GPIO assignment against the board contract.
+/// Returns `.None` when the assignment is valid, or a diagnostic string
+/// describing the violation.
+///
+/// Rules enforced (single pad+GPIO pair only):
+/// 1. Digital pads must map to their verified GPIO; power pads must not map
+///    to any GPIO.
+/// 2. A GPIO broken out to a U2 pad must not also be board-internal (not on
+///    the U2 header).
+///
+/// Collection-wide uniqueness cannot be checked from a single pair; see
+/// `validate_contract()` for whole-contract validation.
+pub fn validate_mapping(pad: WavesharePad, gpio: Option<u8>) -> Option<str> {
+    let expected = pad.gpio()
+    if expected != gpio {
+        return .Some("pad ${pad.label()} mapping mismatch: expected ${expected}, got ${gpio}")
+    }
+    let .Some(g) = gpio else { return .None }
+    if is_board_internal_gpio(g) {
+        return .Some("pad ${pad.label()} maps to board-internal GPIO$g")
+    }
+    .None
+}
+
+/// Validates the entire built-in pad-to-GPIO contract as a collection.
+/// Returns `.None` when the contract is internally consistent, or a
+/// diagnostic string describing the first violation found.
+///
+/// Rules enforced (whole contract):
+/// 1. Every digital pad maps to its verified GPIO (via `validate_mapping`).
+/// 2. Power pads map to no GPIO (via `validate_mapping`).
+/// 3. No two digital pads share the same GPIO number.
+/// 4. Every digital pad's GPIO round-trips through `gpio_to_pad`.
+pub fn validate_contract() -> Option<str> {
+    let pads = all_pads()
+    for pad in pads {
+        let err = validate_mapping(pad, pad.gpio())
+        if err is .Some(_) { return err }
+    }
+    let digital = digital_pads()
+    for i in 0..digital.len() {
+        for j in i + 1u64..digital.len() {
+            if digital[i].gpio() == digital[j].gpio() {
+                return .Some("pads ${digital[i].label()} and ${digital[j].label()} share a GPIO")
+            }
+        }
+    }
+    for pad in digital {
+        let .Some(g) = pad.gpio() else {
+            return .Some("pad ${pad.label()} has no GPIO")
+        }
+        if gpio_to_pad(g) != .Some(pad) {
+            return .Some("pad ${pad.label()} GPIO$g does not round-trip")
+        }
+    }
+    .None
+}
+
+// --- Tests ---
+
+test "every digital pad maps to its verified GPIO" {
+    assert WavesharePad.Boot.gpio() == .Some(9u8)
+    assert WavesharePad.Io18.gpio() == .Some(18u8)
+    assert WavesharePad.Io19.gpio() == .Some(19u8)
+    assert WavesharePad.Io20.gpio() == .Some(20u8)
+    assert WavesharePad.Io23.gpio() == .Some(23u8)
+    assert WavesharePad.UsbN.gpio() == .Some(12u8)
+    assert WavesharePad.UsbP.gpio() == .Some(13u8)
+    assert WavesharePad.Rxd.gpio() == .Some(17u8)
+    assert WavesharePad.Txd.gpio() == .Some(16u8)
+    assert WavesharePad.Io0.gpio() == .Some(0u8)
+    assert WavesharePad.Io1.gpio() == .Some(1u8)
+    assert WavesharePad.Io2.gpio() == .Some(2u8)
+    assert WavesharePad.Io3.gpio() == .Some(3u8)
+    assert WavesharePad.Io4.gpio() == .Some(4u8)
+    assert WavesharePad.Io5.gpio() == .Some(5u8)
+}
+
+test "power pads have no GPIO" {
+    assert WavesharePad.Vcc5V.gpio() is .None
+    assert WavesharePad.Gnd.gpio() is .None
+    assert WavesharePad.V3V3.gpio() is .None
+    assert !WavesharePad.Vcc5V.is_digital()
+    assert !WavesharePad.Gnd.is_digital()
+    assert !WavesharePad.V3V3.is_digital()
+}
+
+test "pad position numbers are 1-18 in header order" {
+    assert WavesharePad.Boot.pin() == 1u8
+    assert WavesharePad.Io18.pin() == 2u8
+    assert WavesharePad.Io19.pin() == 3u8
+    assert WavesharePad.Io20.pin() == 4u8
+    assert WavesharePad.Io23.pin() == 5u8
+    assert WavesharePad.UsbN.pin() == 6u8
+    assert WavesharePad.UsbP.pin() == 7u8
+    assert WavesharePad.Rxd.pin() == 8u8
+    assert WavesharePad.Txd.pin() == 9u8
+    assert WavesharePad.Vcc5V.pin() == 10u8
+    assert WavesharePad.Gnd.pin() == 11u8
+    assert WavesharePad.V3V3.pin() == 12u8
+    assert WavesharePad.Io0.pin() == 13u8
+    assert WavesharePad.Io1.pin() == 14u8
+    assert WavesharePad.Io2.pin() == 15u8
+    assert WavesharePad.Io3.pin() == 16u8
+    assert WavesharePad.Io4.pin() == 17u8
+    assert WavesharePad.Io5.pin() == 18u8
+}
+
+test "reverse mapping gpio to pad" {
+    assert gpio_to_pad(9u8) == .Some(.Boot)
+    assert gpio_to_pad(18u8) == .Some(.Io18)
+    assert gpio_to_pad(19u8) == .Some(.Io19)
+    assert gpio_to_pad(20u8) == .Some(.Io20)
+    assert gpio_to_pad(23u8) == .Some(.Io23)
+    assert gpio_to_pad(12u8) == .Some(.UsbN)
+    assert gpio_to_pad(13u8) == .Some(.UsbP)
+    assert gpio_to_pad(17u8) == .Some(.Rxd)
+    assert gpio_to_pad(16u8) == .Some(.Txd)
+    assert gpio_to_pad(0u8) == .Some(.Io0)
+    assert gpio_to_pad(1u8) == .Some(.Io1)
+    assert gpio_to_pad(2u8) == .Some(.Io2)
+    assert gpio_to_pad(3u8) == .Some(.Io3)
+    assert gpio_to_pad(4u8) == .Some(.Io4)
+    assert gpio_to_pad(5u8) == .Some(.Io5)
+}
+
+test "reverse mapping rejects internal and unused GPIOs" {
+    // Board-internal GPIOs (LCD, RGB, shared SPI) are not on the U2 header.
+    assert gpio_to_pad(6u8) is .None
+    assert gpio_to_pad(7u8) is .None
+    assert gpio_to_pad(8u8) is .None
+    assert gpio_to_pad(14u8) is .None
+    assert gpio_to_pad(15u8) is .None
+    assert gpio_to_pad(21u8) is .None
+    assert gpio_to_pad(22u8) is .None
+    // Unused / out-of-range GPIOs.
+    assert gpio_to_pad(10u8) is .None
+    assert gpio_to_pad(11u8) is .None
+    assert gpio_to_pad(30u8) is .None
+    assert gpio_to_pad(255u8) is .None
+}
+
+test "pad-to-gpio and gpio-to-pad are mutual inverses on digital pads" {
+    for pad in digital_pads() {
+        let .Some(g) = pad.gpio() else { assert false }
+        assert gpio_to_pad(g) == .Some(pad)
+    }
+}
+
+test "no two digital pads share a GPIO" {
+    let pads = digital_pads()
+    for i in 0..pads.len() {
+        for j in i + 1u64..pads.len() {
+            assert pads[i].gpio() != pads[j].gpio()
+        }
+    }
+}
+
+test "all_pads returns 18 positions and digital_pads returns 15" {
+    assert all_pads().len() == 18u64
+    assert digital_pads().len() == 15u64
+}
+
+test "all_pads lists positions in physical order" {
+    let pads = all_pads()
+    for i in 0..pads.len() {
+        assert pads[i].pin() == (i + 1u64).to_u8()
+    }
+}
+
+test "pad ids and labels match the silkscreen" {
+    assert WavesharePad.Boot.id() == "boot"
+    assert WavesharePad.Boot.label() == "BOOT"
+    assert WavesharePad.UsbN.id() == "usb-n"
+    assert WavesharePad.UsbN.label() == "USB_N"
+    assert WavesharePad.UsbP.id() == "usb-p"
+    assert WavesharePad.UsbP.label() == "USB_P"
+    assert WavesharePad.Rxd.label() == "RXD"
+    assert WavesharePad.Txd.label() == "TXD"
+    assert WavesharePad.Vcc5V.id() == "vcc-5v"
+    assert WavesharePad.Vcc5V.label() == "VCC_5V"
+    assert WavesharePad.Gnd.id() == "gnd"
+    assert WavesharePad.Gnd.label() == "GND"
+    assert WavesharePad.V3V3.id() == "3v3"
+    assert WavesharePad.V3V3.label() == "3V3"
+    assert WavesharePad.Io0.id() == "io0"
+    assert WavesharePad.Io0.label() == "IO0"
+    assert WavesharePad.Io5.id() == "io5"
+    assert WavesharePad.Io5.label() == "IO5"
+    assert WavesharePad.Io18.label() == "IO18"
+    assert WavesharePad.Io23.label() == "IO23"
+}
+
+test "parse_pad accepts canonical ids and silkscreen labels" {
+    assert parse_pad("boot") == .Some(.Boot)
+    assert parse_pad("BOOT") == .Some(.Boot)
+    assert parse_pad("io18") == .Some(.Io18)
+    assert parse_pad("IO18") == .Some(.Io18)
+    assert parse_pad("usb-n") == .Some(.UsbN)
+    assert parse_pad("USB_N") == .Some(.UsbN)
+    assert parse_pad("usb-p") == .Some(.UsbP)
+    assert parse_pad("USB_P") == .Some(.UsbP)
+    assert parse_pad("rxd") == .Some(.Rxd)
+    assert parse_pad("RXD") == .Some(.Rxd)
+    assert parse_pad("txd") == .Some(.Txd)
+    assert parse_pad("TXD") == .Some(.Txd)
+    assert parse_pad("vcc-5v") == .Some(.Vcc5V)
+    assert parse_pad("VCC_5V") == .Some(.Vcc5V)
+    assert parse_pad("gnd") == .Some(.Gnd)
+    assert parse_pad("GND") == .Some(.Gnd)
+    assert parse_pad("3v3") == .Some(.V3V3)
+    assert parse_pad("3V3") == .Some(.V3V3)
+    assert parse_pad("io0") == .Some(.Io0)
+    assert parse_pad("IO0") == .Some(.Io0)
+    assert parse_pad("io4") == .Some(.Io4)
+    assert parse_pad("IO4") == .Some(.Io4)
+    assert parse_pad("io5") == .Some(.Io5)
+    assert parse_pad("IO5") == .Some(.Io5)
+}
+
+test "parse_pad rejects invalid and mixed-case spellings" {
+    assert parse_pad("Boot") is .None
+    assert parse_pad("Gnd") is .None
+    assert parse_pad("gND") is .None
+    assert parse_pad("Usb_N") is .None
+    assert parse_pad("usb_n") is .None
+    assert parse_pad("io6") is .None
+    assert parse_pad("IO6") is .None
+    assert parse_pad("io17") is .None
+    assert parse_pad("5v") is .None
+    assert parse_pad("vcc5v") is .None
+    assert parse_pad("gpio0") is .None
+    assert parse_pad("") is .None
+}
+
+test "internal peripheral GPIO constants match the verified mapping" {
+    assert LCD_MOSI_GPIO == 6u8
+    assert LCD_SCLK_GPIO == 7u8
+    assert LCD_CS_GPIO == 14u8
+    assert LCD_DC_GPIO == 15u8
+    assert LCD_RST_GPIO == 21u8
+    assert LCD_BL_GPIO == 22u8
+    assert RGB_DATA_GPIO == 8u8
+    assert TF_MISO_GPIO == 5u8
+    assert TF_MOSI_GPIO == 6u8
+    assert TF_SCLK_GPIO == 7u8
+    assert TF_CS_GPIO == 4u8
+    assert BOOT_BUTTON_GPIO == 9u8
+    assert UART_TX_GPIO == 16u8
+    assert UART_RX_GPIO == 17u8
+    assert USB_N_GPIO == 12u8
+    assert USB_P_GPIO == 13u8
+}
+
+test "LCD dimensions are 172x320" {
+    assert LCD_WIDTH == 172u16
+    assert LCD_HEIGHT == 320u16
+}
+
+test "backlight maximum is at most 50 percent (500 per-mille)" {
+    assert LCD_BACKLIGHT_MAX_PERMILLE <= 500u16
+    assert LCD_BACKLIGHT_MAX_PERMILLE == 500u16
+    assert backlight_per_mille_is_safe(0u16)
+    assert backlight_per_mille_is_safe(250u16)
+    assert backlight_per_mille_is_safe(500u16)
+    assert !backlight_per_mille_is_safe(501u16)
+    assert !backlight_per_mille_is_safe(1000u16)
+}
+
+test "LCD and TF share SPI bus pins but have separate chip selects" {
+    // MOSI and SCLK are shared between the LCD and the TF card.
+    assert TF_MOSI_GPIO == LCD_MOSI_GPIO
+    assert TF_SCLK_GPIO == LCD_SCLK_GPIO
+    assert is_shared_lcd_tf_spi_gpio(LCD_MOSI_GPIO)
+    assert is_shared_lcd_tf_spi_gpio(LCD_SCLK_GPIO)
+    assert is_shared_lcd_tf_spi_gpio(TF_MOSI_GPIO)
+    assert is_shared_lcd_tf_spi_gpio(TF_SCLK_GPIO)
+    // Chip selects are separate so exactly one device can be selected.
+    assert TF_CS_GPIO != LCD_CS_GPIO
+    assert TF_CS_GPIO == 4u8
+    assert LCD_CS_GPIO == 14u8
+    assert !is_shared_lcd_tf_spi_gpio(TF_CS_GPIO)
+    assert !is_shared_lcd_tf_spi_gpio(LCD_CS_GPIO)
+    // TF MISO (GPIO5) is TF-only; the LCD is write-only on this bus.
+    assert TF_MISO_GPIO == 5u8
+    assert !is_shared_lcd_tf_spi_gpio(TF_MISO_GPIO)
+    assert TF_MISO_GPIO != LCD_MOSI_GPIO
+    assert TF_MISO_GPIO != LCD_SCLK_GPIO
+}
+
+test "board-internal GPIOs are recognized and are not on the U2 header" {
+    assert is_board_internal_gpio(6u8)
+    assert is_board_internal_gpio(7u8)
+    assert is_board_internal_gpio(8u8)
+    assert is_board_internal_gpio(14u8)
+    assert is_board_internal_gpio(15u8)
+    assert is_board_internal_gpio(21u8)
+    assert is_board_internal_gpio(22u8)
+    // Every internal GPIO must have no U2 pad.
+    for g in [6u8, 7u8, 8u8, 14u8, 15u8, 21u8, 22u8] {
+        assert gpio_to_pad(g) is .None
+    }
+    // Header GPIOs with board-level functions are NOT internal.
+    assert !is_board_internal_gpio(4u8)
+    assert !is_board_internal_gpio(5u8)
+    assert !is_board_internal_gpio(9u8)
+    assert !is_board_internal_gpio(0u8)
+    assert !is_board_internal_gpio(16u8)
+    assert !is_board_internal_gpio(17u8)
+    assert !is_board_internal_gpio(23u8)
+}
+
+test "TF chip select and MISO pads are on the U2 header" {
+    // TF_CS is GPIO4 on U2 position 17 (IO4); TF_MISO is GPIO5 on position 18.
+    assert gpio_to_pad(TF_CS_GPIO) == .Some(.Io4)
+    assert gpio_to_pad(TF_MISO_GPIO) == .Some(.Io5)
+    assert WavesharePad.Io4.pin() == 17u8
+    assert WavesharePad.Io5.pin() == 18u8
+}
+
+test "BOOT, UART, and USB pads match their constants" {
+    assert gpio_to_pad(BOOT_BUTTON_GPIO) == .Some(.Boot)
+    assert gpio_to_pad(UART_TX_GPIO) == .Some(.Txd)
+    assert gpio_to_pad(UART_RX_GPIO) == .Some(.Rxd)
+    assert gpio_to_pad(USB_N_GPIO) == .Some(.UsbN)
+    assert gpio_to_pad(USB_P_GPIO) == .Some(.UsbP)
+}
+
+test "validate_mapping accepts correct assignments" {
+    for pad in digital_pads() {
+        assert validate_mapping(pad, pad.gpio()) is .None
+    }
+    assert validate_mapping(WavesharePad.Vcc5V, .None) is .None
+    assert validate_mapping(WavesharePad.Gnd, .None) is .None
+    assert validate_mapping(WavesharePad.V3V3, .None) is .None
+}
+
+test "validate_mapping rejects wrong GPIO for a pad" {
+    assert validate_mapping(WavesharePad.Boot, .Some(8u8)) is .Some(_)
+    assert validate_mapping(WavesharePad.Io0, .Some(1u8)) is .Some(_)
+    assert validate_mapping(WavesharePad.Txd, .Some(17u8)) is .Some(_)
+    assert validate_mapping(WavesharePad.Io5, .Some(6u8)) is .Some(_)
+}
+
+test "validate_mapping rejects GPIO on power pads" {
+    assert validate_mapping(WavesharePad.Vcc5V, .Some(0u8)) is .Some(_)
+    assert validate_mapping(WavesharePad.Gnd, .Some(1u8)) is .Some(_)
+    assert validate_mapping(WavesharePad.V3V3, .Some(2u8)) is .Some(_)
+}
+
+test "validate_mapping rejects missing GPIO on digital pads" {
+    assert validate_mapping(WavesharePad.Boot, .None) is .Some(_)
+    assert validate_mapping(WavesharePad.Io3, .None) is .Some(_)
+}
+
+test "validate_contract accepts the built-in contract" {
+    assert validate_contract() is .None
+}
