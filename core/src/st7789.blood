@@ -1,0 +1,564 @@
+namespace blood_esp32_core
+
+// Host-side ST7789 protocol decoder for controlled bit-banged firmware.
+// It consumes four-pin snapshots after emulator instructions, not target MMIO.
+// This is a protocol/pixel model only: it does not validate electrical timing,
+// initialization voltage settings, orientation, or physical panel behavior.
+
+@derive(Copy, Eq, Show)
+pub enum St7789Error {
+    PartialByteAtCsHigh,
+    DataCommandChangedMidByte,
+    TruncatedCommandData,
+    DataWithoutCommand,
+    UnexpectedCommandData,
+    InvalidWindow,
+    UnsupportedColorMode,
+    PixelWithoutWindow,
+    MemoryWriteOverflow,
+}
+
+@derive(Copy)
+pub struct St7789Config {
+    pub mosi_pin: u32,
+    pub sclk_pin: u32,
+    pub cs_pin: u32,
+    pub dc_pin: u32,
+    pub width: u16,
+    pub height: u16,
+    pub x_offset: u16,
+    pub y_offset: u16,
+}
+
+@derive(Copy, Show)
+pub struct DecodedByte {
+    pub is_data: bool,
+    pub value: u8,
+    /// Logical emulator instruction timestamp, not wall time.
+    pub instruction: u64,
+}
+
+/// Complete output-pin snapshots. Using snapshots rather than only the SCLK
+/// event avoids inventing intermediate electrical states for multi-pin writes.
+@derive(Copy)
+pub struct St7789Pins {
+    pub mosi: GpioPinState,
+    pub sclk: GpioPinState,
+    pub cs: GpioPinState,
+    pub dc: GpioPinState,
+}
+
+@derive(Copy, Show)
+pub struct St7789Snapshot {
+    pub display_on: bool,
+    pub pixels_written: u64,
+    pub protocol_error: Option<St7789Error>,
+    pub madctl: u8,
+    pub color_mode: u8,
+    pub window_valid: bool,
+    pub ramwr_saturated: bool,
+}
+
+@derive(Copy, Eq)
+priv enum St7789Command {
+    None,
+    Caset,
+    Raset,
+    Colmod,
+    Madctl,
+    Ramwr,
+    Other,
+}
+
+pub struct St7789 {
+    config: St7789Config,
+    previous_valid: bool,
+    previous_mosi: bool,
+    previous_sclk: bool,
+    previous_cs: bool,
+    previous_dc: bool,
+    bit_count: u8,
+    shift: u8,
+    byte_dc: bool,
+    last_command: St7789Command,
+    caset_remaining: u8,
+    raset_remaining: u8,
+    colmod_remaining: u8,
+    madctl_remaining: u8,
+    command_bytes: [u8; 4],
+    columns_valid: bool,
+    rows_valid: bool,
+    x_start: u16,
+    x_last: u16,
+    y_start: u16,
+    y_last: u16,
+    current_x: u16,
+    current_y: u16,
+    ramwr_active: bool,
+    ramwr_saturated: bool,
+    ramwr_high_valid: bool,
+    ramwr_high: u8,
+    display_on: bool,
+    madctl: u8,
+    color_mode: u8,
+    pixels_written: u64,
+    pixels: Map<u32, u16>,
+    protocol_error: Option<St7789Error>,
+}
+
+pub fn St7789.new(config: St7789Config) -> St7789 {
+    St7789 {
+        config,
+        previous_valid: false,
+        previous_mosi: false,
+        previous_sclk: false,
+        previous_cs: false,
+        previous_dc: false,
+        bit_count: 0u8,
+        shift: 0u8,
+        byte_dc: false,
+        last_command: .None,
+        caset_remaining: 0u8,
+        raset_remaining: 0u8,
+        colmod_remaining: 0u8,
+        madctl_remaining: 0u8,
+        command_bytes: [0u8, 0u8, 0u8, 0u8],
+        columns_valid: false,
+        rows_valid: false,
+        x_start: 0u16,
+        x_last: 0u16,
+        y_start: 0u16,
+        y_last: 0u16,
+        current_x: 0u16,
+        current_y: 0u16,
+        ramwr_active: false,
+        ramwr_saturated: false,
+        ramwr_high_valid: false,
+        ramwr_high: 0u8,
+        display_on: false,
+        madctl: 0u8,
+        color_mode: 0u8,
+        pixels_written: 0u64,
+        pixels: Map.new<u32, u16>(),
+        protocol_error: .None,
+    }
+}
+
+priv fn St7789.record_error(mut d: St7789, error: St7789Error) {
+    if d.protocol_error is .None {
+        d.protocol_error = .Some(error)
+    }
+}
+
+priv fn St7789.all_enabled(d: St7789, pins: St7789Pins) -> bool {
+    let _ = d
+    pins.mosi.output_enable && pins.sclk.output_enable && pins.cs.output_enable && pins.dc.output_enable
+}
+
+priv fn be16_at(bytes: [u8; 4], index: u64) -> u16 {
+    bytes[index].to_u16() << 8u16 | bytes[index + 1u64].to_u16()
+}
+
+priv fn St7789.window_valid(d: St7789) -> bool {
+    d.columns_valid && d.rows_valid
+}
+
+priv fn St7789.validate_window(mut d: St7789) -> bool {
+    let width: u32 = d.config.width.to_u32()
+    let height: u32 = d.config.height.to_u32()
+    let x_min: u32 = d.config.x_offset.to_u32()
+    let y_min: u32 = d.config.y_offset.to_u32()
+    let x_max: u32 = x_min + width
+    let y_max: u32 = y_min + height
+    let valid: bool = d.x_start <= d.x_last && d.y_start <= d.y_last
+        && d.x_start.to_u32() >= x_min && d.x_last.to_u32() < x_max
+        && d.y_start.to_u32() >= y_min && d.y_last.to_u32() < y_max
+    if !valid {
+        d.record_error(.InvalidWindow)
+        d.columns_valid = false
+        d.rows_valid = false
+    }
+    valid
+}
+
+priv fn St7789.finish_command_boundary(mut d: St7789) {
+    if d.caset_remaining != 0u8 || d.raset_remaining != 0u8
+        || d.colmod_remaining != 0u8 || d.madctl_remaining != 0u8
+        || d.ramwr_high_valid {
+        d.record_error(.TruncatedCommandData)
+    }
+}
+
+priv fn St7789.begin_command(mut d: St7789, value: u8) {
+    d.finish_command_boundary()
+    d.ramwr_active = false
+    d.ramwr_saturated = false
+    d.ramwr_high_valid = false
+    match value {
+        0x2au8 => {
+            d.last_command = .Caset
+            d.caset_remaining = 4u8
+            d.columns_valid = false
+        },
+        0x2bu8 => {
+            d.last_command = .Raset
+            d.raset_remaining = 4u8
+            d.rows_valid = false
+        },
+        0x3au8 => {
+            d.last_command = .Colmod
+            d.colmod_remaining = 1u8
+        },
+        0x36u8 => {
+            d.last_command = .Madctl
+            d.madctl_remaining = 1u8
+        },
+        0x2cu8 => {
+            d.last_command = .Ramwr
+            if !d.window_valid() || d.color_mode != 0x55u8 {
+                d.record_error(if d.color_mode != 0x55u8 { .UnsupportedColorMode } else { .PixelWithoutWindow })
+            } else {
+                d.current_x = d.x_start
+                d.current_y = d.y_start
+                d.ramwr_active = true
+            }
+        },
+        0x29u8 => {
+            d.last_command = .Other
+            d.display_on = true
+        },
+        0x28u8 => {
+            d.last_command = .Other
+            d.display_on = false
+        },
+        _ => d.last_command = .Other,
+    }
+}
+
+priv fn St7789.pixel_key(d: St7789, x: u16, y: u16) -> u32 {
+    let physical_x: u32 = x.to_u32() + d.config.x_offset.to_u32()
+    let physical_y: u32 = y.to_u32() + d.config.y_offset.to_u32()
+    (physical_y << 16u32) | physical_x
+}
+
+priv fn St7789.advance_pixel(mut d: St7789) {
+    if d.current_x < d.x_last {
+        d.current_x += 1u16
+    } else if d.current_y < d.y_last {
+        d.current_x = d.x_start
+        d.current_y += 1u16
+    } else {
+        d.ramwr_active = false
+        d.ramwr_saturated = true
+    }
+}
+
+priv fn St7789.pixel_byte(mut d: St7789, value: u8) {
+    if d.ramwr_saturated {
+        d.record_error(.MemoryWriteOverflow)
+        return
+    }
+    if !d.ramwr_active {
+        d.record_error(.PixelWithoutWindow)
+        return
+    }
+    if !d.ramwr_high_valid {
+        d.ramwr_high = value
+        d.ramwr_high_valid = true
+        return
+    }
+    let color: u16 = d.ramwr_high.to_u16() << 8u16 | value.to_u16()
+    let key: u32 = (d.current_y.to_u32() << 16u32) | d.current_x.to_u32()
+    d.pixels.insert(key, color)
+    d.pixels_written += 1u64
+    d.ramwr_high_valid = false
+    d.advance_pixel()
+}
+
+priv fn St7789.command_data(mut d: St7789, value: u8) {
+    match d.last_command {
+        .Caset => {
+            if d.caset_remaining == 0u8 {
+                d.record_error(.UnexpectedCommandData)
+                return
+            }
+            let index: u64 = 4u64 - d.caset_remaining.to_u64()
+            d.command_bytes[index] = value
+            d.caset_remaining -= 1u8
+            if d.caset_remaining == 0u8 {
+                d.x_start = be16_at(d.command_bytes, 0u64)
+                d.x_last = be16_at(d.command_bytes, 2u64)
+                d.columns_valid = true
+                let _ = d.validate_window()
+            }
+        },
+        .Raset => {
+            if d.raset_remaining == 0u8 {
+                d.record_error(.UnexpectedCommandData)
+                return
+            }
+            let index: u64 = 4u64 - d.raset_remaining.to_u64()
+            d.command_bytes[index] = value
+            d.raset_remaining -= 1u8
+            if d.raset_remaining == 0u8 {
+                d.y_start = be16_at(d.command_bytes, 0u64)
+                d.y_last = be16_at(d.command_bytes, 2u64)
+                d.rows_valid = true
+                let _ = d.validate_window()
+            }
+        },
+        .Colmod => {
+            if d.colmod_remaining == 0u8 {
+                d.record_error(.UnexpectedCommandData)
+                return
+            }
+            d.color_mode = value
+            d.colmod_remaining = 0u8
+            if value != 0x55u8 { d.record_error(.UnsupportedColorMode) }
+        },
+        .Madctl => {
+            if d.madctl_remaining == 0u8 {
+                d.record_error(.UnexpectedCommandData)
+                return
+            }
+            d.madctl = value
+            d.madctl_remaining = 0u8
+        },
+        .Ramwr => d.pixel_byte(value),
+        .None => d.record_error(.DataWithoutCommand),
+        .Other => {},
+    }
+}
+
+/// Observe one complete pin snapshot. Returns a decoded byte only on the
+/// rising SCLK edge that completes an eight-bit, MSB-first transfer while CS
+/// is enabled and low. The first snapshot initializes edge history.
+pub fn St7789.observe_pins(mut d: St7789, pins: St7789Pins, instruction: u64) -> Option<DecodedByte> {
+    let mosi: bool = pins.mosi.output_level
+    let sclk: bool = pins.sclk.output_level
+    let cs: bool = pins.cs.output_level
+    let dc: bool = pins.dc.output_level
+    if !d.previous_valid {
+        d.previous_valid = true
+        d.previous_mosi = mosi
+        d.previous_sclk = sclk
+        d.previous_cs = cs
+        d.previous_dc = dc
+        return .None
+    }
+    let sclk_rising: bool = sclk && !d.previous_sclk
+    let cs_rising: bool = cs && !d.previous_cs
+    let cs_falling: bool = !cs && d.previous_cs
+    d.previous_mosi = mosi
+    d.previous_sclk = sclk
+    d.previous_cs = cs
+    d.previous_dc = dc
+
+    if cs_rising && d.bit_count != 0u8 {
+        d.record_error(.PartialByteAtCsHigh)
+        d.bit_count = 0u8
+        d.shift = 0u8
+    }
+    if cs_falling {
+        d.bit_count = 0u8
+        d.shift = 0u8
+    }
+    if !sclk_rising || cs || !d.all_enabled(pins) { return .None }
+
+    if d.bit_count == 0u8 {
+        d.byte_dc = dc
+    } else if d.byte_dc != dc {
+        d.record_error(.DataCommandChangedMidByte)
+    }
+    d.shift = (d.shift << 1u8) | (if mosi { 1u8 } else { 0u8 })
+    d.bit_count += 1u8
+    if d.bit_count != 8u8 { return .None }
+
+    let decoded = DecodedByte { is_data: d.byte_dc, value: d.shift, instruction }
+    let value: u8 = decoded.value
+    d.bit_count = 0u8
+    d.shift = 0u8
+    if d.byte_dc {
+        d.command_data(value)
+    } else {
+        d.begin_command(value)
+    }
+    .Some(decoded)
+}
+
+pub fn St7789.snapshot(d: St7789) -> St7789Snapshot {
+    St7789Snapshot {
+        display_on: d.display_on,
+        pixels_written: d.pixels_written,
+        protocol_error: d.protocol_error,
+        madctl: d.madctl,
+        color_mode: d.color_mode,
+        window_valid: d.window_valid(),
+        ramwr_saturated: d.ramwr_saturated,
+    }
+}
+
+/// Read a visible-panel RGB565 pixel. Coordinates exclude the configured
+/// controller offset; `.None` means out of bounds or not written.
+pub fn St7789.pixel(d: St7789, x: u16, y: u16) -> Option<u16> {
+    if x >= d.config.width || y >= d.config.height { return .None }
+    let physical_x: u32 = x.to_u32() + d.config.x_offset.to_u32()
+    let physical_y: u32 = y.to_u32() + d.config.y_offset.to_u32()
+    let key: u32 = (physical_y << 16u32) | physical_x
+    d.pixels.lookup(key)
+}
+
+// --- Test fixtures ---
+
+priv fn test_config() -> St7789Config {
+    St7789Config {
+        mosi_pin: 6u32,
+        sclk_pin: 7u32,
+        cs_pin: 14u32,
+        dc_pin: 15u32,
+        width: 172u16,
+        height: 320u16,
+        x_offset: 34u16,
+        y_offset: 0u16,
+    }
+}
+
+priv fn test_pin(level: bool) -> GpioPinState {
+    GpioPinState {
+        output_level: level,
+        output_enable: true,
+        func_sel: 0x280u32,
+        input_level: false,
+    }
+}
+
+priv fn test_pins(mosi: bool, sclk: bool, cs: bool, dc: bool) -> St7789Pins {
+    St7789Pins {
+        mosi: test_pin(mosi),
+        sclk: test_pin(sclk),
+        cs: test_pin(cs),
+        dc: test_pin(dc),
+    }
+}
+
+/// Sends one byte with independent low/high snapshots and then deselects CS.
+/// Command/data and pixel pairs are deliberately allowed to cross CS high at
+/// byte boundaries, matching common controller transactions.
+priv fn test_send_byte(move d: St7789, move out: Vec<DecodedByte>, value: u8, is_data: bool) -> (St7789, Vec<DecodedByte>) {
+    let _ = d.observe_pins(test_pins(false, false, true, is_data), 0u64)
+    let bit: u8 = 0u8
+    while bit < 8u8 {
+        let shift: u32 = 7u32 - bit.to_u32()
+        let level: bool = value & (1u8 << shift.to_u8()) != 0u8
+        let _ = d.observe_pins(test_pins(level, false, false, is_data), 0u64)
+        let decoded = d.observe_pins(test_pins(level, true, false, is_data), 0u64)
+        if decoded is .Some(b) { out.push(b) }
+        bit += 1u8
+    }
+    let _ = d.observe_pins(test_pins(false, false, true, is_data), 0u64)
+    (d, out)
+}
+
+priv fn test_command(move d: St7789, move out: Vec<DecodedByte>, command: u8, data: [u8]) -> (St7789, Vec<DecodedByte>) {
+    let result = test_send_byte(move d, move out, command, false)
+    d = result.0
+    out = result.1
+    for value in data {
+        let result = test_send_byte(move d, move out, value, true)
+        d = result.0
+        out = result.1
+    }
+    (d, out)
+}
+
+test "st7789 decoder samples MSB first and tags command versus data" {
+    let d = St7789.new(test_config())
+    let bytes = Vec.new<DecodedByte>()
+    let (d, bytes) = test_send_byte(move d, move bytes, 0xa5u8, false)
+    let (d, bytes) = test_send_byte(move d, move bytes, 0x3cu8, true)
+    assert bytes.len() == 2u64
+    assert bytes[0].value == 0xa5u8 && !bytes[0].is_data
+    assert bytes[1].value == 0x3cu8 && bytes[1].is_data
+    assert d.snapshot().protocol_error is .None
+}
+
+test "st7789 decoder ignores clocks while CS is high" {
+    let d = St7789.new(test_config())
+    let _ = d.observe_pins(test_pins(false, false, true, false), 0u64)
+    let _ = d.observe_pins(test_pins(true, false, true, false), 1u64)
+    let decoded = d.observe_pins(test_pins(true, true, true, false), 2u64)
+    assert decoded is .None
+    assert d.snapshot().protocol_error is .None
+}
+
+test "st7789 decoder reconstructs RGB565 pixels and display state" {
+    let d = St7789.new(test_config())
+    let bytes = Vec.new<DecodedByte>()
+    let (d, bytes) = test_command(move d, move bytes, 0x3au8, [0x55u8])
+    let (d, bytes) = test_command(move d, move bytes, 0x2au8, [0u8, 34u8, 0u8, 35u8])
+    let (d, bytes) = test_command(move d, move bytes, 0x2bu8, [0u8, 0u8, 0u8, 0u8])
+    let (d, bytes) = test_command(move d, move bytes, 0x2cu8, [0xf8u8, 0x00u8, 0x07u8, 0xe0u8])
+    let (d, bytes) = test_command(move d, move bytes, 0x29u8, [])
+    let snapshot = d.snapshot()
+    assert snapshot.protocol_error is .None
+    assert snapshot.display_on
+    assert snapshot.window_valid
+    assert snapshot.pixels_written == 2u64
+    assert d.pixel(0u16, 0u16) == .Some(0xf800u16)
+    assert d.pixel(1u16, 0u16) == .Some(0x07e0u16)
+    assert d.pixel(2u16, 0u16) is .None
+    // 2 + 5 + 5 + 5 + 1 bytes across the five command transactions.
+    assert bytes.len() == 18u64
+}
+
+test "st7789 decoder rejects a partial byte at CS high" {
+    let d = St7789.new(test_config())
+    let _ = d.observe_pins(test_pins(false, false, true, false), 0u64)
+    let _ = d.observe_pins(test_pins(true, false, false, false), 1u64)
+    let _ = d.observe_pins(test_pins(true, true, false, false), 2u64)
+    let _ = d.observe_pins(test_pins(false, false, true, false), 3u64)
+    assert d.snapshot().protocol_error == .Some(.PartialByteAtCsHigh)
+}
+
+test "st7789 decoder rejects DC changes in the middle of a byte" {
+    let d = St7789.new(test_config())
+    let _ = d.observe_pins(test_pins(false, false, true, false), 0u64)
+    let _ = d.observe_pins(test_pins(true, false, false, false), 1u64)
+    let _ = d.observe_pins(test_pins(true, true, false, false), 2u64)
+    let _ = d.observe_pins(test_pins(false, false, false, true), 3u64)
+    let _ = d.observe_pins(test_pins(false, true, false, true), 4u64)
+    assert d.snapshot().protocol_error == .Some(.DataCommandChangedMidByte)
+}
+
+test "st7789 decoder rejects pixels without a valid RGB565 window" {
+    let d = St7789.new(test_config())
+    let bytes = Vec.new<DecodedByte>()
+    let (d, bytes) = test_command(move d, move bytes, 0x2cu8, [0xf8u8])
+    assert d.snapshot().protocol_error == .Some(.UnsupportedColorMode)
+    let d = St7789.new(test_config())
+    let bytes = Vec.new<DecodedByte>()
+    let (d, bytes) = test_command(move d, move bytes, 0x3au8, [0x55u8])
+    let (d, bytes) = test_command(move d, move bytes, 0x2cu8, [0xf8u8])
+    assert d.snapshot().protocol_error == .Some(.PixelWithoutWindow)
+}
+
+test "st7789 decoder rejects writes beyond the declared window" {
+    let d = St7789.new(test_config())
+    let bytes = Vec.new<DecodedByte>()
+    let (d, bytes) = test_command(move d, move bytes, 0x3au8, [0x55u8])
+    let (d, bytes) = test_command(move d, move bytes, 0x2au8, [0u8, 34u8, 0u8, 35u8])
+    let (d, bytes) = test_command(move d, move bytes, 0x2bu8, [0u8, 0u8, 0u8, 0u8])
+    let (d, bytes) = test_command(move d, move bytes, 0x2cu8, [0xf8u8, 0x00u8, 0x07u8, 0xe0u8, 0x00u8, 0x1fu8])
+    let snapshot = d.snapshot()
+    assert snapshot.protocol_error == .Some(.MemoryWriteOverflow)
+    assert snapshot.pixels_written == 2u64
+    assert snapshot.ramwr_saturated
+}
+
+test "st7789 decoder rejects truncated command data at the next command" {
+    let d = St7789.new(test_config())
+    let bytes = Vec.new<DecodedByte>()
+    let (d, bytes) = test_command(move d, move bytes, 0x2au8, [0u8, 34u8])
+    let (d, bytes) = test_command(move d, move bytes, 0x29u8, [])
+    assert d.snapshot().protocol_error == .Some(.TruncatedCommandData)
+}

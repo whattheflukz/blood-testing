@@ -1,5 +1,8 @@
 namespace blood_esp32_core
 
+/// Per-pin configuration register base (PIN(n), stride four bytes).
+pub const GPIO_PIN_CONFIG_BASE: u32 = 0x74u32
+
 /// A structured GPIO transition event for cooperative/animation consumers.
 /// Sequence numbers are monotonically increasing from 0 across the machine lifetime.
 @derive(Copy, Show)
@@ -40,6 +43,8 @@ pub struct Gpio {
     enable: u32,
     /// Per-pin output function select (indexed by pin number).
     func_out_sel: Map<u32, u32>,
+    /// Per-pin PAD_DRIVER/interrupt/sync configuration (PIN(n) registers).
+    pin_config: Map<u32, u32>,
     /// Diagnostic lines pending drain to stderr.
     diag: Vec<u8>,
     /// Structured transition events pending drain.
@@ -66,6 +71,7 @@ pub fn Gpio.new(pin_count: u32) -> Gpio {
         out: 0u32,
         enable: 0u32,
         func_out_sel: Map.new<u32, u32>(),
+        pin_config: Map.new<u32, u32>(),
         diag: Vec.new<u8>(),
         events: Vec.new<GpioEvent>(),
         event_seq: 0u64,
@@ -89,7 +95,14 @@ pub fn Gpio.read(g: Gpio, offset: u32) -> Option<u32> {
         GPIO_IN_OFFSET => .Some(g.input_level & g.input_valid & g.input_mask),
         GPIO_ENABLE_OFFSET => .Some(g.enable),
         _ => {
-            if offset >= GPIO_FUNC_OUT_SEL_BASE {
+            if offset >= GPIO_PIN_CONFIG_BASE && offset < GPIO_FUNC_OUT_SEL_BASE {
+                let pin: u32 = (offset - GPIO_PIN_CONFIG_BASE) >> 2u32
+                if pin < g.pin_count && (offset & 3u32) == 0u32 {
+                    .Some(g.pin_config.lookup(pin) ?? 0u32)
+                } else {
+                    .None
+                }
+            } else if offset >= GPIO_FUNC_OUT_SEL_BASE {
                 let pin: u32 = (offset - GPIO_FUNC_OUT_SEL_BASE) >> 2u32
                 if pin < g.pin_count && (offset & 3u32) == 0u32 {
                     .Some(g.func_out_sel.lookup(pin) ?? 0u32)
@@ -138,7 +151,15 @@ pub fn Gpio.write(mut g: Gpio, offset: u32, value: u32) -> bool {
             true
         }
         _ => {
-            if offset >= GPIO_FUNC_OUT_SEL_BASE {
+            if offset >= GPIO_PIN_CONFIG_BASE && offset < GPIO_FUNC_OUT_SEL_BASE {
+                let pin: u32 = (offset - GPIO_PIN_CONFIG_BASE) >> 2u32
+                if pin < g.pin_count && (offset & 3u32) == 0u32 {
+                    g.pin_config.insert(pin, value)
+                    true
+                } else {
+                    false
+                }
+            } else if offset >= GPIO_FUNC_OUT_SEL_BASE {
                 let pin: u32 = (offset - GPIO_FUNC_OUT_SEL_BASE) >> 2u32
                 if pin < g.pin_count && (offset & 3u32) == 0u32 {
                     g.func_out_sel.insert(pin, value)
@@ -225,6 +246,12 @@ pub fn Gpio.func_sel(g: Gpio, pin: u32) -> u32 {
     g.func_out_sel.lookup(pin) ?? 0u32
 }
 
+/// Per-pin PIN(n) configuration value, or zero for an invalid/unwritten pin.
+pub fn Gpio.pin_config_value(g: Gpio, pin: u32) -> u32 {
+    if pin >= g.pin_count { return 0u32 }
+    g.pin_config.lookup(pin) ?? 0u32
+}
+
 /// Returns a snapshot of `pin`'s current state. Invalid pins return an
 /// inert all-low/high-Z state rather than shifting by an invalid amount.
 pub fn Gpio.pin_state(g: Gpio, pin: u32) -> GpioPinState {
@@ -298,6 +325,23 @@ test "gpio func out sel" {
     assert g.func_sel(2u32) == 0x80u32
     assert g.read(offset) == .Some(0x80u32)
     assert g.func_sel(3u32) == 0u32
+}
+
+test "gpio per-pin configuration is readable and bounds checked" {
+    let g = Gpio.new(31u32)
+    let offset: u32 = GPIO_PIN_CONFIG_BASE + 6u32 * 4u32
+    assert g.read(offset) == .Some(0u32)
+    assert g.write(offset, 0x4u32)
+    assert g.read(offset) == .Some(0x4u32)
+    assert g.pin_config_value(6u32) == 0x4u32
+    assert g.write(offset, 0u32)
+    assert g.pin_config_value(6u32) == 0u32
+    // FUNC_IN_SEL and out-of-range PIN(n) offsets are not PIN(n) aliases.
+    assert g.read(0x154u32) is .None
+    assert !g.write(0x154u32, 0xffff_ffffu32)
+    assert g.read(GPIO_PIN_CONFIG_BASE + 31u32 * 4u32) is .None
+    assert !g.write(GPIO_PIN_CONFIG_BASE + 31u32 * 4u32, 1u32)
+    assert g.pin_config_value(31u32) == 0u32
 }
 
 test "gpio pin2 transition diagnostics" {

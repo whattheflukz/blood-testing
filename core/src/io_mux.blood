@@ -1,0 +1,71 @@
+namespace blood_esp32_core
+
+// Minimal ESP32-C6 IO_MUX GPIO(n) register model.
+// The C6 block has 31 per-pin registers at base + 4 + n*4 (n = 0..30).
+// Only storage and bounds are modeled here; pad electrical behavior and the
+// GPIO matrix are represented by the separate Gpio model.
+
+pub const C6_IO_MUX_BASE: u32 = 0x6009_0000u32
+pub const IO_MUX_GPIO_OFFSET_BASE: u32 = 0x04u32
+pub const IO_MUX_GPIO_PIN_COUNT: u32 = 31u32
+pub const IO_MUX_GPIO_RESET: u32 = 0x0800u32
+
+pub struct IoMux {
+    pins: Map<u32, u32>,
+}
+
+pub fn IoMux.new() -> IoMux {
+    IoMux { pins: Map.new<u32, u32>() }
+}
+
+/// Maps a register offset to a pin number, rejecting unaligned and unknown
+/// offsets (including PIN_CTRL at zero and registers beyond GPIO30).
+priv fn io_mux_pin_index(offset: u32) -> Option<u32> {
+    if offset < IO_MUX_GPIO_OFFSET_BASE || (offset & 3u32) != 0u32 { return .None }
+    let pin: u32 = (offset - IO_MUX_GPIO_OFFSET_BASE) >> 2u32
+    if pin >= IO_MUX_GPIO_PIN_COUNT { return .None }
+    .Some(pin)
+}
+
+pub fn IoMux.read(i: IoMux, offset: u32) -> Option<u32> {
+    let .Some(pin) = io_mux_pin_index(offset) else { return .None }
+    .Some(i.pins.lookup(pin) ?? IO_MUX_GPIO_RESET)
+}
+
+pub fn IoMux.write(mut i: IoMux, offset: u32, value: u32) -> bool {
+    let .Some(pin) = io_mux_pin_index(offset) else { return false }
+    i.pins.insert(pin, value)
+    true
+}
+
+/// Returns a pin's current value, or `.None` for an invalid pin number.
+pub fn IoMux.pin_value(i: IoMux, pin: u32) -> Option<u32> {
+    if pin >= IO_MUX_GPIO_PIN_COUNT { return .None }
+    .Some(i.pins.lookup(pin) ?? IO_MUX_GPIO_RESET)
+}
+
+test "io mux reset values and read modify write storage" {
+    let i = IoMux.new()
+    let offset: u32 = IO_MUX_GPIO_OFFSET_BASE + 6u32 * 4u32
+    assert i.read(offset) == .Some(IO_MUX_GPIO_RESET)
+    assert i.pin_value(6u32) == .Some(IO_MUX_GPIO_RESET)
+    let old: u32 = i.read(offset) ?? 0u32
+    assert i.write(offset, (old & ~(3u32 << 10u32)) | (1u32 << 12u32))
+    assert i.read(offset) == .Some(0x1000u32)
+    assert i.pin_value(6u32) == .Some(0x1000u32)
+    // Other pins retain their independent reset value.
+    assert i.pin_value(7u32) == .Some(IO_MUX_GPIO_RESET)
+}
+
+test "io mux rejects unknown unaligned and out-of-range registers" {
+    let i = IoMux.new()
+    assert i.read(0u32) is .None
+    assert !i.write(0u32, 0xffff_ffffu32)
+    assert i.read(0x06u32) is .None
+    assert !i.write(0x06u32, 0u32)
+    let beyond: u32 = IO_MUX_GPIO_OFFSET_BASE + IO_MUX_GPIO_PIN_COUNT * 4u32
+    assert i.read(beyond) is .None
+    assert !i.write(beyond, 0u32)
+    assert i.pin_value(IO_MUX_GPIO_PIN_COUNT) is .None
+    assert C6_IO_MUX_BASE + IO_MUX_GPIO_OFFSET_BASE + 22u32 * 4u32 == 0x6009_005cu32
+}
