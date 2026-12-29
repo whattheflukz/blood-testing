@@ -11,9 +11,10 @@ namespace blood_esp32_target.waveshare_board
 // see docs/WAVESHARE_ESP32C6_LCD147.md for source URLs and caveats).
 //
 // CAVEATS (honest status):
-// - Waveshare docs describe an FH4/4MB flash variant; the user's
-//   detected/confirmed hardware is FH8/8MB. The flash-size discrepancy is
-//   documented but not resolved by this contract.
+// - Waveshare docs describe an FH4/4MB flash variant. The user reports an
+//   FH8/8MB module, and prior pkg=1/flash_cap=2 evidence is consistent with
+//   esptool's FH8/8 MiB capability mapping. That is not independent physical
+//   flash-ID/SFDP proof; the discrepancy is not resolved by this contract.
 // - The physical header variant (base SKU 28563 versus the "-M" header SKU
 //   30381) is UNCONFIRMED.
 // - NO physical validation has been performed and NO firmware has been

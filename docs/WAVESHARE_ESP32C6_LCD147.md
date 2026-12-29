@@ -31,10 +31,12 @@ independent of — and does not modify — the XIAO ESP32-C6 contract in
   project's electrical safety review. The emulator verifies the color bytes
   and pixels, but visible physical illumination is not claimed.
 - **Flash-size documentation discrepancy:** Waveshare's docs describe an
-  **FH4/4MB** variant, while direct esptool detection and the user both
-  confirm this physical module is **FH8/8MB**. Treat FH8/8MB as the hardware
-  fact; the mismatch with the published board documentation remains
-  unresolved and must not be hidden.
+  **FH4/4MB** variant. The user reports an **FH8/8MB** module, and the prior
+  ROM capture's `pkg=1`/`flash_cap=2` values are consistent with esptool's
+  FH8/8 MiB capability mapping. This is capability evidence plus a user
+  assertion, **not independent physical flash-ID/SFDP proof**; the mismatch
+  with the published board documentation remains unresolved and must not be
+  hidden.
 - **Physical header variant unconfirmed:** base SKU **28563** versus the
   "-M" header SKU **30381** physical variant remains unconfirmed. The U2
   pinout below follows the official documentation; which physical header
@@ -264,6 +266,7 @@ backlight low, and panel reset low. These are emulator results only.
   register model to protect the shared bus; the card remains out of scope.
 - No hardware-ready watchdog/clock/LEDC initialization and no real write
   driver. The direct-boot path is emulator-validated only.
-- The FH4/4MB documentation versus confirmed FH8/8MB hardware discrepancy
-  remains unresolved; the physical header variant (SKU 28563 vs 30381) is
-  also unconfirmed.
+- The FH4/4MB documentation versus the user-reported FH8/8MB module and
+  capability-consistent `flash_cap=2` evidence remains unresolved without
+  physical flash-ID/SFDP detection; the physical header variant (SKU 28563
+  vs 30381) is also unconfirmed.
