@@ -58,12 +58,9 @@ pub fn wb_step(h: u64, budget: u64) -> i64 {
     n.to_i64()
 }
 
-/// Plain Blood implementation shared by the Wasm export and native tests.
-pub fn snapshot_json_handle(h: u64, cursor_x: i64, cursor_y: i64, mut out: [u8]) -> i64 {
-    let r = std.hot.try_with_box_mut<Sim, str>(h, { s =>
-        snapshot_to_json(s.snapshot(Point { x: cursor_x, y: cursor_y }))
-    })
-    let .Some(json) = r else { return -1 }
+/// Copies `json` into `out`. Returns bytes written, or the negated needed
+/// size when `out` is too small (call once with (0, 0) to size the buffer).
+priv fn write_json_out(json: str, mut out: [u8]) -> i64 {
     let bytes = std.bytes.of_str(json)
     let n = bytes.len()
     if out.len() < n {
@@ -75,6 +72,15 @@ pub fn snapshot_json_handle(h: u64, cursor_x: i64, cursor_y: i64, mut out: [u8])
     n.to_i64()
 }
 
+/// Plain Blood implementation shared by the Wasm export and native tests.
+pub fn snapshot_json_handle(h: u64, cursor_x: i64, cursor_y: i64, mut out: [u8]) -> i64 {
+    let r = std.hot.try_with_box_mut<Sim, str>(h, { s =>
+        snapshot_to_json(s.snapshot(Point { x: cursor_x, y: cursor_y }))
+    })
+    let .Some(json) = r else { return -1 }
+    write_json_out(json, mut out)
+}
+
 /// Writes the current render snapshot JSON into `out`. Returns bytes written,
 /// the negated needed size when `out` is too small, or -1 for a bad handle.
 @export("wb_snapshot_json")
@@ -82,11 +88,38 @@ pub fn wb_snapshot_json(h: u64, cursor_x: i64, cursor_y: i64, mut out: [u8]) -> 
     snapshot_json_handle(h, cursor_x, cursor_y, mut out)
 }
 
+/// Incremental delta snapshot (transport version 2, see transport.blood).
+/// `uart_offset` is the shell's acknowledged UART byte count, `gpio_after`
+/// its next expected GPIO event sequence, and `diag_rev` the last
+/// diagnostics revision it rendered. Returns bytes written, the negated
+/// needed size when `out` is too small (call once with (0, 0) to size the
+/// buffer), or -1 for a bad handle.
+@export("wb_snapshot_delta_json")
+pub fn wb_snapshot_delta_json(h: u64, cursor_x: i64, cursor_y: i64, uart_offset: u64, gpio_after: u64, diag_rev: u64, mut out: [u8]) -> i64 {
+    let r = std.hot.try_with_box_mut<Sim, str>(h, { s =>
+        std.json.encode(s.delta(Point { x: cursor_x, y: cursor_y }, uart_offset, gpio_after, diag_rev))
+    })
+    let .Some(json) = r else { return -1 }
+    write_json_out(json, mut out)
+}
+
 @export("wb_add_part")
 pub fn wb_add_part(h: u64, kind: [u8], x: i64, y: i64) -> i64 {
     let .Some(slug) = bytes_to_str(kind) else { return -2 }
     let .Some(k) = kind_from_slug(slug) else { return -2 }
     let r = std.hot.try_with_box_mut<Sim, u64>(h, { s => s.workbench.add_part(k, Point { x, y }) })
+    let .Some(id) = r else { return -1 }
+    id.to_i64()
+}
+
+/// Blood-owned catalog placement: the position policy (placement.blood) and
+/// Button selection live in Blood; the shell forwards the kind only.
+/// Returns the new part id, -2 for a malformed/unknown kind, -1 bad handle.
+@export("wb_place_part")
+pub fn wb_place_part(h: u64, kind: [u8]) -> i64 {
+    let .Some(slug) = bytes_to_str(kind) else { return -2 }
+    let .Some(k) = kind_from_slug(slug) else { return -2 }
+    let r = std.hot.try_with_box_mut<Sim, u64>(h, { s => s.place_part(k) })
     let .Some(id) = r else { return -1 }
     id.to_i64()
 }

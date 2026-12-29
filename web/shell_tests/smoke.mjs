@@ -63,4 +63,22 @@ assert.throws(() => pure.validateSnapshot({ ...c3, parts: [{ ...led, pressed: 'y
 assert.throws(() => pure.validateSnapshot({ ...c3, wires: [{ role: 'mains' }] }), /wire role/);
 assert.deepEqual(Array.from(c3.wires.map((w) => w.role)), ['signal', 'part', 'ground']);
 
+// Theme hosting helpers: three themes, Dark graphite default, distinct
+// canvas palettes, and strict theme-name validation.
+assert.equal(pure.DEFAULT_THEME, 'graphite');
+assert.deepEqual(Array.from(pure.THEMES), ['graphite', 'clean', 'modular']);
+assert.equal(pure.THEME_KEY, 'blood-workbench-theme');
+assert.ok(pure.isThemeName('graphite') && pure.isThemeName('clean') && pure.isThemeName('modular'));
+assert.ok(!pure.isThemeName('dark') && !pure.isThemeName('') && !pure.isThemeName(null));
+for (const name of pure.THEMES) {
+  const pal = pure.THEME_PALETTES[name];
+  assert.ok(pal, 'palette exists for ' + name);
+  for (const key of ['bgInner', 'bgOuter', 'grid', 'wireSignal', 'wirePart', 'pinHigh', 'pinLow', 'select', 'ledRgb']) {
+    assert.ok(typeof pal[key] === 'string' && pal[key].length > 0, name + ' palette has ' + key);
+  }
+}
+assert.notEqual(pure.THEME_PALETTES.graphite.bgOuter, pure.THEME_PALETTES.clean.bgOuter);
+assert.notEqual(pure.THEME_PALETTES.clean.bgOuter, pure.THEME_PALETTES.modular.bgOuter);
+assert.notEqual(pure.THEME_PALETTES.graphite.wireSignal, pure.THEME_PALETTES.modular.wireSignal);
+
 console.log('shell smoke test: all assertions passed');

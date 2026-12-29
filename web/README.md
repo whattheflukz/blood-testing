@@ -6,16 +6,24 @@ workbench and simulation logic is Blood (`src/*.blood`, package
 canvas drawing, pointer/file events, Wasm instantiation). See
 `docs/WEB_ARCHITECTURE.md` for the approved split.
 
-**Status: live Blood/Wasm workbench.** The shell runs the real
-`blood_esp32_core` machine compiled to WebAssembly (`public/workbench.wasm`):
-firmware ELFs load over HTTP or file picker, the machine steps cooperatively
-per animation frame, GPIO pin states drive the Blood circuit solver, and the
-canvas shows live LED brightness, UART output, run state, and GPIO events.
-Verified with 75 Blood web tests (281 across the workspace), fresh Wasm/mock
-artifact comparisons, the original 15 Wasm + 6 diagram Node groups, real-Wasm
-input matrices on both chips, shell smoke/boundary guards, 18 existing
-real-time Chrome checks, and 23 input Chrome checks. No
-CPU/GPIO/input-topology/circuit/diagram logic exists in JavaScript.
+**Status: live Blood/Wasm workbench with the foundation/UI milestone.**
+The shell runs the real `blood_esp32_core` machine compiled to WebAssembly
+(`public/workbench.wasm`): firmware ELFs load over HTTP or file picker, the
+machine steps cooperatively per animation frame, GPIO pin states drive the
+Blood circuit solver, and the canvas shows live LED brightness, UART output,
+run state, and GPIO events. The foundation milestone adds typed device
+descriptors with per-device property snapshots, Blood-owned new-part
+placement, a versioned incremental snapshot transport (protocol 2) for UART
+and GPIO history, truthful snapshot-derived status labels, and three
+toggleable themes (Dark graphite default, Clean hardware lab, Bright
+modular) with an accessible selector and responsive layouts; the only
+persisted host preference is the theme choice. Verified with 86 Blood web
+tests (292 across the workspace), fresh Wasm/mock artifact comparisons, the
+original 15 Wasm + 6 diagram Node groups, real-Wasm input matrices on both
+chips, the foundation Node/Chrome gates, shell smoke/boundary guards, 18
+existing real-time Chrome checks, and 23 input Chrome checks. No
+CPU/GPIO/input-topology/circuit/diagram/placement logic exists in
+JavaScript.
 
 ## Layout
 
@@ -26,8 +34,12 @@ web/
     geometry.blood         Point/Rect, distance and hit-radius helpers
     board.blood            Chip, BoardPin, PinDrive, register->drive mapping,
                            board layout and pin pad positions
-    parts.blood            PartKind/Terminal/TerminalRef, Part, catalog,
+    parts.blood            PartKind/Terminal/TerminalRef, Part, typed
+                           DeviceDescriptor/PropertyDef schema, catalog,
                            terminal geometry, hit-testing, ref<->string
+    placement.blood        Blood-owned new-part cascade placement policy
+    transport.blood        Protocol-2 incremental transport: Rev53
+                           fingerprints, UART/GPIO delta filters, SnapshotDelta
     workbench.blood        Workbench state: add/move/remove parts, wire
                            validation, pending-wire flow, LED/input examples
     circuit.blood          Series-circuit evaluator + diagnostics (Button-free)
@@ -46,10 +58,16 @@ web/
     diagram_tests.blood    diagram subset: fixture import, byte-stable round
                            trips, color preservation, negative matrix
     input_tests.blood      button topology/isolation, real-ELF input, Wasm API
+    foundation_tests.blood descriptors/properties, placement policy, scene
+                           rev, UART/GPIO/diagnostics delta transport, truthful
+                           circuit status, real-ELF incremental stepping
   public/
-    index.html             Wokwi-inspired Blood code editor + simulation/console split
-    style.css              dark responsive editor, devkit, controls, and console theme
-    app.js                 canvas rendering only; forwards events to wb_* exports
+    index.html             Blood code editor + simulation/console split,
+                           accessible theme selector, truthful status labels
+    style.css              three responsive themes (Dark graphite default,
+                           Clean hardware lab, Bright modular) via [data-theme]
+    app.js                 canvas rendering + delta transport client only;
+                           forwards events to wb_* exports; theme persistence
     workbench.wasm         BUILT artifact (wasm32-unknown-unknown cdylib)
     mock_snapshot.js       GENERATED phase-1 mock (fallback only, labeled)
   shell_tests/
@@ -58,8 +76,12 @@ web/
     diagram_verify.mjs     node Wasm verification of diagram import/export
     input_verify.mjs       real Wasm button/serial/reset/FIFO verification
     boundary_verify.mjs    static Blood/JS boundary regression guard
+    foundation_verify.mjs  node: real-Wasm delta transport, placement export,
+                           static theme/truthful-label guarantees
     browser_verify.mjs     real-time Chrome DevTools UI verification
     input_browser_verify.mjs real pointer/keyboard/serial Chrome verification
+    foundation_browser_verify.mjs Chrome: themes, persistence, responsive
+                           layout, truthful labels, live delta transport
     fixtures/
       diagram_blinky.json  real-format acceptance fixture (4-element conns)
 ```
@@ -238,7 +260,7 @@ need for one frame:
 | `chip` | `"esp32-c3"` / `"esp32-c6"` |
 | `board` | `{label,x,y,w,h}` board outline in canvas pixels |
 | `pins[]` | `{id,ref,label,x,y,drive,input_level}`; `drive` is `high`/`low`/`highz`/`gnd`; `input_level` is boolean only for managed inputs, otherwise null |
-| `parts[]` | `{id,kind,label,x,y,w,h,ohms,brightness,pressed,terminals[]}`; kind is `led`/`resistor`/`button`, brightness is per-mille 0..1000, and pressed is transient Button state |
+| `parts[]` | `{id,kind,label,x,y,w,h,ohms,brightness,pressed,properties[],terminals[]}`; kind is `led`/`resistor`/`button`, brightness is per-mille 0..1000, pressed is transient Button state, and `properties[]` is the typed per-device state from the kind's descriptor schema (`{key,kind,label,value,text}`) |
 | `parts[].terminals[]` | `{part_id,terminal,ref,x,y}`; `terminal` is `anode`/`cathode`/`a`/`b` |
 | `wires[]` | `{id,x1,y1,x2,y2,role}` endpoint pixels; `role` is `signal`/`part`/`ground` for cable rendering |
 | `selected_part` | part id, 0 = none |
@@ -247,8 +269,16 @@ need for one frame:
 | `run` | `{status,running,pc,instructions,failure}`; status `idle`/`running`/`paused`/`failed`/`halted (exit N)`; failure is null or `{kind,pc,cause,detail}` latched until successful reload |
 | `uart` | lossy UTF-8 console text accumulated since load/reset |
 | `uart_bytes` | exact accumulated UART bytes, including NUL and invalid UTF-8 |
+| `uart_seq` | total accumulated UART bytes; the incremental transport offset mark |
 | `diagnostics[]` | human-readable circuit + simulator/diagram diagnostic strings |
+| `diag_rev` | diagnostics fingerprint for change-driven incremental transport |
+| `circuit` | `{summary,issue_count,model}` truthful modeled-subset status (never a general electrical OK) |
+| `uart_baud` | configured baud rate, or null when the core UART model configures none (the shell labels it `baud unmodeled`, never guesses) |
 | `gpio_events[]` | recent `{seq,pin,high}` transitions drained from the core |
+| `gpio_seq` | next expected GPIO event sequence (0 when none retained) |
+| `transport` | snapshot transport protocol version (2) |
+| `epoch` | firmware epoch; increments on every successful load/reset |
+| `scene_rev` | scene fingerprint; changes only when chip/parts/wiring change |
 
 Boundary conventions: enum-ish values are plain strings (JS never sees Blood
 enum encodings); positions are integer pixels; brightness is per-mille u64;
@@ -259,6 +289,74 @@ payloads and parsed in Blood with `parse_terminal_ref`.
 The shell applies a gamma-like perceptual mapping only when drawing the LED and
 its halo. This makes the real 295/1000 example brightness clearly visible; it
 does not alter the snapshot value or the electrical calculation.
+
+## Device descriptors and placement policy (Blood)
+
+Every placeable kind has a typed `DeviceDescriptor` (`src/parts.blood`): name,
+description, a **variable-length** terminal list, explicit series-solver
+eligibility (`edge_terminals`, None for the input-only Button), and a
+`PropertyDef` schema. `terminals_for` returns the descriptor's `Vec<Terminal>`
+so future N-terminal devices are representable; the circuit solver includes a
+part only when its descriptor declares `edge_terminals`, never by assuming
+exactly two terminals. The parts catalog is derived from the descriptors, and
+each `PartSnapshot` carries typed per-device `properties[]` state (resistor
+`ohms`; LED `forward_mv`/`rated_current_ua`/`brightness_per_mille`; Button
+`pressed`).
+
+New-part placement is Blood-owned (`src/placement.blood`): a three-column
+cascade grid right of the board, clamped to the canvas. The shell forwards
+catalog clicks to `wb_place_part(handle, kind)` and never computes
+coordinates; Blood also selects a freshly placed Button (keyboard press needs
+a selection). The placement counter is session-scoped Sim state, matching the
+previous shell behavior.
+
+## Incremental snapshot transport (protocol 2, `src/transport.blood`)
+
+Per-frame payloads are split into two Blood-produced documents:
+
+- **Full snapshot** (`wb_snapshot_json`): scene geometry, catalog, wiring, and
+  the high-water marks `uart_seq`, `gpio_seq`, `diag_rev`, `scene_rev`,
+  `epoch`. Existing consumers (node Wasm/diagram/input gates, test
+  instrumentation) keep using it unchanged.
+- **Delta snapshot** (`wb_snapshot_delta_json(h, cx, cy, uart_offset,
+  gpio_after, diag_rev, out)`): volatile pin/part state plus **only** the
+  UART bytes, GPIO events, and diagnostics appended since the shell's
+  acknowledged marks. Unchanged history is never resent.
+
+The shell fetches a full snapshot only on boot, session replacement, or when
+a delta reports a changed `epoch` (firmware load/reset restart sequences),
+changed `scene_rev` (scene mutation), or `gpio_truncated` (retained history
+no longer covers the acknowledged mark). UART deltas append an exact suffix
+of Blood's full lossy text; when a multi-byte UTF-8 sequence straddles the
+acknowledged offset (unstable lossy prefix) or the offset is ahead of the
+buffer, Blood sends `uart_reset` with the full text so the shell can never
+diverge from Blood's rendering. Diagnostics ride along only when their
+fingerprint changed (`diagnostics: null` means "unchanged"). All marks stay
+below 2^53 so they round-trip exactly through JSON numbers and BigInt wasm
+parameters.
+
+## Themes (host shell)
+
+Three toggleable themes via the accessible `#theme-select` selector (wrapping
+label + aria-label, focus-visible outlines, visible at all widths):
+
+- **Dark graphite** (default): charcoal panels, restrained teal/amber
+  accents, minimal glow, high contrast.
+- **Clean hardware lab**: off-white background, white cards, navy text, teal
+  accent, subtle grid, generous spacing.
+- **Bright modular**: light gray workspace, compact device tiles, controlled
+  signal (blue) / device (amber) colors.
+
+DOM colors live in `style.css` under `[data-theme]` custom properties; canvas
+colors live in the shell's `THEME_PALETTES` rendering data. The static
+`<html data-theme="graphite">` default prevents a first-paint flash. The only
+localStorage key the shell persists is `blood-workbench-theme` (the theme
+choice); circuit and simulation state always live in Blood. Layouts are
+responsive: side-by-side editor/simulation above 850px, stacked below, with
+the theme selector always visible. The simulation toolbar (`#toolstrip`) wraps
+into grouped rows (`flex-wrap` + `flex-shrink: 0`) instead of scrolling
+horizontally, so every control — including Export diagram — stays fully
+visible at the default 1440px layout and in the narrow stacked layout.
 
 ## JS boundary (implemented)
 
@@ -285,7 +383,9 @@ does not alter the snapshot value or the electrical calculation.
 | `wb_load_firmware(h, bytes) -> i32` | load ELF + reset (0 ok, 2 failed, -1 bad handle) |
 | `wb_step(h, budget) -> i64` | execute up to `budget` instructions |
 | `wb_snapshot_json(h, cx, cy, out) -> i64` | render snapshot JSON (see above) |
-| `wb_add_part(h, kind, x, y) -> i64` | add part, returns id (-2 bad kind) |
+| `wb_snapshot_delta_json(h, cx, cy, uart_offset, gpio_after, diag_rev, out) -> i64` | incremental delta snapshot, protocol 2 (same buffer protocol; marks below 2^53) |
+| `wb_add_part(h, kind, x, y) -> i64` | add part at explicit coordinates, returns id (-2 bad kind) |
+| `wb_place_part(h, kind) -> i64` | Blood-owned catalog placement: cascade position policy + Button selection in Blood (-2 bad kind, -1 bad handle) |
 | `wb_move_part / wb_remove_part / wb_set_resistance(h, id, ...) -> i32` | part ops (1 ok, 0 not found/wrong kind/out-of-range resistance) |
 | `wb_select(h, id) -> i32` | select part (0 clears) |
 | `wb_begin_wire(h, ref) -> i32` / `wb_complete_wire(h, ref) -> i64` / `wb_cancel_wire(h) -> i32` | wiring (-2 bad ref, -3 validation) |
@@ -317,8 +417,8 @@ BigInt when its high bit is set. Compare it only with `0n`; never require
 ```sh
 cd web
 blood check                                                   # type/borrow check
-BLOOD_NO_VERDICT_CACHE=1 blood test --release blood_esp32_web # 75 web tests
-BLOOD_NO_VERDICT_CACHE=1 blood test --release                 # whole workspace (281)
+BLOOD_NO_VERDICT_CACHE=1 blood test --release blood_esp32_web # 86 web tests
+BLOOD_NO_VERDICT_CACHE=1 blood test --release                 # whole workspace (292)
 
 # refresh generated Wasm/mock artifacts after Blood changes, then verify that
 # both match a fresh build/codegen byte-for-byte:
@@ -329,6 +429,7 @@ env -u LD_LIBRARY_PATH node shell_tests/artifact_verify.mjs
 env -u LD_LIBRARY_PATH node shell_tests/wasm_verify.mjs
 env -u LD_LIBRARY_PATH node shell_tests/diagram_verify.mjs
 env -u LD_LIBRARY_PATH node shell_tests/input_verify.mjs
+env -u LD_LIBRARY_PATH node shell_tests/foundation_verify.mjs
 env -u LD_LIBRARY_PATH node shell_tests/smoke.mjs
 env -u LD_LIBRARY_PATH node shell_tests/boundary_verify.mjs
 env -u LD_LIBRARY_PATH node --check public/app.js
@@ -341,6 +442,7 @@ cd .. && python3 -m http.server 8000 --bind 127.0.0.1
 cd web
 env -u LD_LIBRARY_PATH node shell_tests/browser_verify.mjs
 env -u LD_LIBRARY_PATH node shell_tests/input_browser_verify.mjs
+env -u LD_LIBRARY_PATH node shell_tests/foundation_browser_verify.mjs
 ```
 
 (`env -u LD_LIBRARY_PATH` works around the Vibe desktop environment injecting
@@ -378,12 +480,15 @@ canvas is labeled as layout-only.
 ## Verification summary (executed, not inferred)
 
 - `blood check --all-errors`: ok at the workspace root.
-  `BLOOD_NO_VERDICT_CACHE=1 blood test --release`: **281/281 workspace tests** —
-  40 builder, 8 target, 158 core, and 75 web. This includes real C3/C6 O0/O1
+  `BLOOD_NO_VERDICT_CACHE=1 blood test --release`: **292/292 workspace tests** —
+  40 builder, 8 target, 158 core, and 86 web. This includes real C3/C6 O0/O1
   Phase 2 and Phase 3 firmware matrices, binary RX echo, active-low Button/LED
   behavior with output-enable/routing checks, illegal-instruction entry/MRET
   resume with a non-leaf register canary, malformed topologies, FIFO overflow,
-  reset/release, diagram rejection, and shipped-ELF freshness comparisons.
+  reset/release, diagram rejection, shipped-ELF freshness comparisons, and the
+  foundation milestone tests (descriptors/properties, placement policy, scene
+  revisions, UART/GPIO/diagnostics delta transport incl. split-UTF-8 reset,
+  truthful circuit status, real-ELF incremental stepping).
 - Native emulator with both refreshed default ELFs at `--max-instructions
   400000`: each chip printed its exact greeting and `LED ON/OFF/ON`, then
   stopped at the intentional limit for the infinite demo. Each refreshed trap
@@ -403,9 +508,16 @@ canvas is labeled as layout-only.
   paused Button input, firmware-driven LED 0 → 295 → 0, no local serial echo,
   echo after execution, exact binary `uart_bytes` with lossy text, independent
   source ownership through failed loads, reset/release, explicit diagram
-  rejection, and FIFO diagnostics. `smoke.mjs` and `boundary_verify.mjs` also
-  passed; the boundary guard rejects direct GPIO injection, solver constants,
-  and JS writes to electrical snapshot fields.
+  rejection, and FIFO diagnostics. `node shell_tests/foundation_verify.mjs`
+  passed for the Blood placement export (policy positions, Button selection,
+  bad kind/handle), full-snapshot transport marks and truthful status fields,
+  delta no-resend after acknowledgement, suffix-only UART/GPIO delivery,
+  epoch reset across reloads, split-UTF-8 reset with real firmware echo, and
+  the static theme/truthful-label guarantees. `smoke.mjs` and
+  `boundary_verify.mjs` also passed; the boundary guard rejects direct GPIO
+  injection, solver constants, placement math/counters in the shell, JS writes
+  to electrical snapshot fields, and any localStorage key other than the
+  theme choice.
 - `node shell_tests/browser_verify.mjs`: **18/18 existing real-time headless
   Chrome checks** passed, including auto-running blinky, lit/dark canvas pixels,
   pause/resume, and diagram import/export. `input_browser_verify.mjs`: **23/23
@@ -416,8 +528,15 @@ canvas is labeled as layout-only.
   HTTP/ELF input-demo failures with the old firmware still advancing, rejection
   of out-of-order firmware/diagram/session completions, stale file-input cleanup,
   immediate UART DOM clearing, no download on Button export rejection, and no
-  browser runtime exceptions. Independent read-only re-review found no remaining
-  blocking/major issue and confirmed its final low cleanup finding resolved.
+  browser runtime exceptions. `foundation_browser_verify.mjs`: **14/14
+  foundation checks** passed — Dark graphite default on a fresh profile,
+  theme switching with theme-only localStorage persistence across reload,
+  truthful baud/circuit labels, responsive side-by-side/stacked layouts with
+  the selector always visible, wide toolstrip wrapping with no horizontal
+  overflow and every control (incl. Export diagram) fully inside the strip
+  and viewport, no page-level horizontal overflow in the narrow layout, live
+  delta transport keeping the UART DOM exactly equal to Blood's full text,
+  Blood-policy catalog placement, and exception-free canvas theme switches.
 - LLVM inspection of all six refreshed default/input/trap ELFs found no
   undefined symbols. Default/input images contain no deliberate illegal word or
   `mret`; each trap image contains exactly one deliberate illegal word, one

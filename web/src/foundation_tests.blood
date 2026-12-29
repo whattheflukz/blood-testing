@@ -1,0 +1,374 @@
+namespace blood_esp32_web
+
+// Foundation milestone tests: typed device descriptors/properties,
+// variable-terminal readiness, Blood-owned placement policy, versioned
+// incremental snapshot transport, and truthful status summaries.
+
+priv fn foundation_idle_run() -> RunStateSnapshot {
+    RunStateSnapshot {
+        status: "idle",
+        running: false,
+        pc: 0u64,
+        instructions: 0u64,
+        failure: .None,
+    }
+}
+
+priv fn foundation_snap_drive_high(pin: u8) -> Map<u8, PinDrive> {
+    let d: Map<u8, PinDrive> = Map.new<u8, PinDrive>()
+    d.insert(pin, PinDrive.High)
+    d
+}
+
+priv fn foundation_load_elf(chip_dir: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rel = "../build/${chip_dir}/firmware.elf"
+    if std.sys.Fs.exists(rel)? {
+        return std.sys.Fs.read(rel)?
+    }
+    std.sys.Fs.read("build/${chip_dir}/firmware.elf")?
+}
+
+priv fn foundation_step_until_uart_grows(mut sim: Sim, wanted: u64, max_chunks: u64) -> bool {
+    for _ in 0..max_chunks {
+        let _ = sim.step_budget(100u64)
+        if sim.uart.len() >= wanted { return true }
+        if sim.halted { return false }
+    }
+    false
+}
+
+test "device descriptors drive catalog terminals and properties" {
+    let defs = device_descriptors()
+    assert defs.len() == 3u64
+    assert defs[0].kind is .Led
+    assert defs[1].kind is .Resistor
+    assert defs[2].kind is .Button
+    // Variable-terminal readiness: terminal lists come from descriptors as
+    // Vecs, and solver eligibility is an explicit descriptor property.
+    let led = device_descriptor(PartKind.Led)
+    assert led.terminals.len() == 2u64
+    assert led.terminals[0] == Terminal.Anode && led.terminals[1] == Terminal.Cathode
+    if led.edge_terminals is .Some(pair) {
+        let (a, b) = pair
+        assert a == Terminal.Anode && b == Terminal.Cathode
+    } else {
+        assert false
+    }
+    assert led.properties.len() == 3u64
+    assert led.properties[0].key == "forward_mv"
+    assert led.properties[0].default == DEFAULT_LED_FORWARD_MV
+    assert led.properties[1].key == "rated_current_ua"
+    assert led.properties[2].key == "brightness_per_mille"
+    let resistor = device_descriptor(PartKind.Resistor)
+    if resistor.edge_terminals is .Some(pair) {
+        let (a, b) = pair
+        assert a == Terminal.A && b == Terminal.B
+    } else {
+        assert false
+    }
+    assert resistor.properties.len() == 1u64
+    assert resistor.properties[0].key == "ohms"
+    assert resistor.properties[0].default == DEFAULT_RESISTOR_OHMS
+    assert resistor.properties[0].min == MIN_RESISTOR_OHMS
+    assert resistor.properties[0].max == MAX_RESISTOR_OHMS
+    let button = device_descriptor(PartKind.Button)
+    assert button.edge_terminals is .None
+    assert button.properties.len() == 1u64
+    assert button.properties[0].key == "pressed"
+    // terminals_for is descriptor-driven and variable-length.
+    let ts = terminals_for(PartKind.Button)
+    assert ts.len() == 2u64
+    assert ts[0] == Terminal.A && ts[1] == Terminal.B
+    assert edge_terminals(PartKind.Button) is .None
+    assert is_valid_terminal(PartKind.Led, Terminal.Anode)
+    assert !is_valid_terminal(PartKind.Led, Terminal.A)
+    // The catalog is derived from the descriptors (no drift).
+    let catalog = part_catalog()
+    assert catalog.len() == 3u64
+    for i in 0..catalog.len() {
+        assert catalog[i].kind == defs[i].kind
+        assert catalog[i].name == defs[i].name
+        assert catalog[i].description == defs[i].description
+    }
+    assert property_kind_slug(PropertyKind.Ohms) == "ohms"
+    assert property_kind_slug(PropertyKind.Pressed) == "pressed"
+}
+
+test "part snapshot carries typed per-device properties" {
+    let w = Workbench.new(Chip.C3)
+    let ex = w.load_input_example()?
+    let snap = build_snapshot(w, foundation_snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 0, y: 0 }, foundation_idle_run(), Vec.new<u8>(), false)
+    assert snap.parts.len() == 3u64
+    let resistor = snap.parts[0]
+    assert resistor.kind == "resistor"
+    assert resistor.properties.len() == 1u64
+    assert resistor.properties[0].key == "ohms"
+    assert resistor.properties[0].kind == "ohms"
+    assert resistor.properties[0].value == 220u64
+    let led = snap.parts[1]
+    assert led.id == ex.led_id
+    assert led.properties.len() == 3u64
+    assert led.properties[0].key == "forward_mv"
+    assert led.properties[0].value == 2000u64
+    assert led.properties[1].key == "rated_current_ua"
+    assert led.properties[1].value == LED_RATED_CURRENT_UA
+    assert led.properties[2].key == "brightness_per_mille"
+    assert led.properties[2].value == 295u64
+    let button = snap.parts[2]
+    assert button.id == ex.button_id
+    assert button.properties.len() == 1u64
+    assert button.properties[0].key == "pressed"
+    assert button.properties[0].value == 0u64
+    assert button.properties[0].text == "released"
+    // Pressing updates the typed per-device state.
+    let _ = w.set_button_pressed(ex.button_id, true)
+    let pressed = build_snapshot(w, foundation_snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 0, y: 0 }, foundation_idle_run(), Vec.new<u8>(), false)
+    assert pressed.parts[2].properties[0].value == 1u64
+    assert pressed.parts[2].properties[0].text == "pressed"
+}
+
+test "solver eligibility comes from descriptors not terminal count assumptions" {
+    // A Button wired GPIO -> button -> GND is not a solver edge: no short
+    // circuit and no current even with the pin driven high.
+    let w = Workbench.new(Chip.C3)
+    let button_id = w.add_part(PartKind.Button, Point { x: 500, y: 340 })
+    let _ = w.add_wire(TerminalRef.Board(BoardPin.Gpio(2u8)), TerminalRef.Part { part_id: button_id, terminal: Terminal.A })?
+    let _ = w.add_wire(TerminalRef.Part { part_id: button_id, terminal: Terminal.B }, TerminalRef.Board(BoardPin.Gnd))?
+    let result = evaluate_circuit(w, foundation_snap_drive_high(2u8))
+    assert !result.has_diag(CircuitDiag.ShortCircuit { pin: 2u8 })
+    assert result.diagnostics.is_empty()
+    assert result.brightness_of(button_id) == 0u64
+}
+
+test "scene rev tracks scene mutations only" {
+    let w = Workbench.new(Chip.C3)
+    let base = workbench_scene_rev(w)
+    let _ = w.load_led_example()?
+    let with_example = workbench_scene_rev(w)
+    assert with_example != base
+    // Selection and pending wire are volatile delta fields, not scene.
+    w.select(.Some(1u64))
+    assert workbench_scene_rev(w) == with_example
+    w.begin_wire(TerminalRef.Board(BoardPin.Gpio(2u8)))?
+    assert workbench_scene_rev(w) == with_example
+    w.cancel_wire()
+    // Transient button state is not scene either.
+    let w2 = Workbench.new(Chip.C3)
+    let ex = w2.load_input_example()?
+    let before_press = workbench_scene_rev(w2)
+    let _ = w2.set_button_pressed(ex.button_id, true)
+    assert workbench_scene_rev(w2) == before_press
+    // Geometry, properties, and wiring are scene.
+    let _ = w2.move_part(ex.led_id, Point { x: 1, y: 2 })
+    assert workbench_scene_rev(w2) != before_press
+    let after_move = workbench_scene_rev(w2)
+    let _ = w2.set_resistance(ex.resistor_id, 1000u64)
+    assert workbench_scene_rev(w2) != after_move
+    let after_resistance = workbench_scene_rev(w2)
+    let _ = w2.remove_wire(1u64)
+    assert workbench_scene_rev(w2) != after_resistance
+    // Revisions stay below 2^53 for exact JSON/BigInt round-trips.
+    assert after_resistance < REV_MODULUS
+}
+
+test "uart delta appends exact suffixes and resets on unstable prefixes" {
+    // Empty buffer, zero offset: nothing to send, no reset.
+    let empty_vec = Vec.new<u8>()
+    let empty = uart_delta_for(empty_vec.view_of(), 0u64)
+    assert empty.seq == 0u64
+    assert !empty.reset
+    assert empty.delta == ""
+    assert empty.delta_bytes.is_empty()
+    // Fully acknowledged: unchanged payload is not resent.
+    let abc = std.bytes.of_str("abc")
+    let acked = uart_delta_for(abc.view_of(), 3u64)
+    assert acked.seq == 3u64
+    assert !acked.reset
+    assert acked.delta == ""
+    assert acked.delta_bytes.is_empty()
+    // ASCII append: exact suffix text and bytes.
+    let abcdef = std.bytes.of_str("abcdef")
+    let appended = uart_delta_for(abcdef.view_of(), 3u64)
+    assert appended.seq == 6u64
+    assert !appended.reset
+    assert appended.delta == "def"
+    assert appended.delta_bytes.len() == 3u64
+    assert appended.delta_bytes[0] == 0x64u8
+    // Invalid UTF-8 append: lossy suffix still appends exactly.
+    let binary = Vec.new<u8>()
+    for b in std.bytes.of_str("AB") {
+        binary.push(b)
+    }
+    binary.push(0x80u8)
+    let lossy = uart_delta_for(binary.view_of(), 2u64)
+    assert lossy.seq == 3u64
+    assert !lossy.reset
+    assert lossy.delta == std.text.from_utf8_lossy([0x80u8])
+    assert lossy.delta_bytes.len() == 1u64
+    // Offset ahead of the buffer (e.g. stale mark after a reload): reset.
+    let ahead = uart_delta_for(abc.view_of(), 10u64)
+    assert ahead.reset
+    assert ahead.seq == 3u64
+    assert ahead.text == "abc"
+    // Split multi-byte UTF-8 sequence across the offset: the lossy prefix is
+    // unstable, so Blood falls back to a full reset instead of diverging.
+    let split = Vec.new<u8>()
+    split.push(0xC3u8)
+    split.push(0xA9u8)
+    let reset = uart_delta_for(split.view_of(), 1u64)
+    assert reset.reset
+    assert reset.seq == 2u64
+    assert reset.text == std.text.from_utf8_lossy(split.view_of())
+    assert reset.delta == ""
+    // Same bytes fully acknowledged after the reset: stable again.
+    let stable = uart_delta_for(split.view_of(), 2u64)
+    assert !stable.reset
+    assert stable.delta == ""
+}
+
+test "gpio delta filters by acknowledged sequence" {
+    let events = Vec.new<GpioEventSnapshot>()
+    events.push(GpioEventSnapshot { seq: 0u64, pin: 2u64, high: true })
+    events.push(GpioEventSnapshot { seq: 1u64, pin: 2u64, high: false })
+    events.push(GpioEventSnapshot { seq: 2u64, pin: 2u64, high: true })
+    assert gpio_next_seq(events.view_of()) == 3u64
+    assert gpio_next_seq(Vec.new<GpioEventSnapshot>().view_of()) == 0u64
+    // Initial mark 0 delivers everything.
+    let all = gpio_delta_for(events.view_of(), 0u64)
+    assert all.events.len() == 3u64
+    assert all.seq == 3u64
+    assert !all.truncated
+    // Acknowledged mark delivers only newer events.
+    let fresh = gpio_delta_for(events.view_of(), 2u64)
+    assert fresh.events.len() == 1u64
+    assert fresh.events[0].seq == 2u64
+    assert fresh.seq == 3u64
+    assert !fresh.truncated
+    // Fully acknowledged: nothing resent.
+    let none = gpio_delta_for(events.view_of(), 3u64)
+    assert none.events.is_empty()
+    assert none.seq == 3u64
+    assert !none.truncated
+    // Mark behind the retained window (oldest dropped): resync required.
+    let truncated = gpio_delta_for(events.view_of(), 0u64)
+    assert !truncated.truncated
+    let dropped = Vec.new<GpioEventSnapshot>()
+    dropped.push(GpioEventSnapshot { seq: 5u64, pin: 2u64, high: true })
+    let gap = gpio_delta_for(dropped.view_of(), 2u64)
+    assert gap.truncated
+    // Mark ahead of the retained window (sequence restart): resync required.
+    let ahead = gpio_delta_for(dropped.view_of(), 10u64)
+    assert ahead.truncated
+}
+
+test "diagnostics transport is change driven" {
+    let sim = Sim.new(Chip.C3)
+    let cursor = Point { x: 0, y: 0 }
+    let first = sim.delta(cursor, 0u64, 0u64, 0u64)
+    assert first.transport == SNAPSHOT_TRANSPORT_VERSION
+    // Empty diagnostics fingerprint is stable; an acknowledging shell gets
+    // null (nothing resent) on the next frame.
+    let snap = sim.snapshot(cursor)
+    assert snap.diag_rev == first.diag_rev
+    let second = sim.delta(cursor, first.uart_seq, first.gpio_seq, first.diag_rev)
+    assert second.diagnostics is .None
+    // A new diagnostic changes the revision and is delivered once.
+    sim.last_error = "boom"
+    let third = sim.delta(cursor, second.uart_seq, second.gpio_seq, second.diag_rev)
+    assert third.diag_rev != second.diag_rev
+    if third.diagnostics is .Some(diags) {
+        assert diags.len() == 1u64
+        assert diags[0] == "simulator: boom"
+    } else {
+        assert false
+    }
+    let fourth = sim.delta(cursor, third.uart_seq, third.gpio_seq, third.diag_rev)
+    assert fourth.diagnostics is .None
+}
+
+test "circuit status summary is truthful and baud is explicit" {
+    let w = Workbench.new(Chip.C3)
+    let _ = w.load_led_example()?
+    let ok = build_snapshot(w, foundation_snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 0, y: 0 }, foundation_idle_run(), Vec.new<u8>(), false)
+    assert ok.circuit.issue_count == 0u64
+    assert ok.circuit.summary == "no diagnostics in modeled subset"
+    assert ok.circuit.model == "series-path"
+    // The core UART model configures no baud rate: the snapshot says null,
+    // never a guessed number.
+    assert ok.uart_baud is .None
+    assert ok.transport == SNAPSHOT_TRANSPORT_VERSION
+    // A real diagnostic is counted and summarized, not hidden behind an OK.
+    let _ = w.remove_wire(3u64)
+    let bad = build_snapshot(w, foundation_snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 0, y: 0 }, foundation_idle_run(), Vec.new<u8>(), false)
+    assert bad.circuit.issue_count == 1u64
+    assert bad.circuit.summary == "1 diagnostic in modeled subset"
+}
+
+test "sim place part uses the Blood placement policy" {
+    let sim = Sim.new(Chip.C3)
+    let led_id = sim.place_part(PartKind.Led)
+    assert led_id == 1u64
+    let resistor_id = sim.place_part(PartKind.Resistor)
+    assert resistor_id == 2u64
+    let button_id = sim.place_part(PartKind.Button)
+    assert button_id == 3u64
+    let snap = sim.snapshot(Point { x: 0, y: 0 })
+    assert snap.parts.len() == 3u64
+    assert snap.parts[0].x == 450 && snap.parts[0].y == 300
+    assert snap.parts[1].x == 590 && snap.parts[1].y == 300
+    assert snap.parts[2].x == 730 && snap.parts[2].y == 300
+    // Button placement selects the button for keyboard press (Blood policy).
+    assert snap.selected_part == button_id
+    // The counter advances per placement, independent of part kinds.
+    let fourth = sim.place_part(PartKind.Led)
+    assert fourth == 4u64
+    let snap2 = sim.snapshot(Point { x: 0, y: 0 })
+    assert snap2.parts[3].x == 450 && snap2.parts[3].y == 400
+}
+
+test "delta transport is incremental across real firmware steps" {
+    provide { std.sys.Host } {
+        let data = foundation_load_elf("c3")?
+        let sim = Sim.new(Chip.C3)
+        let _ = sim.workbench.load_led_example()?
+        assert sim.load_firmware(data.view_of())
+        let cursor = Point { x: 0, y: 0 }
+        let epoch0 = sim.snapshot(cursor).epoch
+        assert foundation_step_until_uart_grows(mut sim, 1u64, 2000u64)
+        // First delta with zero marks carries the full accumulated history.
+        let d1 = sim.delta(cursor, 0u64, 0u64, 0u64)
+        assert d1.transport == SNAPSHOT_TRANSPORT_VERSION
+        assert d1.epoch == epoch0
+        assert d1.uart_seq == sim.uart.len()
+        assert !d1.uart_reset
+        assert d1.uart_delta == sim.uart_text()
+        assert d1.uart_delta_bytes.len() == sim.uart.len()
+        // Acknowledging those marks: nothing is resent without new output.
+        let d2 = sim.delta(cursor, d1.uart_seq, d1.gpio_seq, d1.diag_rev)
+        assert d2.uart_delta == ""
+        assert d2.uart_delta_bytes.is_empty()
+        assert d2.gpio_events.is_empty()
+        assert d2.diagnostics is .None
+        assert d2.scene_rev == d1.scene_rev
+        // After more execution only the new suffix and new events arrive.
+        let target = sim.uart.len() + 4u64
+        assert foundation_step_until_uart_grows(mut sim, target, 4000u64)
+        let d3 = sim.delta(cursor, d2.uart_seq, d2.gpio_seq, d2.diag_rev)
+        assert d3.uart_seq > d2.uart_seq
+        assert d3.uart_delta != ""
+        assert d3.uart_delta != sim.uart_text() // suffix, not the full history
+        assert d3.uart_delta_bytes.len() == d3.uart_seq - d2.uart_seq
+        // The appended suffix rebuilds the exact full lossy text.
+        let full_now = sim.uart_text()
+        assert full_now.ends_with(d3.uart_delta)
+        // GPIO events after the acknowledged mark only.
+        if d3.gpio_events.len() != 0u64 {
+            assert d3.gpio_events[0].seq >= d2.gpio_seq
+        }
+        // Reset bumps the epoch so the shell detects the sequence restart.
+        assert sim.reset()
+        let d4 = sim.delta(cursor, d3.uart_seq, d3.gpio_seq, d3.diag_rev)
+        assert d4.epoch == epoch0 + 1u64
+        assert d4.epoch != d3.epoch
+    }
+}

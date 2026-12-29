@@ -27,20 +27,149 @@ pub enum TerminalRef {
     Part { part_id: u64, terminal: Terminal },
 }
 
-pub fn terminals_for(kind: PartKind) -> [Terminal; 2] {
-    match kind {
-        .Led => [Terminal.Anode, Terminal.Cathode],
-        .Resistor => [Terminal.A, Terminal.B],
-        .Button => [Terminal.A, Terminal.B],
+/// Typed device property kinds exposed through descriptors and snapshots.
+@derive(Copy, Eq, Show)
+pub enum PropertyKind {
+    Ohms,
+    ForwardMv,
+    RatedCurrentUa,
+    BrightnessPerMille,
+    Pressed,
+}
+
+/// Stable slug for a property kind in snapshot JSON.
+pub fn property_kind_slug(k: PropertyKind) -> str {
+    match k {
+        .Ohms => "ohms",
+        .ForwardMv => "forward_mv",
+        .RatedCurrentUa => "rated_current_ua",
+        .BrightnessPerMille => "brightness_per_mille",
+        .Pressed => "pressed",
     }
 }
 
-pub fn is_valid_terminal(kind: PartKind, t: Terminal) -> bool {
+/// Schema entry for one typed device property.
+@derive(Eq, Show)
+pub struct PropertyDef {
+    key: str,
+    label: str,
+    kind: PropertyKind,
+    default: u64,
+    min: u64,
+    max: u64,
+}
+
+/// Typed descriptor for a placeable device kind. `terminals` is a
+/// variable-length list (readiness for future multi-terminal devices); only
+/// kinds with `edge_terminals` participate in the two-terminal series-circuit
+/// solver, so a future N-terminal device is excluded explicitly instead of
+/// being assumed to have exactly two terminals.
+pub struct DeviceDescriptor {
+    kind: PartKind,
+    name: str,
+    description: str,
+    terminals: Vec<Terminal>,
+    /// Series-solver edge endpoints, or None for non-solver devices.
+    edge_terminals: Option<(Terminal, Terminal)>,
+    properties: Vec<PropertyDef>,
+}
+
+/// The typed descriptor for one device kind. Single source of truth for the
+/// catalog, terminal lists, solver eligibility, and property schema.
+pub fn device_descriptor(kind: PartKind) -> DeviceDescriptor {
+    let name = ""
+    let description = ""
+    let terminals = Vec.new<Terminal>()
+    let properties = Vec.new<PropertyDef>()
+    let edge: Option<(Terminal, Terminal)> = .None
     match kind {
-        .Led => t is .Anode || t is .Cathode,
-        .Resistor => t is .A || t is .B,
-        .Button => t is .A || t is .B,
+        .Led => {
+            name = "LED"
+            description = "Directional, 2.0 V forward drop, 20 mA rated"
+            terminals.push(Terminal.Anode)
+            terminals.push(Terminal.Cathode)
+            edge = .Some((Terminal.Anode, Terminal.Cathode))
+            properties.push(PropertyDef {
+                key: "forward_mv",
+                label: "Forward drop (mV)",
+                kind: PropertyKind.ForwardMv,
+                default: DEFAULT_LED_FORWARD_MV,
+                min: 0u64,
+                max: DRIVE_HIGH_MV,
+            })
+            properties.push(PropertyDef {
+                key: "rated_current_ua",
+                label: "Rated current (uA)",
+                kind: PropertyKind.RatedCurrentUa,
+                default: LED_RATED_CURRENT_UA,
+                min: 0u64,
+                max: LED_RATED_CURRENT_UA,
+            })
+            properties.push(PropertyDef {
+                key: "brightness_per_mille",
+                label: "Brightness (per-mille)",
+                kind: PropertyKind.BrightnessPerMille,
+                default: 0u64,
+                min: 0u64,
+                max: 1000u64,
+            })
+        }
+        .Resistor => {
+            name = "Resistor"
+            description = "Bidirectional, 220 ohm default"
+            terminals.push(Terminal.A)
+            terminals.push(Terminal.B)
+            edge = .Some((Terminal.A, Terminal.B))
+            properties.push(PropertyDef {
+                key: "ohms",
+                label: "Resistance (ohm)",
+                kind: PropertyKind.Ohms,
+                default: DEFAULT_RESISTOR_OHMS,
+                min: MIN_RESISTOR_OHMS,
+                max: MAX_RESISTOR_OHMS,
+            })
+        }
+        .Button => {
+            name = "Button"
+            description = "Momentary SPST, direct GPIO to GND, active-low"
+            terminals.push(Terminal.A)
+            terminals.push(Terminal.B)
+            // Buttons are input-only and never series-solver edges.
+            properties.push(PropertyDef {
+                key: "pressed",
+                label: "Momentary state",
+                kind: PropertyKind.Pressed,
+                default: 0u64,
+                min: 0u64,
+                max: 1u64,
+            })
+        }
     }
+    DeviceDescriptor { kind, name, description, terminals, edge_terminals: edge, properties }
+}
+
+/// Descriptors for every placeable kind, in catalog order.
+pub fn device_descriptors() -> Vec<DeviceDescriptor> {
+    let defs = Vec.new<DeviceDescriptor>()
+    defs.push(device_descriptor(PartKind.Led))
+    defs.push(device_descriptor(PartKind.Resistor))
+    defs.push(device_descriptor(PartKind.Button))
+    defs
+}
+
+/// Variable-length terminal list for a kind, from its typed descriptor.
+pub fn terminals_for(kind: PartKind) -> Vec<Terminal> {
+    device_descriptor(kind).terminals
+}
+
+/// Series-solver edge endpoints for a kind, or None when the kind is not a
+/// two-terminal solver device (e.g. Button).
+pub fn edge_terminals(kind: PartKind) -> Option<(Terminal, Terminal)> {
+    device_descriptor(kind).edge_terminals
+}
+
+pub fn is_valid_terminal(kind: PartKind, t: Terminal) -> bool {
+    device_descriptor(kind).terminals.contains(t)
 }
 
 pub fn terminal_label(t: Terminal) -> str {
@@ -133,23 +262,13 @@ pub struct PartDef {
     description: str,
 }
 
+/// The parts palette, derived from the typed device descriptors so catalog
+/// names/descriptions can never drift from the device model.
 pub fn part_catalog() -> Vec<PartDef> {
     let defs = Vec.new<PartDef>()
-    defs.push(PartDef {
-        kind: PartKind.Led,
-        name: "LED",
-        description: "Directional, 2.0 V forward drop, 20 mA rated",
-    })
-    defs.push(PartDef {
-        kind: PartKind.Resistor,
-        name: "Resistor",
-        description: "Bidirectional, 220 ohm default",
-    })
-    defs.push(PartDef {
-        kind: PartKind.Button,
-        name: "Button",
-        description: "Momentary SPST, direct GPIO to GND, active-low",
-    })
+    for d in device_descriptors() {
+        defs.push(PartDef { kind: d.kind, name: d.name.clone(), description: d.description.clone() })
+    }
     defs
 }
 

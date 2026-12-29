@@ -42,6 +42,22 @@ pub struct TerminalSnapshot {
     y: i64,
 }
 
+/// One typed device property value in a part snapshot, described by the
+/// kind's DeviceDescriptor property schema.
+@derive(std.Json)
+pub struct PropertySnapshot {
+    /// Property key from the descriptor (e.g. "ohms", "forward_mv").
+    key: str,
+    /// Property kind slug ("ohms" | "forward_mv" | "rated_current_ua" |
+    /// "brightness_per_mille" | "pressed").
+    kind: str,
+    label: str,
+    /// Numeric value (0/1 for boolean-ish kinds like "pressed").
+    value: u64,
+    /// Human-readable rendering of the value.
+    text: str,
+}
+
 @derive(std.Json)
 pub struct PartSnapshot {
     id: u64,
@@ -59,6 +75,8 @@ pub struct PartSnapshot {
     brightness: u64,
     /// Transient momentary state (false for non-button parts).
     pressed: bool,
+    /// Typed per-device property state from the kind's descriptor schema.
+    properties: Vec<PropertySnapshot>,
     terminals: Vec<TerminalSnapshot>,
 }
 
@@ -119,6 +137,19 @@ pub struct RunStateSnapshot {
     failure: Option<FailureSnapshot>,
 }
 
+/// Truthful Blood-derived circuit status summary. This deliberately reports
+/// only what the modeled subset checked; it never claims general electrical
+/// correctness (the solver is a limited series-path model, not SPICE).
+@derive(std.Json)
+pub struct CircuitStatusSnapshot {
+    /// Human-readable summary, e.g. "no diagnostics in modeled subset".
+    summary: str,
+    /// Number of circuit diagnostics in the modeled subset.
+    issue_count: u64,
+    /// Fixed label naming the modeled subset ("series-path").
+    model: str,
+}
+
 /// A structured GPIO transition event drained from the core machine.
 @derive(std.Json)
 pub struct GpioEventSnapshot {
@@ -129,9 +160,16 @@ pub struct GpioEventSnapshot {
 
 @derive(std.Json)
 pub struct RenderSnapshot {
+    /// Snapshot transport protocol version (SNAPSHOT_TRANSPORT_VERSION).
+    transport: u64,
     /// true when produced by `mock_snapshot` (phase 1 layout development
     /// only); the shell must label such frames as mock.
     mock: bool,
+    /// Firmware epoch; incremented on every successful load/reset so the
+    /// shell can detect sequence restarts.
+    epoch: u64,
+    /// Scene fingerprint; changes only when parts/wiring/chip change.
+    scene_rev: u64,
     /// Chip slug ("esp32-c3" | "esp32-c6").
     chip: str,
     board: BoardSnapshot,
@@ -147,10 +185,21 @@ pub struct RenderSnapshot {
     uart: str,
     /// Exact accumulated UART bytes; invalid UTF-8 never erases this record.
     uart_bytes: Vec<u8>,
-    /// Human-readable circuit diagnostics.
+    /// Total accumulated UART bytes; the incremental transport offset mark.
+    uart_seq: u64,
+    /// Human-readable circuit + simulator diagnostics.
     diagnostics: Vec<str>,
+    /// Diagnostics fingerprint for change-driven incremental transport.
+    diag_rev: u64,
+    /// Truthful modeled-subset circuit status summary.
+    circuit: CircuitStatusSnapshot,
+    /// Configured UART baud rate, or null when the core UART model does not
+    /// configure one (the shell must label it unmodeled, never guess).
+    uart_baud: Option<u64>,
     /// Recent structured GPIO transition events (empty unless core-driven).
     gpio_events: Vec<GpioEventSnapshot>,
+    /// Next expected GPIO event sequence (0 when no events retained).
+    gpio_seq: u64,
 }
 
 priv fn is_ground_ref(t: TerminalRef) -> bool {
@@ -178,6 +227,49 @@ priv fn wire_role(w: Wire) -> str {
     "part"
 }
 
+/// Typed per-device property state for one part, from its descriptor schema.
+priv fn part_properties(part: Part, brightness: u64) -> Vec<PropertySnapshot> {
+    let props = Vec.new<PropertySnapshot>()
+    let defs = device_descriptor(part.kind).properties
+    for def in defs {
+        let value: u64 = match def.kind {
+            .Ohms => part.ohms,
+            .ForwardMv => part.forward_mv,
+            .RatedCurrentUa => LED_RATED_CURRENT_UA,
+            .BrightnessPerMille => brightness,
+            .Pressed => if part.pressed { 1u64 } else { 0u64 },
+        }
+        let text: str = match def.kind {
+            .Ohms => "${value} ohm",
+            .ForwardMv => "${value} mV",
+            .RatedCurrentUa => "${value} uA",
+            .BrightnessPerMille => "${value}/1000",
+            .Pressed => if part.pressed { "pressed" } else { "released" },
+        }
+        props.push(PropertySnapshot {
+            key: def.key.clone(),
+            kind: property_kind_slug(def.kind),
+            label: def.label.clone(),
+            value,
+            text,
+        })
+    }
+    props
+}
+
+/// Truthful modeled-subset circuit status; never a general electrical OK.
+priv fn circuit_status(diags: [CircuitDiag]) -> CircuitStatusSnapshot {
+    let n = diags.len()
+    let summary: str = if n == 0u64 {
+        "no diagnostics in modeled subset"
+    } else if n == 1u64 {
+        "1 diagnostic in modeled subset"
+    } else {
+        "${n} diagnostics in modeled subset"
+    }
+    CircuitStatusSnapshot { summary, issue_count: n, model: "series-path" }
+}
+
 /// Builds the render snapshot for one frame from workbench state, per-pin
 /// drive states, the shell's last cursor position, and run/UART placeholders.
 /// Circuit evaluation happens here so the snapshot always reflects the
@@ -188,7 +280,7 @@ pub fn build_snapshot(
     inputs: Map<u8, bool>,
     cursor: Point,
     run: RunStateSnapshot,
-    uart: str,
+    uart_bytes: Vec<u8>,
     mock: bool,
 ) -> RenderSnapshot {
     let circuit = evaluate_circuit(w, drives)
@@ -240,6 +332,7 @@ pub fn build_snapshot(
             ohms: part.ohms,
             brightness,
             pressed: part.pressed,
+            properties: part_properties(part, brightness),
             terminals: terms,
         })
     }
@@ -281,8 +374,13 @@ pub fn build_snapshot(
     for d in circuit.diagnostics {
         diags.push(diag_text(d))
     }
+    let uart_seq = uart_bytes.len()
+    let uart_text = std.text.from_utf8_lossy(uart_bytes.view_of())
     RenderSnapshot {
+        transport: SNAPSHOT_TRANSPORT_VERSION,
         mock,
+        epoch: 0u64,
+        scene_rev: workbench_scene_rev(w),
         chip: chip_slug(w.chip),
         board: BoardSnapshot {
             label: chip_name(w.chip),
@@ -298,10 +396,15 @@ pub fn build_snapshot(
         pending_wire: pending,
         catalog,
         run: run.clone(),
-        uart: uart.clone(),
-        uart_bytes: Vec.new<u8>(),
+        uart: uart_text,
+        uart_bytes: uart_bytes.clone(),
+        uart_seq,
+        diag_rev: diagnostics_rev(diags.view_of()),
         diagnostics: diags,
+        circuit: circuit_status(circuit.diagnostics.view_of()),
+        uart_baud: .None,
         gpio_events: Vec.new<GpioEventSnapshot>(),
+        gpio_seq: 0u64,
     }
 }
 
@@ -331,7 +434,7 @@ pub fn mock_snapshot(chip: Chip) -> RenderSnapshot fails { WireError } {
         Map.new<u8, bool>(),
         Point { x: 700, y: 220 },
         run,
-        "UART console (phase 1 mock - no firmware is running)\n",
+        std.bytes.of_str("UART console (phase 1 mock - no firmware is running)\n"),
         true,
     )
 }

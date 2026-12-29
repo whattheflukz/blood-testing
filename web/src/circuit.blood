@@ -128,7 +128,9 @@ priv fn build_graph(w: Workbench) -> CircuitGraph {
         count: 0u64,
     }
     for part in w.parts {
-        if part.kind is .Button { continue }
+        // Only solver-device terminals join the circuit graph; input-only
+        // devices (Button) stay in the separate digital input model.
+        if edge_terminals(part.kind) is .None { continue }
         let ts = terminals_for(part.kind)
         for t in ts {
             let _ = nodes.node(TerminalRef.Part { part_id: part.id, terminal: t })
@@ -145,10 +147,10 @@ priv fn build_graph(w: Workbench) -> CircuitGraph {
     }
     let edges = Vec.new<PartEdge>()
     for part in w.parts {
-        if part.kind is .Button { continue }
-        let ts = terminals_for(part.kind)
-        let ta = ts[0]
-        let tb = ts[1]
+        // Only descriptor-declared two-terminal solver devices become edges;
+        // input-only or future N-terminal devices are excluded explicitly.
+        let .Some(pair) = edge_terminals(part.kind) else { continue }
+        let (ta, tb) = pair
         let .Some(ia) = nodes.index.lookup(TerminalRef.Part { part_id: part.id, terminal: ta }) else { continue }
         let .Some(ib) = nodes.index.lookup(TerminalRef.Part { part_id: part.id, terminal: tb }) else { continue }
         edges.push(PartEdge {

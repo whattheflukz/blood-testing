@@ -22,7 +22,7 @@ priv fn idle_run() -> RunStateSnapshot {
 test "snapshot contents" {
     let w = Workbench.new(Chip.C3)
     let ex = w.load_led_example()?
-    let snap = build_snapshot(w, snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 0, y: 0 }, idle_run(), "uart text\n", false)
+    let snap = build_snapshot(w, snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 0, y: 0 }, idle_run(), std.bytes.of_str("uart text\n"), false)
     assert !snap.mock
     assert snap.chip == "esp32-c3"
     assert snap.board.label == "ESP32-C3"
@@ -74,7 +74,7 @@ test "snapshot pending wire and selection" {
     let r = w.add_part(PartKind.Resistor, Point { x: 420, y: 140 })
     w.select(.Some(r))
     w.begin_wire(TerminalRef.Board(BoardPin.Gpio(2u8)))?
-    let snap = build_snapshot(w, Map.new<u8, PinDrive>(), Map.new<u8, bool>(), Point { x: 111, y: 222 }, idle_run(), "", false)
+    let snap = build_snapshot(w, Map.new<u8, PinDrive>(), Map.new<u8, bool>(), Point { x: 111, y: 222 }, idle_run(), Vec.new<u8>(), false)
     assert snap.selected_part == r
     if snap.pending_wire is .Some(p) {
         let g2 = pin_position(Chip.C3, BoardPin.Gpio(2u8))
@@ -89,7 +89,7 @@ test "snapshot diagnostics flow through" {
     let w = Workbench.new(Chip.C3)
     let ex = w.load_led_example()?
     assert w.remove_wire(3u64)
-    let snap = build_snapshot(w, snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 0, y: 0 }, idle_run(), "", false)
+    let snap = build_snapshot(w, snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 0, y: 0 }, idle_run(), Vec.new<u8>(), false)
     assert snap.diagnostics.len() == 1u64
     assert snap.diagnostics[0] == "GPIO2: no path to GND (missing ground)"
     assert snap.parts[1].brightness == 0u64
@@ -98,7 +98,7 @@ test "snapshot diagnostics flow through" {
 test "snapshot json round trip" {
     let w = Workbench.new(Chip.C6)
     let _ = w.load_led_example()?
-    let snap = build_snapshot(w, snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 5, y: 6 }, idle_run(), "hello\n", false)
+    let snap = build_snapshot(w, snap_drive_high(2u8), Map.new<u8, bool>(), Point { x: 5, y: 6 }, idle_run(), std.bytes.of_str("hello\n"), false)
     let json = snapshot_to_json(snap)
     let back = std.json.decode<RenderSnapshot>(json)?
     assert snapshot_to_json(back) == json

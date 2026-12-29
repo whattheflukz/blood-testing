@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="graphite">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -21,6 +21,13 @@
       <select id="chip-select" aria-label="Board">
         <option value="esp32-c3">ESP32-C3</option>
         <option value="esp32-c6">ESP32-C6</option>
+      </select>
+    </label>
+    <label class="theme-picker">Theme
+      <select id="theme-select" aria-label="Color theme">
+        <option value="graphite">Dark graphite</option>
+        <option value="clean">Clean hardware lab</option>
+        <option value="modular">Bright modular</option>
       </select>
     </label>
     <span id="mode-banner" class="banner">loading Wasm core&hellip;</span>
@@ -115,6 +122,7 @@
 
       <div id="diagnostics-wrap">
         <span class="diagnostics-label">Circuit</span>
+        <span id="circuit-summary" class="circuit-summary" role="status"></span>
         <ul id="diagnostics"></ul>
         <ul id="gpio-events" class="events" aria-label="Recent GPIO events"></ul>
       </div>
@@ -122,7 +130,7 @@
       <section id="console-panel" aria-label="UART serial console">
         <div class="console-header">
           <span><span class="console-dot"></span> Serial Monitor</span>
-          <span>UART0 · 115200 baud</span>
+          <span>UART0 · <span id="uart-baud">baud unmodeled</span></span>
         </div>
         <pre id="uart-console" aria-live="polite"></pre>
         <form id="serial-form" autocomplete="off">

@@ -1,0 +1,41 @@
+namespace blood_esp32_web
+
+// --- Blood-owned new-part placement policy ---
+//
+// The shell forwards catalog clicks to `wb_place_part` and never computes
+// canvas coordinates itself. Policy: a cascade grid to the right of the
+// board, three columns, clamped to the canvas so parts stay visible.
+
+pub const PLACE_ORIGIN_X: i64 = 450
+pub const PLACE_ORIGIN_Y: i64 = 300
+pub const PLACE_COLUMN_STEP: i64 = 140
+pub const PLACE_ROW_STEP: i64 = 100
+pub const PLACE_COLUMNS: u64 = 3u64
+pub const PLACE_MAX_X: i64 = 820
+pub const PLACE_MAX_Y: i64 = 450
+
+/// Canvas center for the `index`-th catalog placement (0-based).
+pub fn placement_position(index: u64) -> Point {
+    let col: i64 = (index % PLACE_COLUMNS).to_i64()
+    let row: i64 = (index / PLACE_COLUMNS).to_i64()
+    let x = PLACE_ORIGIN_X + col * PLACE_COLUMN_STEP
+    let y = PLACE_ORIGIN_Y + row * PLACE_ROW_STEP
+    Point {
+        x: if x > PLACE_MAX_X { PLACE_MAX_X } else { x },
+        y: if y > PLACE_MAX_Y { PLACE_MAX_Y } else { y },
+    }
+}
+
+test "placement policy cascade and clamping" {
+    assert placement_position(0u64) == Point { x: 450, y: 300 }
+    assert placement_position(1u64) == Point { x: 590, y: 300 }
+    assert placement_position(2u64) == Point { x: 730, y: 300 }
+    assert placement_position(3u64) == Point { x: 450, y: 400 }
+    assert placement_position(4u64) == Point { x: 590, y: 400 }
+    assert placement_position(5u64) == Point { x: 730, y: 400 }
+    // clamped to the canvas on both axes
+    assert placement_position(6u64) == Point { x: 450, y: 450 }
+    assert placement_position(9u64) == Point { x: 450, y: 450 }
+    let far = placement_position(1000u64)
+    assert far.x <= PLACE_MAX_X && far.y <= PLACE_MAX_Y
+}

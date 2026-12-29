@@ -1,0 +1,259 @@
+namespace blood_esp32_web
+
+// --- Versioned incremental snapshot transport (protocol version 2) ---
+//
+// The per-frame payload is split into two Blood-produced documents:
+// - a FULL snapshot (`wb_snapshot_json`, RenderSnapshot): scene geometry,
+//   catalog, wiring, and the high-water marks (uart_seq, gpio_seq, diag_rev,
+//   scene_rev, epoch) the shell needs to acknowledge;
+// - a DELTA snapshot (`wb_snapshot_delta_json`, SnapshotDelta): volatile
+//   pin/part state plus ONLY the UART bytes, GPIO events, and diagnostics
+//   appended since the shell's acknowledged marks. Unchanged history
+//   payloads are never resent.
+//
+// All sequence/revision values stay below 2^53 so they survive the JSON
+// number boundary and the JS BigInt wasm parameters exactly.
+
+/// Snapshot transport protocol version implemented by this build.
+pub const SNAPSHOT_TRANSPORT_VERSION: u64 = 2u64
+
+/// Hash modulus: the largest exactly-representable JSON integer (2^53 - 1).
+/// Every revision value is reduced modulo this so JavaScript numbers and
+/// BigInt wasm parameters round-trip without precision loss.
+pub const REV_MODULUS: u64 = 9007199254740991u64
+
+/// Incremental non-cryptographic fingerprint used for change detection only.
+/// `h * 131 + byte` stays below 2^60 before the modulus, so no u64 overflow
+/// is possible.
+pub struct Rev53 {
+    h: u64,
+}
+
+pub fn Rev53.new() -> Rev53 {
+    Rev53 { h: 0u64 }
+}
+
+pub fn Rev53.add_byte(mut r: Rev53, b: u8) {
+    r.h = (r.h * 131u64 + b.to_u64() + 1u64) % REV_MODULUS
+}
+
+pub fn Rev53.add_u64(mut r: Rev53, v: u64) {
+    let rest = v
+    for _ in 0..8u64 {
+        r.add_byte((rest % 256u64).to_u8())
+        rest = rest / 256u64
+    }
+}
+
+pub fn Rev53.add_i64(mut r: Rev53, v: i64) {
+    r.add_str(std.text.show(v))
+}
+
+pub fn Rev53.add_str(mut r: Rev53, s: str) {
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        r.add_byte(b)
+    }
+    r.add_byte(0u8)
+}
+
+pub fn Rev53.finish(r: Rev53) -> u64 {
+    r.h
+}
+
+/// Stable numeric code for a part kind, used in fingerprints.
+pub fn kind_code(kind: PartKind) -> u64 {
+    match kind {
+        .Led => 1u64,
+        .Resistor => 2u64,
+        .Button => 3u64,
+    }
+}
+
+/// Fingerprint of the renderable scene: chip, part geometry/properties, and
+/// wiring. Selection, the pending wire, and transient Button state are
+/// volatile delta fields and deliberately excluded, so pressing a button or
+/// selecting a part never forces a full-scene resend.
+pub fn workbench_scene_rev(w: Workbench) -> u64 {
+    let r = Rev53.new()
+    r.add_str(chip_slug(w.chip))
+    r.add_u64(w.parts.len())
+    for p in w.parts {
+        r.add_u64(p.id)
+        r.add_u64(kind_code(p.kind))
+        r.add_i64(p.pos.x)
+        r.add_i64(p.pos.y)
+        r.add_u64(p.ohms)
+        r.add_u64(p.forward_mv)
+    }
+    r.add_u64(w.wires.len())
+    for wire in w.wires {
+        r.add_u64(wire.id)
+        r.add_str(terminal_ref_id(wire.from))
+        r.add_str(terminal_ref_id(wire.to))
+    }
+    r.finish()
+}
+
+/// Fingerprint of a diagnostics list, used for change-driven transport.
+pub fn diagnostics_rev(diags: [str]) -> u64 {
+    let r = Rev53.new()
+    for d in diags {
+        r.add_str(d)
+    }
+    r.finish()
+}
+
+/// Result of computing the incremental UART payload for one acknowledged
+/// byte offset.
+pub struct UartDelta {
+    /// Total accumulated UART bytes; the shell's next offset.
+    seq: u64,
+    /// true when the shell must REPLACE its console text with `text` (the
+    /// offset is ahead of the buffer, or a split UTF-8 sequence made the
+    /// lossy prefix unstable). false means `delta` is an exact suffix append.
+    reset: bool,
+    /// Full lossy text; meaningful when `reset` is true, empty otherwise.
+    text: str,
+    /// Exact suffix of the full lossy text appended since `offset`.
+    delta: str,
+    /// Exact bytes appended since `offset`.
+    delta_bytes: Vec<u8>,
+}
+
+/// Computes the incremental UART payload for `offset` acknowledged bytes.
+///
+/// The lossy full text is prefix-stable for every offset except when a
+/// multi-byte UTF-8 sequence straddles the offset; that case (and an offset
+/// ahead of the buffer, e.g. after a firmware reload cleared it) falls back
+/// to `reset` with the full text, so the shell can never diverge from
+/// Blood's lossy rendering.
+pub fn uart_delta_for(all: [u8], offset: u64) -> UartDelta {
+    let total = all.len()
+    let full_text = std.text.from_utf8_lossy(all)
+    let appended = Vec.new<u8>()
+    if offset < total {
+        for i in offset..total {
+            appended.push(all[i])
+        }
+    }
+    if offset > total {
+        return UartDelta { seq: total, reset: true, text: full_text, delta: "", delta_bytes: appended }
+    }
+    let prefix_bytes = Vec.new<u8>()
+    for i in 0..offset {
+        prefix_bytes.push(all[i])
+    }
+    let prefix_text = std.text.from_utf8_lossy(prefix_bytes.view_of())
+    if full_text.starts_with(prefix_text) {
+        let suffix = full_text[prefix_text.len()..full_text.len()].clone()
+        return UartDelta { seq: total, reset: false, text: "", delta: suffix, delta_bytes: appended }
+    }
+    UartDelta { seq: total, reset: true, text: full_text, delta: "", delta_bytes: appended }
+}
+
+/// Result of filtering retained GPIO events by the shell's acknowledged mark.
+pub struct GpioDelta {
+    /// Next expected sequence number; the shell's next `gpio_after`.
+    seq: u64,
+    /// Retained events with seq >= the acknowledged mark, in order.
+    events: Vec<GpioEventSnapshot>,
+    /// true when retained history no longer covers the acknowledged mark;
+    /// the shell must resync from a full snapshot.
+    truncated: bool,
+}
+
+/// Next expected GPIO event sequence across retained events (0 when empty).
+pub fn gpio_next_seq(events: [GpioEventSnapshot]) -> u64 {
+    let next = 0u64
+    for e in events {
+        if e.seq >= next {
+            next = e.seq + 1u64
+        }
+    }
+    next
+}
+
+/// Filters retained GPIO events by `after`, the shell's next expected
+/// sequence number (0 initially). Sequence numbers restart when firmware
+/// reloads; the shell detects that through the snapshot `epoch` and resyncs.
+pub fn gpio_delta_for(events: [GpioEventSnapshot], after: u64) -> GpioDelta {
+    let fresh = Vec.new<GpioEventSnapshot>()
+    let next = after
+    let truncated = false
+    let count = events.len()
+    if count != 0u64 {
+        let first = events[0].seq
+        let last = events[count - 1u64].seq
+        // The shell missed retained history (oldest dropped) or its mark is
+        // ahead of the retained window (sequence restart): resync required.
+        if first > after || after > last + 1u64 {
+            truncated = true
+        }
+    }
+    for e in events {
+        if e.seq >= after {
+            fresh.push(GpioEventSnapshot { seq: e.seq, pin: e.pin, high: e.high })
+            next = e.seq + 1u64
+        }
+    }
+    GpioDelta { seq: next, events: fresh, truncated }
+}
+
+/// Volatile per-pin state carried by every delta frame.
+@derive(std.Json)
+pub struct PinStateDelta {
+    id: str,
+    /// "high" | "low" | "highz" | "gnd".
+    drive: str,
+    input_level: Option<bool>,
+}
+
+/// Volatile per-device state carried by every delta frame.
+@derive(std.Json)
+pub struct PartStateDelta {
+    id: u64,
+    label: str,
+    /// Per-mille 0..=1000 (LEDs); 0 for other kinds.
+    brightness: u64,
+    pressed: bool,
+}
+
+/// Incremental snapshot document (transport version 2). History fields carry
+/// only what changed since the shell's acknowledged marks.
+@derive(std.Json)
+pub struct SnapshotDelta {
+    transport: u64,
+    /// Firmware epoch; changes on every successful load/reset. The shell
+    /// resyncs from a full snapshot when this changes.
+    epoch: u64,
+    /// Scene fingerprint; the shell refetches the full snapshot when it
+    /// changes.
+    scene_rev: u64,
+    run: RunStateSnapshot,
+    pins: Vec<PinStateDelta>,
+    parts: Vec<PartStateDelta>,
+    /// 0 = no selection.
+    selected_part: u64,
+    pending_wire: Option<PendingWireSnapshot>,
+    /// Total accumulated UART bytes (the shell's next offset).
+    uart_seq: u64,
+    /// true: replace console text with `uart_text`; false: append `uart_delta`.
+    uart_reset: bool,
+    uart_text: str,
+    uart_delta: str,
+    uart_delta_bytes: Vec<u8>,
+    /// Next expected GPIO event sequence.
+    gpio_seq: u64,
+    /// true when the shell must resync GPIO history from a full snapshot.
+    gpio_truncated: bool,
+    /// Only events with seq >= the acknowledged mark.
+    gpio_events: Vec<GpioEventSnapshot>,
+    /// Diagnostics fingerprint; `diagnostics` is null when unchanged since
+    /// the acknowledged `diag_rev`.
+    diag_rev: u64,
+    diagnostics: Option<Vec<str>>,
+    circuit: CircuitStatusSnapshot,
+    /// Null when the core UART model does not configure a baud rate.
+    uart_baud: Option<u64>,
+}

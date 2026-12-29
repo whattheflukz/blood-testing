@@ -1,14 +1,24 @@
 // Blood ESP32 workbench - minimal browser host for the live Blood/Wasm core.
 //
 // BOUNDARY (see docs/WEB_ARCHITECTURE.md and web/README.md):
-//   - This file ONLY draws RenderSnapshot fields and forwards raw DOM/pointer/
+//   - This file ONLY draws snapshot fields and forwards raw DOM/pointer/
 //     file events to Blood through the wb_* exports.
-//   - It owns NO electrical, wiring, or simulation state: hit-testing, wire
-//     validation, circuit solving, and CPU/GPIO emulation all live in Blood.
-//   - Local state is limited to the opaque core handle, the last snapshot,
-//     transient pointer/drag data, and display/run-loop bookkeeping.
+//   - It owns NO electrical, wiring, placement, or simulation state:
+//     hit-testing, wire validation, circuit solving, new-part placement
+//     policy, and CPU/GPIO emulation all live in Blood.
+//   - Local state is limited to the opaque core handle, the last full scene
+//     snapshot, the latest volatile delta, transient pointer/drag data,
+//     display bookkeeping (console text, event window), the theme choice,
+//     and run-loop bookkeeping.
+//   - Snapshot transport is versioned (protocol 2, see web/src/transport.blood):
+//     a full scene snapshot is fetched only when Blood's scene_rev/epoch
+//     changes; per-frame deltas carry volatile state plus ONLY the UART
+//     bytes, GPIO events, and diagnostics appended since the acknowledged
+//     marks, so unchanged history is never resent.
 //   - LED glow is a perceptual rendering mapping only. The electrical
 //     brightness value in the snapshot always comes from the Blood solver.
+//   - The only persisted localStorage key is the theme choice; circuit and
+//     simulation state always live in Blood.
 
 (function () {
   'use strict';
@@ -39,12 +49,130 @@
     }
   }
 
+  // --- Theme hosting (display only) ---
+  //
+  // Three toggleable themes; Dark graphite is the default. The theme choice
+  // is the ONLY localStorage key this shell persists. Canvas palettes are
+  // pure rendering data; DOM colors live in style.css under [data-theme].
+
+  const THEME_KEY = 'blood-workbench-theme';
+  const THEMES = ['graphite', 'clean', 'modular'];
+  const DEFAULT_THEME = 'graphite';
+
+  const THEME_PALETTES = {
+    // Dark graphite: charcoal canvas, restrained teal/amber accents,
+    // minimal glow, high contrast.
+    graphite: {
+      bgInner: '#18242a', bgOuter: '#0d1418', grid: 'rgba(104, 137, 153, 0.055)',
+      boardShadow: 'rgba(0, 0, 0, .55)', boardShadowBlur: 22, boardShadowOffsetY: 9,
+      board0: '#1d5a46', board1: '#123e33', board2: '#0b2b26', boardEdge: '#2f7158',
+      boardInner: 'rgba(211, 235, 220, .13)', boardTitle: '#d5e4da',
+      hole0: '#b8c2b8', hole1: '#101a19',
+      shield0: '#7a858a', shield1: '#4a565c', shield2: '#2c383e', shieldEdge: '#929da1',
+      shieldStripe: '#b8a76a', boardText: '#edf2f1', boardSub: '#c3d0d2',
+      headerStrip: '#101a1b', headerStripEdge: '#425149',
+      usb0: '#aeb9bd', usb1: '#56636a', usb2: '#2b363c', usbEdge: '#c3ccd0',
+      usbSlot: '#172128', usbText: '#a9bdb3', powerLed: '#63e6a5', powerGlow: '#42d392',
+      pinLabel: '#c6d5cc', pinPad: '#d8b75e', pinGnd: '#aeb8bd', pinHole: '#152027',
+      pinStroke: '#6f5c2d', pinHigh: '#ff5f56', pinLow: '#4c8dff', pinHighz: '#6b7684',
+      pinGndDrive: '#3f4854', pinGlow: 6, inputHigh: '#f2b84b', inputLow: '#55b8f5',
+      wireSignal: '#2bb3a3', wirePart: '#e8b84e', wireGround: '#59646e',
+      wireGroundShadow: 'rgba(0, 0, 0, .72)', wireHighlight: 'rgba(255, 255, 255, .24)',
+      wireGlow: 0, pending: '#55b8f5',
+      lead0: '#3c484f', lead1: '#b8c2c7',
+      ledOff0: '#54262b', ledOff1: '#2b151b', ledOff2: '#160e13', ledRgb: '255, 82, 64',
+      ledEdge: '#74404a', ledEdgeLit: '#ff9b88', ledBase: '#8b5158',
+      ledText: '#a77a80', ledTextLit: '#ffd5ca',
+      glow0: '255, 82, 60', glow1: '255, 55, 42', glow2: '255, 40, 30',
+      hot0: '255, 244, 224', hot1: '255, 154, 125', hot2: '255, 80, 60',
+      res0: '#e0cda7', res1: '#c7ae82', res2: '#8f7652', resEdge: '#6f5d40',
+      resBand: '#46515a', resText: '#e2d3b6',
+      btn0: '#303b44', btnPressed: '#244c42', btnEdge: '#73818c', btnEdgePressed: '#42d392',
+      btnPin: '#c5d0d6', btnPinEdge: '#53616b', btnBar: '#aebac2', btnBarPressed: '#78e3b1',
+      btnText: '#d5e0e6',
+      term0: '#d5dde1', term1: '#52616b', termHole: '#56656e',
+      select: '#55b8f5', mock: '#f2b84b',
+    },
+    // Clean hardware lab: off-white canvas, subtle navy grid, white devkit,
+    // navy text, teal accent, generous spacing (DOM spacing in style.css).
+    clean: {
+      bgInner: '#fbfcf8', bgOuter: '#eef0e8', grid: 'rgba(28, 43, 74, 0.06)',
+      boardShadow: 'rgba(28, 43, 74, .18)', boardShadowBlur: 18, boardShadowOffsetY: 6,
+      board0: '#ffffff', board1: '#f4f6f1', board2: '#e6eae0', boardEdge: '#0f766e',
+      boardInner: 'rgba(15, 118, 110, .18)', boardTitle: '#1c2b4a',
+      hole0: '#c8cfc2', hole1: '#5c6b5f',
+      shield0: '#e8ebe4', shield1: '#d3d9cd', shield2: '#b9c2b2', shieldEdge: '#0f766e',
+      shieldStripe: '#0f766e', boardText: '#1c2b4a', boardSub: '#4d5f7f',
+      headerStrip: '#1c2b4a', headerStripEdge: '#1c2b4a',
+      usb0: '#dfe4da', usb1: '#c3cbbd', usb2: '#a7b19f', usbEdge: '#8a9683',
+      usbSlot: '#4d5f7f', usbText: '#4d5f7f', powerLed: '#0f766e', powerGlow: '#0f766e',
+      pinLabel: '#1c2b4a', pinPad: '#0f766e', pinGnd: '#5c6b5f', pinHole: '#fbfcf8',
+      pinStroke: '#0b5349', pinHigh: '#b91c1c', pinLow: '#1d4ed8', pinHighz: '#8494ad',
+      pinGndDrive: '#5c6b5f', pinGlow: 0, inputHigh: '#b45309', inputLow: '#1d4ed8',
+      wireSignal: '#0f766e', wirePart: '#b45309', wireGround: '#5c6b5f',
+      wireGroundShadow: 'rgba(28, 43, 74, .25)', wireHighlight: 'rgba(255, 255, 255, .5)',
+      wireGlow: 0, pending: '#0f766e',
+      lead0: '#8a9683', lead1: '#5c6b5f',
+      ledOff0: '#f3d9d4', ledOff1: '#e5bcb4', ledOff2: '#d6a299', ledRgb: '220, 38, 38',
+      ledEdge: '#b91c1c', ledEdgeLit: '#dc2626', ledBase: '#8a9683',
+      ledText: '#4d5f7f', ledTextLit: '#b91c1c',
+      glow0: '220, 38, 38', glow1: '239, 68, 68', glow2: '248, 113, 113',
+      hot0: '255, 251, 235', hot1: '254, 205, 211', hot2: '252, 165, 165',
+      res0: '#f5f0e4', res1: '#e7dcc4', res2: '#d3c5a3', resEdge: '#8a7a54',
+      resBand: '#1c2b4a', resText: '#1c2b4a',
+      btn0: '#ffffff', btnPressed: '#d7efe9', btnEdge: '#0f766e', btnEdgePressed: '#0b5349',
+      btnPin: '#e8ebe4', btnPinEdge: '#8a9683', btnBar: '#4d5f7f', btnBarPressed: '#0f766e',
+      btnText: '#1c2b4a',
+      term0: '#ffffff', term1: '#0f766e', termHole: '#4d5f7f',
+      select: '#0f766e', mock: '#b45309',
+    },
+    // Bright modular: light gray workspace canvas, compact tiles (DOM),
+    // controlled signal (blue) / device (amber) colors.
+    modular: {
+      bgInner: '#f2f4f6', bgOuter: '#e4e7ea', grid: 'rgba(31, 41, 51, 0.06)',
+      boardShadow: 'rgba(31, 41, 51, .20)', boardShadowBlur: 14, boardShadowOffsetY: 4,
+      board0: '#3b4754', board1: '#2f3a45', board2: '#232c35', boardEdge: '#2f6fed',
+      boardInner: 'rgba(255, 255, 255, .10)', boardTitle: '#f5f7f9',
+      hole0: '#aeb8c2', hole1: '#1f2933',
+      shield0: '#9aa7b4', shield1: '#7b8794', shield2: '#52606d', shieldEdge: '#c3cdd6',
+      shieldStripe: '#f2b84b', boardText: '#ffffff', boardSub: '#c3cdd6',
+      headerStrip: '#1f2933', headerStripEdge: '#52606d',
+      usb0: '#c3cdd6', usb1: '#9aa7b4', usb2: '#7b8794', usbEdge: '#e4e7ea',
+      usbSlot: '#1f2933', usbText: '#c3cdd6', powerLed: '#2f6fed', powerGlow: '#2f6fed',
+      pinLabel: '#e4e7ea', pinPad: '#f2b84b', pinGnd: '#9aa7b4', pinHole: '#1f2933',
+      pinStroke: '#7b8794', pinHigh: '#e12d39', pinLow: '#2f6fed', pinHighz: '#9aa7b4',
+      pinGndDrive: '#7b8794', pinGlow: 0, inputHigh: '#b7791f', inputLow: '#2f6fed',
+      wireSignal: '#2f6fed', wirePart: '#b7791f', wireGround: '#52606d',
+      wireGroundShadow: 'rgba(31, 41, 51, .30)', wireHighlight: 'rgba(255, 255, 255, .35)',
+      wireGlow: 0, pending: '#2f6fed',
+      lead0: '#52606d', lead1: '#9aa7b4',
+      ledOff0: '#5b3a3e', ledOff1: '#42292d', ledOff2: '#2e1d20', ledRgb: '225, 45, 57',
+      ledEdge: '#7b8794', ledEdgeLit: '#e12d39', ledBase: '#9aa7b4',
+      ledText: '#52606d', ledTextLit: '#b91c1c',
+      glow0: '225, 45, 57', glow1: '230, 70, 80', glow2: '240, 100, 110',
+      hot0: '255, 244, 224', hot1: '255, 170, 150', hot2: '255, 90, 70',
+      res0: '#f2b84b', res1: '#d9a43b', res2: '#b7791f', resEdge: '#7b5a18',
+      resBand: '#1f2933', resText: '#1f2933',
+      btn0: '#e4e7ea', btnPressed: '#c9d8f5', btnEdge: '#2f6fed', btnEdgePressed: '#1d4ed8',
+      btnPin: '#f5f7f9', btnPinEdge: '#7b8794', btnBar: '#52606d', btnBarPressed: '#2f6fed',
+      btnText: '#1f2933',
+      term0: '#f5f7f9', term1: '#2f6fed', termHole: '#52606d',
+      select: '#2f6fed', mock: '#b7791f',
+    },
+  };
+
+  function isThemeName(value) {
+    return THEMES.includes(value);
+  }
+
   function validateSnapshot(s) {
     if (!s || typeof s !== 'object') throw new Error('snapshot is not an object');
-    for (const k of ['mock', 'chip', 'board', 'pins', 'parts', 'wires',
-      'selected_part', 'pending_wire', 'catalog', 'run', 'uart', 'uart_bytes', 'diagnostics', 'gpio_events']) {
+    for (const k of ['transport', 'mock', 'epoch', 'scene_rev', 'chip', 'board', 'pins', 'parts', 'wires',
+      'selected_part', 'pending_wire', 'catalog', 'run', 'uart', 'uart_bytes', 'uart_seq', 'diagnostics',
+      'diag_rev', 'circuit', 'uart_baud', 'gpio_events', 'gpio_seq']) {
       if (!(k in s)) throw new Error('snapshot missing field: ' + k);
     }
+    if (s.transport !== 2) throw new Error('unsupported snapshot transport: ' + s.transport);
     if (!Array.isArray(s.pins) || !Array.isArray(s.parts) || !Array.isArray(s.wires)) {
       throw new Error('snapshot pins/parts/wires must be arrays');
     }
@@ -59,6 +187,7 @@
       }
       if (typeof p.pressed !== 'boolean') throw new Error('part pressed must be boolean');
       if (!Array.isArray(p.terminals)) throw new Error('part terminals must be an array');
+      if (!Array.isArray(p.properties)) throw new Error('part properties must be an array');
     }
     for (const w of s.wires) {
       if (!['signal', 'part', 'ground'].includes(w.role)) {
@@ -76,10 +205,40 @@
         throw new Error('run.failure has an invalid shape');
       }
     }
+    if (!s.circuit || typeof s.circuit.summary !== 'string' || typeof s.circuit.issue_count !== 'number') {
+      throw new Error('snapshot circuit summary has an invalid shape');
+    }
+    if (s.uart_baud !== null && typeof s.uart_baud !== 'number') {
+      throw new Error('snapshot uart_baud must be null or a number');
+    }
     return s;
   }
 
-  const pure = { ledColor, ledLevel, pinColor, validateSnapshot };
+  function validateDelta(d) {
+    if (!d || typeof d !== 'object') throw new Error('delta is not an object');
+    for (const k of ['transport', 'epoch', 'scene_rev', 'run', 'pins', 'parts', 'selected_part',
+      'pending_wire', 'uart_seq', 'uart_reset', 'uart_text', 'uart_delta', 'uart_delta_bytes',
+      'gpio_seq', 'gpio_truncated', 'gpio_events', 'diag_rev', 'diagnostics', 'circuit', 'uart_baud']) {
+      if (!(k in d)) throw new Error('delta missing field: ' + k);
+    }
+    if (d.transport !== 2) throw new Error('unsupported delta transport: ' + d.transport);
+    if (!Array.isArray(d.pins) || !Array.isArray(d.parts) || !Array.isArray(d.gpio_events)) {
+      throw new Error('delta pins/parts/gpio_events must be arrays');
+    }
+    if (typeof d.uart_delta !== 'string' || typeof d.uart_text !== 'string' ||
+      typeof d.uart_reset !== 'boolean' || typeof d.uart_seq !== 'number') {
+      throw new Error('delta uart fields have an invalid shape');
+    }
+    if (d.diagnostics !== null && !Array.isArray(d.diagnostics)) {
+      throw new Error('delta diagnostics must be null or an array');
+    }
+    return d;
+  }
+
+  const pure = {
+    ledColor, ledLevel, pinColor, validateSnapshot, validateDelta,
+    THEME_KEY, THEMES, DEFAULT_THEME, THEME_PALETTES, isThemeName,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = pure;
   if (typeof globalThis !== 'undefined') globalThis.WorkbenchShellPure = pure;
 
@@ -90,7 +249,16 @@
   let wasm = null;
   let handle = 0n;
   let chipSlug = 'esp32-c3';
-  let snapshot = null;
+  // Full scene snapshot (geometry/catalog/wiring) and latest volatile state.
+  let scene = null;
+  let vol = null;
+  // Acknowledged transport marks (all stay below 2^53 by Blood construction).
+  const ack = { uartOffset: 0, gpioAfter: 0, diagRev: 0, sceneRev: 0, epoch: -1 };
+  // Display bookkeeping only: accumulated console text and the rolling
+  // window of recent GPIO events rendered in the DOM.
+  let uartText = '';
+  let gpioWindow = [];
+  const GPIO_WINDOW = 4;
   let cursor = { x: 0, y: 0 };
   let drag = null;
   // Transient event-source ownership only; effective pressed state and
@@ -103,15 +271,51 @@
   let running = false;
   let rafId = null;
   let budget = 5000;
-  let placeCount = 0;
   const eventLog = [];
   let catalogSignature = '';
-  let uartSignature = null;
   let diagnosticsSignature = '';
   let eventsSignature = '';
+  let theme = DEFAULT_THEME;
+  let pal = THEME_PALETTES[DEFAULT_THEME];
 
   const canvas = document.getElementById('board-canvas');
   const ctx = canvas.getContext('2d');
+
+  // --- Theme selector: the only persisted host preference ---
+
+  function readStoredTheme() {
+    try {
+      const value = window.localStorage.getItem(THEME_KEY);
+      return isThemeName(value) ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function applyTheme(name) {
+    theme = isThemeName(name) ? name : DEFAULT_THEME;
+    pal = THEME_PALETTES[theme];
+    document.documentElement.dataset.theme = theme;
+    const selector = document.getElementById('theme-select');
+    if (selector && selector.value !== theme) selector.value = theme;
+  }
+
+  function initTheme() {
+    applyTheme(readStoredTheme() || DEFAULT_THEME);
+    const selector = document.getElementById('theme-select');
+    if (!selector) return;
+    selector.addEventListener('change', (ev) => {
+      const value = ev.target.value;
+      if (!isThemeName(value)) return;
+      try {
+        window.localStorage.setItem(THEME_KEY, value);
+      } catch {
+        // Private mode: the theme still applies for this session.
+      }
+      applyTheme(value);
+      refresh();
+    });
+  }
 
   function logEvent(text) {
     eventLog.push(text);
@@ -164,14 +368,15 @@
     try { return fn(b.ptr, b.len); } finally { freeBytes(b); }
   }
 
-  function fetchSnapshot() {
-    if (!wasm || handle === 0n) return null;
-    const needed = wasm.wb_snapshot_json(handle, BigInt(cursor.x), BigInt(cursor.y), 0, 0);
+  // Two-call buffer protocol shared by the full and delta snapshot exports:
+  // empty out -> negated needed size, then fetch into an allocated buffer.
+  function callJson(exportFn, args) {
+    const needed = exportFn(...args, 0, 0);
     if (needed >= 0n) return null;
     const size = Number(-needed);
     const buf = allocBytes(new Uint8Array(size));
     try {
-      const written = wasm.wb_snapshot_json(handle, BigInt(cursor.x), BigInt(cursor.y), buf.ptr, buf.len);
+      const written = exportFn(...args, buf.ptr, buf.len);
       if (written !== BigInt(size)) return null;
       return JSON.parse(new TextDecoder().decode(memory().subarray(buf.ptr, buf.ptr + size)));
     } finally {
@@ -179,26 +384,96 @@
     }
   }
 
-  function hitTerminal(x, y) {
-    const r = wasm.wb_hit_terminal(handle, BigInt(x), BigInt(y), 0, 0);
-    if (r === 0n || r === -1n) return null;
-    const needed = Number(-r - 1n);
-    const buf = allocBytes(new Uint8Array(needed));
-    try {
-      const w = wasm.wb_hit_terminal(handle, BigInt(x), BigInt(y), buf.ptr, buf.len);
-      if (w !== BigInt(needed)) return null;
-      return new TextDecoder().decode(memory().subarray(buf.ptr, buf.ptr + needed));
-    } finally {
-      freeBytes(buf);
+  function fetchFullSnapshot() {
+    if (!wasm || handle === 0n) return null;
+    const snap = callJson(wasm.wb_snapshot_json, [handle, BigInt(cursor.x), BigInt(cursor.y)]);
+    if (!snap) return null;
+    applyFullSnapshot(snap);
+    return snap;
+  }
+
+  function fetchDelta() {
+    if (!wasm || handle === 0n || !scene) return null;
+    const d = callJson(wasm.wb_snapshot_delta_json, [
+      handle, BigInt(cursor.x), BigInt(cursor.y),
+      BigInt(ack.uartOffset), BigInt(ack.gpioAfter), BigInt(ack.diagRev),
+    ]);
+    if (!d) return null;
+    return validateDelta(d);
+  }
+
+  // --- Snapshot application: full scene vs incremental delta ---
+
+  function applyFullSnapshot(snap) {
+    validateSnapshot(snap);
+    scene = snap;
+    vol = {
+      run: snap.run,
+      pins: snap.pins.map((p) => ({ id: p.id, drive: p.drive, input_level: p.input_level })),
+      parts: snap.parts.map((p) => ({
+        id: p.id, label: p.label, brightness: p.brightness, pressed: p.pressed,
+      })),
+      selected_part: snap.selected_part,
+      pending_wire: snap.pending_wire,
+      circuit: snap.circuit,
+      uart_baud: snap.uart_baud,
+    };
+    ack.uartOffset = snap.uart_seq;
+    ack.gpioAfter = snap.gpio_seq;
+    ack.diagRev = snap.diag_rev;
+    ack.sceneRev = snap.scene_rev;
+    ack.epoch = snap.epoch;
+    uartText = snap.uart;
+    gpioWindow = (snap.gpio_events || []).slice(-GPIO_WINDOW);
+    syncUartDom();
+    syncDiagnosticsDom(snap.diagnostics);
+    syncGpioDom();
+    render();
+  }
+
+  function applyDelta(d) {
+    // The delta's pin/part entries have exactly the volatile projection
+    // shape, so the shell replaces its display copies wholesale; it never
+    // writes individual electrical state fields.
+    vol.run = d.run;
+    vol.pins = d.pins;
+    vol.parts = d.parts;
+    vol.selected_part = d.selected_part;
+    vol.pending_wire = d.pending_wire;
+    vol.circuit = d.circuit;
+    vol.uart_baud = d.uart_baud;
+    ack.sceneRev = d.scene_rev;
+    // UART history: replace on reset, append the exact suffix otherwise.
+    // Blood guarantees the appended text rebuilds its full lossy rendering.
+    if (d.uart_reset) uartText = d.uart_text;
+    else if (d.uart_delta) uartText += d.uart_delta;
+    ack.uartOffset = d.uart_seq;
+    syncUartDom();
+    // GPIO history: append only events newer than the acknowledged mark.
+    if (d.gpio_events.length) {
+      gpioWindow = gpioWindow.concat(d.gpio_events).slice(-GPIO_WINDOW);
     }
+    ack.gpioAfter = d.gpio_seq;
+    syncGpioDom();
+    // Diagnostics are change-driven: null means "unchanged, do not resend".
+    if (d.diagnostics !== null) syncDiagnosticsDom(d.diagnostics);
+    ack.diagRev = d.diag_rev;
+    syncStatusLabels();
+    render();
   }
 
   function refresh() {
-    const snap = fetchSnapshot();
-    if (snap) {
-      snapshot = snap;
-      render(snap);
+    if (!wasm || handle === 0n) return;
+    if (!scene) { fetchFullSnapshot(); return; }
+    const d = fetchDelta();
+    if (!d) return;
+    // Epoch restart (firmware load/reset), scene mutation, or lost GPIO
+    // history all require a full scene resync from Blood.
+    if (d.epoch !== ack.epoch || d.scene_rev !== ack.sceneRev || d.gpio_truncated) {
+      fetchFullSnapshot();
+      return;
     }
+    applyDelta(d);
   }
 
   function newSession(slug) {
@@ -210,15 +485,78 @@
     handle = withString(slug, (p, n) => wasm.wb_new(p, n));
     drag = null;
     activeButtonSources.clear();
-    placeCount = 0;
+    scene = null;
+    vol = null;
+    ack.uartOffset = 0;
+    ack.gpioAfter = 0;
+    ack.diagRev = 0;
+    ack.sceneRev = 0;
+    ack.epoch = -1;
+    uartText = '';
+    gpioWindow = [];
     catalogSignature = '';
-    uartSignature = null;
     diagnosticsSignature = '';
     eventsSignature = '';
+    syncUartDom();
+    syncDiagnosticsDom([]);
+    syncGpioDom();
     refresh();
   }
 
-  // --- Canvas rendering: snapshot fields only ---
+  // --- DOM sync helpers (display bookkeeping only) ---
+
+  function syncUartDom() {
+    const consoleEl = document.getElementById('uart-console');
+    if (consoleEl.textContent !== uartText) {
+      consoleEl.textContent = uartText;
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+    }
+  }
+
+  function syncDiagnosticsDom(diags) {
+    const next = JSON.stringify(diags);
+    if (next === diagnosticsSignature) return;
+    diagnosticsSignature = next;
+    const el = document.getElementById('diagnostics');
+    el.textContent = '';
+    for (const d of diags) {
+      const li = document.createElement('li');
+      li.textContent = d;
+      el.appendChild(li);
+    }
+  }
+
+  function syncGpioDom() {
+    const next = JSON.stringify(gpioWindow);
+    if (next === eventsSignature) return;
+    eventsSignature = next;
+    const events = document.getElementById('gpio-events');
+    events.textContent = '';
+    for (const ev of gpioWindow) {
+      const li = document.createElement('li');
+      li.className = ev.high ? 'high' : 'low';
+      li.title = 'sequence #' + ev.seq;
+      li.textContent = 'GPIO' + ev.pin + ' -> ' + (ev.high ? 'HIGH' : 'LOW');
+      events.appendChild(li);
+    }
+  }
+
+  // Truthful status labels derived from the Blood snapshot: the baud rate is
+  // shown only when the core model configures one, and the circuit summary is
+  // Blood's modeled-subset report, never a hard-coded electrical OK.
+  function syncStatusLabels() {
+    if (!vol) return;
+    const baud = document.getElementById('uart-baud');
+    if (baud) {
+      baud.textContent = (vol.uart_baud === null || vol.uart_baud === undefined)
+        ? 'baud unmodeled'
+        : vol.uart_baud + ' baud';
+    }
+    const summary = document.getElementById('circuit-summary');
+    if (summary && vol.circuit) summary.textContent = vol.circuit.summary;
+  }
+
+  // --- Canvas rendering: snapshot fields + theme palette only ---
 
   function roundedRectPath(x, y, w, h, r) {
     const radius = Math.max(0, Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2));
@@ -237,11 +575,11 @@
 
   function drawBackground() {
     const bg = ctx.createRadialGradient(650, 230, 30, 480, 270, 650);
-    bg.addColorStop(0, '#18242a');
-    bg.addColorStop(1, '#0d1418');
+    bg.addColorStop(0, pal.bgInner);
+    bg.addColorStop(1, pal.bgOuter);
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.strokeStyle = 'rgba(104, 137, 153, 0.055)';
+    ctx.strokeStyle = pal.grid;
     ctx.lineWidth = 1;
     for (let x = 0; x <= canvas.width; x += 32) {
       ctx.beginPath(); ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, canvas.height); ctx.stroke();
@@ -263,7 +601,7 @@
     }
   }
 
-  function drawWires(s) {
+  function drawWires(s, v) {
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -271,32 +609,32 @@
       traceWire(w);
       if (w.role === 'ground') {
         ctx.shadowBlur = 0;
-        ctx.strokeStyle = 'rgba(0, 0, 0, .72)';
+        ctx.strokeStyle = pal.wireGroundShadow;
         ctx.lineWidth = 8;
         ctx.stroke();
         traceWire(w);
-        ctx.strokeStyle = '#59646e';
+        ctx.strokeStyle = pal.wireGround;
         ctx.lineWidth = 3;
         ctx.stroke();
       } else {
-        const color = w.role === 'signal' ? '#35d583' : '#e8b84e';
+        const color = w.role === 'signal' ? pal.wireSignal : pal.wirePart;
         ctx.shadowColor = color;
-        ctx.shadowBlur = 7;
+        ctx.shadowBlur = pal.wireGlow;
         ctx.strokeStyle = color;
         ctx.lineWidth = 4;
         ctx.stroke();
         ctx.shadowBlur = 0;
         traceWire(w);
-        ctx.strokeStyle = 'rgba(255, 255, 255, .24)';
+        ctx.strokeStyle = pal.wireHighlight;
         ctx.lineWidth = 1;
         ctx.stroke();
       }
     }
-    if (s.pending_wire) {
-      const p = s.pending_wire;
+    if (v.pending_wire) {
+      const p = v.pending_wire;
       ctx.setLineDash([8, 6]);
       ctx.shadowBlur = 0;
-      ctx.strokeStyle = '#55b8f5';
+      ctx.strokeStyle = pal.pending;
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(p.from_x, p.from_y);
@@ -309,36 +647,36 @@
   function drawBoard(s) {
     const b = s.board;
     ctx.save();
-    ctx.shadowColor = 'rgba(0, 0, 0, .55)';
-    ctx.shadowBlur = 22;
-    ctx.shadowOffsetY = 9;
+    ctx.shadowColor = pal.boardShadow;
+    ctx.shadowBlur = pal.boardShadowBlur;
+    ctx.shadowOffsetY = pal.boardShadowOffsetY;
     roundedRectPath(b.x, b.y, b.w, b.h, 13);
     const pcb = ctx.createLinearGradient(b.x, b.y, b.x + b.w, b.y + b.h);
-    pcb.addColorStop(0, '#1d5a46');
-    pcb.addColorStop(0.55, '#123e33');
-    pcb.addColorStop(1, '#0b2b26');
+    pcb.addColorStop(0, pal.board0);
+    pcb.addColorStop(0.55, pal.board1);
+    pcb.addColorStop(1, pal.board2);
     ctx.fillStyle = pcb;
     ctx.fill();
     ctx.shadowBlur = 0;
     ctx.shadowOffsetY = 0;
-    ctx.strokeStyle = '#2f7158';
+    ctx.strokeStyle = pal.boardEdge;
     ctx.lineWidth = 2;
     ctx.stroke();
 
     roundedRectPath(b.x + 9, b.y + 9, b.w - 18, b.h - 18, 8);
-    ctx.strokeStyle = 'rgba(211, 235, 220, .13)';
+    ctx.strokeStyle = pal.boardInner;
     ctx.lineWidth = 1;
     ctx.stroke();
 
     for (const [hx, hy] of [[b.x + 16, b.y + 16], [b.x + b.w - 16, b.y + 16],
       [b.x + 16, b.y + b.h - 16], [b.x + b.w - 16, b.y + b.h - 16]]) {
       ctx.beginPath(); ctx.arc(hx, hy, 7, 0, Math.PI * 2);
-      ctx.fillStyle = '#b8c2b8'; ctx.fill();
+      ctx.fillStyle = pal.hole0; ctx.fill();
       ctx.beginPath(); ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#101a19'; ctx.fill();
+      ctx.fillStyle = pal.hole1; ctx.fill();
     }
 
-    ctx.fillStyle = '#d5e4da';
+    ctx.fillStyle = pal.boardTitle;
     ctx.font = '600 10px ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.fillText('BLOOD DEVKIT', b.x + b.w / 2, b.y + 27);
@@ -350,15 +688,15 @@
     const mh = 76;
     roundedRectPath(mx, my, mw, mh, 4);
     const shield = ctx.createLinearGradient(mx, my, mx + mw, my + mh);
-    shield.addColorStop(0, '#7a858a');
-    shield.addColorStop(0.45, '#4a565c');
-    shield.addColorStop(1, '#2c383e');
+    shield.addColorStop(0, pal.shield0);
+    shield.addColorStop(0.45, pal.shield1);
+    shield.addColorStop(1, pal.shield2);
     ctx.fillStyle = shield;
     ctx.fill();
-    ctx.strokeStyle = '#929da1';
+    ctx.strokeStyle = pal.shieldEdge;
     ctx.lineWidth = 1;
     ctx.stroke();
-    ctx.strokeStyle = '#b8a76a';
+    ctx.strokeStyle = pal.shieldStripe;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(mx + 12, my + 10);
@@ -367,10 +705,10 @@
     ctx.lineTo(mx + 12, my + 17);
     ctx.closePath();
     ctx.stroke();
-    ctx.fillStyle = '#edf2f1';
+    ctx.fillStyle = pal.boardText;
     ctx.font = '700 17px ui-sans-serif, system-ui';
     ctx.fillText(b.label, mx + mw / 2, my + 43);
-    ctx.fillStyle = '#c3d0d2';
+    ctx.fillStyle = pal.boardSub;
     ctx.font = '8px ui-monospace, monospace';
     ctx.fillText('BLOOD RISC-V · EMULATED', mx + mw / 2, my + 59);
 
@@ -380,9 +718,9 @@
     const maxY = Math.max(...gpioPins.map((p) => p.y)) + 11;
     for (const x of [b.x - 7, b.x + b.w - 7]) {
       roundedRectPath(x, minY, 14, maxY - minY, 3);
-      ctx.fillStyle = '#101a1b';
+      ctx.fillStyle = pal.headerStrip;
       ctx.fill();
-      ctx.strokeStyle = '#425149';
+      ctx.strokeStyle = pal.headerStripEdge;
       ctx.stroke();
     }
 
@@ -391,55 +729,68 @@
     const uy = b.y + b.h - 39;
     roundedRectPath(ux, uy, 62, 31, 4);
     const metal = ctx.createLinearGradient(ux, uy, ux, uy + 31);
-    metal.addColorStop(0, '#aeb9bd');
-    metal.addColorStop(0.5, '#56636a');
-    metal.addColorStop(1, '#2b363c');
+    metal.addColorStop(0, pal.usb0);
+    metal.addColorStop(0.5, pal.usb1);
+    metal.addColorStop(1, pal.usb2);
     ctx.fillStyle = metal;
     ctx.fill();
-    ctx.strokeStyle = '#c3ccd0';
+    ctx.strokeStyle = pal.usbEdge;
     ctx.stroke();
     roundedRectPath(ux + 8, uy + 7, 46, 17, 2);
-    ctx.fillStyle = '#172128';
+    ctx.fillStyle = pal.usbSlot;
     ctx.fill();
-    ctx.fillStyle = '#a9bdb3';
+    ctx.fillStyle = pal.usbText;
     ctx.font = '8px ui-monospace, monospace';
     ctx.fillText('UART0 · USB', b.x + b.w / 2, uy - 7);
-    ctx.shadowColor = '#42d392';
+    ctx.shadowColor = pal.powerGlow;
     ctx.shadowBlur = 9;
     ctx.beginPath(); ctx.arc(b.x + 27, b.y + b.h - 27, 3.5, 0, Math.PI * 2);
-    ctx.fillStyle = '#63e6a5'; ctx.fill();
+    ctx.fillStyle = pal.powerLed; ctx.fill();
     ctx.restore();
   }
 
-  function drawPins(s) {
+  function driveColor(drive) {
+    switch (drive) {
+      case 'high': return pal.pinHigh;
+      case 'low': return pal.pinLow;
+      case 'gnd': return pal.pinGndDrive;
+      default: return pal.pinHighz;
+    }
+  }
+
+  function drawPins(s, v) {
     const b = s.board;
+    const states = new Map(v.pins.map((p) => [p.id, p]));
     ctx.save();
     ctx.font = '9px ui-monospace, monospace';
     for (const pin of s.pins) {
+      const st = states.get(pin.id);
+      const drive = st ? st.drive : 'highz';
+      const inputLevel = st ? st.input_level : null;
       const left = pin.x <= b.x + b.w / 2;
-      ctx.fillStyle = '#c6d5cc';
+      ctx.fillStyle = pal.pinLabel;
       ctx.textAlign = left ? 'left' : 'right';
       ctx.fillText(pin.label, pin.x + (left ? 11 : -11), pin.y + 3);
 
-      if (pin.drive === 'high' || pin.drive === 'low') {
-        ctx.shadowColor = pinColor(pin.drive);
-        ctx.shadowBlur = 12;
+      if (drive === 'high' || drive === 'low') {
+        ctx.shadowColor = driveColor(drive);
+        ctx.shadowBlur = pal.pinGlow;
       } else {
         ctx.shadowBlur = 0;
       }
       ctx.beginPath(); ctx.arc(pin.x, pin.y, 6, 0, Math.PI * 2);
-      ctx.fillStyle = pin.id === 'gnd' ? '#aeb8bd' : '#d8b75e';
+      ctx.fillStyle = pin.id === 'gnd' ? pal.pinGnd : pal.pinPad;
       ctx.fill();
       ctx.shadowBlur = 0;
-      ctx.strokeStyle = pin.drive === 'high' || pin.drive === 'low' ? pinColor(pin.drive) : '#6f5c2d';
-      ctx.lineWidth = pin.drive === 'high' || pin.drive === 'low' ? 2 : 1;
+      ctx.strokeStyle = drive === 'high' || drive === 'low' ? driveColor(drive) : pal.pinStroke;
+      ctx.lineWidth = drive === 'high' || drive === 'low' ? 2 : 1;
       ctx.stroke();
       ctx.beginPath(); ctx.arc(pin.x, pin.y, 2.3, 0, Math.PI * 2);
-      ctx.fillStyle = '#152027';
+      ctx.fillStyle = pal.pinHole;
       ctx.fill();
-      if (pin.input_level === true || pin.input_level === false) {
+      if (inputLevel === true || inputLevel === false) {
         ctx.beginPath(); ctx.arc(pin.x, pin.y, 9, 0, Math.PI * 2);
-        ctx.strokeStyle = pin.input_level ? '#f2b84b' : '#55b8f5';
+        ctx.strokeStyle = inputLevel ? pal.inputHigh : pal.inputLow;
         ctx.lineWidth = 2;
         ctx.stroke();
       }
@@ -449,9 +800,9 @@
 
   function strokeLead(x1, y1, x2, y2) {
     ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
-    ctx.strokeStyle = '#3c484f'; ctx.lineWidth = 5; ctx.stroke();
+    ctx.strokeStyle = pal.lead0; ctx.lineWidth = 5; ctx.stroke();
     ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
-    ctx.strokeStyle = '#b8c2c7'; ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.strokeStyle = pal.lead1; ctx.lineWidth = 2.5; ctx.stroke();
   }
 
   function ledDomePath(x, y) {
@@ -462,10 +813,12 @@
     ctx.closePath();
   }
 
-  function drawLed(part, selected) {
+  function drawLed(part, state, selected) {
     const x = part.x;
     const y = part.y;
-    const level = ledLevel(part.brightness);
+    const brightness = state ? state.brightness : 0;
+    const label = state ? state.label : part.label;
+    const level = ledLevel(brightness);
     const anode = part.terminals.find((t) => t.terminal === 'anode');
     const cathode = part.terminals.find((t) => t.terminal === 'cathode');
     if (anode) strokeLead(anode.x, anode.y, x - 12, y + 22);
@@ -474,46 +827,47 @@
     if (level > 0.005) {
       const radius = 72 + 38 * level;
       const glow = ctx.createRadialGradient(x, y - 4, 3, x, y - 4, radius);
-      glow.addColorStop(0, 'rgba(255, 82, 60, ' + (0.48 * level).toFixed(3) + ')');
-      glow.addColorStop(0.28, 'rgba(255, 55, 42, ' + (0.25 * level).toFixed(3) + ')');
-      glow.addColorStop(1, 'rgba(255, 40, 30, 0)');
+      glow.addColorStop(0, 'rgba(' + pal.glow0 + ', ' + (0.48 * level).toFixed(3) + ')');
+      glow.addColorStop(0.28, 'rgba(' + pal.glow1 + ', ' + (0.25 * level).toFixed(3) + ')');
+      glow.addColorStop(1, 'rgba(' + pal.glow2 + ', 0)');
       ctx.fillStyle = glow;
       ctx.fillRect(x - radius, y - 4 - radius, radius * 2, radius * 2);
     }
 
     ledDomePath(x, y);
     const off = ctx.createLinearGradient(x - 25, y - 30, x + 25, y + 22);
-    off.addColorStop(0, '#54262b');
-    off.addColorStop(0.55, '#2b151b');
-    off.addColorStop(1, '#160e13');
+    off.addColorStop(0, pal.ledOff0);
+    off.addColorStop(0.55, pal.ledOff1);
+    off.addColorStop(1, pal.ledOff2);
     ctx.fillStyle = off;
     ctx.fill();
     if (level > 0.005) {
       ledDomePath(x, y);
-      ctx.fillStyle = ledColor(part.brightness);
+      const alpha = 0.10 + 0.90 * level;
+      ctx.fillStyle = 'rgba(' + pal.ledRgb + ', ' + alpha.toFixed(3) + ')';
       ctx.fill();
       const hot = ctx.createRadialGradient(x - 9, y - 13, 1, x - 4, y - 7, 38);
-      hot.addColorStop(0, 'rgba(255, 244, 224, ' + (0.88 * level).toFixed(3) + ')');
-      hot.addColorStop(0.35, 'rgba(255, 154, 125, ' + (0.42 * level).toFixed(3) + ')');
-      hot.addColorStop(1, 'rgba(255, 80, 60, 0)');
+      hot.addColorStop(0, 'rgba(' + pal.hot0 + ', ' + (0.88 * level).toFixed(3) + ')');
+      hot.addColorStop(0.35, 'rgba(' + pal.hot1 + ', ' + (0.42 * level).toFixed(3) + ')');
+      hot.addColorStop(1, 'rgba(' + pal.hot2 + ', 0)');
       ledDomePath(x, y);
       ctx.fillStyle = hot;
       ctx.fill();
     }
     ledDomePath(x, y);
-    ctx.strokeStyle = selected ? '#55b8f5' : (level > 0.05 ? '#ff9b88' : '#74404a');
+    ctx.strokeStyle = selected ? pal.select : (level > 0.05 ? pal.ledEdgeLit : pal.ledEdge);
     ctx.lineWidth = selected ? 2.5 : 1.5;
     ctx.stroke();
     ctx.beginPath();
     ctx.moveTo(x - 29, y + 23); ctx.lineTo(x + 29, y + 23);
-    ctx.strokeStyle = selected ? '#55b8f5' : '#8b5158';
+    ctx.strokeStyle = selected ? pal.select : pal.ledBase;
     ctx.lineWidth = 4;
     ctx.stroke();
 
-    ctx.fillStyle = level > 0.05 ? '#ffd5ca' : '#a77a80';
+    ctx.fillStyle = level > 0.05 ? pal.ledTextLit : pal.ledText;
     ctx.font = '600 11px ui-monospace, monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(part.label + ' · ' + part.brightness + '/1000', x, y - 45);
+    ctx.fillText(label + ' · ' + brightness + '/1000', x, y - 45);
   }
 
   function drawResistor(part, selected) {
@@ -525,12 +879,12 @@
     if (b) strokeLead(b.x, b.y, x + part.w / 2, y);
     roundedRectPath(x - part.w / 2, y - part.h / 2, part.w, part.h, 9);
     const body = ctx.createLinearGradient(x, y - part.h / 2, x, y + part.h / 2);
-    body.addColorStop(0, '#e0cda7');
-    body.addColorStop(0.45, '#c7ae82');
-    body.addColorStop(1, '#8f7652');
+    body.addColorStop(0, pal.res0);
+    body.addColorStop(0.45, pal.res1);
+    body.addColorStop(1, pal.res2);
     ctx.fillStyle = body;
     ctx.fill();
-    ctx.strokeStyle = selected ? '#55b8f5' : '#6f5d40';
+    ctx.strokeStyle = selected ? pal.select : pal.resEdge;
     ctx.lineWidth = selected ? 2.5 : 1.4;
     ctx.stroke();
     ctx.save();
@@ -538,58 +892,62 @@
     ctx.clip();
     // Neutral decorative bands; the actual value always comes from Blood's label.
     for (const [dx, width] of [[-24, 7], [-7, 7], [12, 7], [29, 5]]) {
-      ctx.fillStyle = '#46515a';
+      ctx.fillStyle = pal.resBand;
       ctx.fillRect(x + dx, y - part.h / 2, width, part.h);
     }
     ctx.restore();
-    ctx.fillStyle = '#e2d3b6';
+    ctx.fillStyle = pal.resText;
     ctx.font = '600 11px ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.fillText(part.label.replace('ohm', 'Ω'), x, y - part.h / 2 - 11);
   }
 
-  function drawButton(part, selected) {
+  function drawButton(part, state, selected) {
     const x = part.x;
     const y = part.y;
+    const pressed = state ? state.pressed : false;
+    const label = state ? state.label : part.label;
     const a = part.terminals.find((t) => t.terminal === 'a');
     const b = part.terminals.find((t) => t.terminal === 'b');
     if (a) strokeLead(a.x, a.y, x - part.w / 2, y);
     if (b) strokeLead(b.x, b.y, x + part.w / 2, y);
     roundedRectPath(x - part.w / 2, y - part.h / 2, part.w, part.h, 10);
-    ctx.fillStyle = part.pressed ? '#244c42' : '#303b44';
+    ctx.fillStyle = pressed ? pal.btnPressed : pal.btn0;
     ctx.fill();
-    ctx.strokeStyle = selected ? '#55b8f5' : (part.pressed ? '#42d392' : '#73818c');
-    ctx.lineWidth = selected || part.pressed ? 2.5 : 1.5;
+    ctx.strokeStyle = selected ? pal.select : (pressed ? pal.btnEdgePressed : pal.btnEdge);
+    ctx.lineWidth = selected || pressed ? 2.5 : 1.5;
     ctx.stroke();
     for (const dx of [-17, 17]) {
       ctx.beginPath(); ctx.arc(x + dx, y + 9, 5, 0, Math.PI * 2);
-      ctx.fillStyle = '#c5d0d6'; ctx.fill();
-      ctx.strokeStyle = '#53616b'; ctx.lineWidth = 1; ctx.stroke();
+      ctx.fillStyle = pal.btnPin; ctx.fill();
+      ctx.strokeStyle = pal.btnPinEdge; ctx.lineWidth = 1; ctx.stroke();
     }
     ctx.beginPath();
-    ctx.moveTo(x - 20, y - 8 + (part.pressed ? 7 : 0));
-    ctx.lineTo(x + 20, y - 8 + (part.pressed ? 7 : 0));
-    ctx.strokeStyle = part.pressed ? '#78e3b1' : '#aebac2';
+    ctx.moveTo(x - 20, y - 8 + (pressed ? 7 : 0));
+    ctx.lineTo(x + 20, y - 8 + (pressed ? 7 : 0));
+    ctx.strokeStyle = pressed ? pal.btnBarPressed : pal.btnBar;
     ctx.lineWidth = 5;
     ctx.stroke();
-    ctx.fillStyle = '#d5e0e6';
+    ctx.fillStyle = pal.btnText;
     ctx.font = '600 11px ui-monospace, monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(part.label, x, y - part.h / 2 - 11);
+    ctx.fillText(label, x, y - part.h / 2 - 11);
   }
 
-  function drawParts(s) {
+  function drawParts(s, v) {
+    const states = new Map(v.parts.map((p) => [p.id, p]));
     ctx.save();
     ctx.lineCap = 'round';
     for (const part of s.parts) {
-      const selected = s.selected_part === part.id;
-      if (part.kind === 'led') drawLed(part, selected);
+      const state = states.get(part.id);
+      const selected = v.selected_part === part.id;
+      if (part.kind === 'led') drawLed(part, state, selected);
       else if (part.kind === 'resistor') drawResistor(part, selected);
-      else if (part.kind === 'button') drawButton(part, selected);
+      else if (part.kind === 'button') drawButton(part, state, selected);
       if (selected) {
         ctx.save();
         ctx.setLineDash([5, 4]);
-        ctx.strokeStyle = '#55b8f5';
+        ctx.strokeStyle = pal.select;
         ctx.lineWidth = 1;
         roundedRectPath(part.x - part.w / 2 - 8, part.y - part.h / 2 - 8, part.w + 16, part.h + 16, 8);
         ctx.stroke();
@@ -597,33 +955,36 @@
       }
       for (const t of part.terminals) {
         ctx.beginPath(); ctx.arc(t.x, t.y, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#d5dde1'; ctx.fill();
-        ctx.strokeStyle = selected ? '#55b8f5' : '#52616b'; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.fillStyle = pal.term0; ctx.fill();
+        ctx.strokeStyle = selected ? pal.select : pal.term1; ctx.lineWidth = 1.5; ctx.stroke();
         ctx.beginPath(); ctx.arc(t.x, t.y, 1.7, 0, Math.PI * 2);
-        ctx.fillStyle = '#56656e'; ctx.fill();
+        ctx.fillStyle = pal.termHole; ctx.fill();
       }
     }
     ctx.restore();
   }
 
-  function render(s) {
-    validateSnapshot(s);
+  function render() {
+    if (!scene || !vol) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     drawBackground();
-    drawWires(s);
-    drawBoard(s);
-    drawPins(s);
-    drawParts(s);
-    if (s.mock) {
-      ctx.fillStyle = '#f2b84b';
+    drawWires(scene, vol);
+    drawBoard(scene);
+    drawPins(scene, vol);
+    drawParts(scene, vol);
+    if (scene.mock) {
+      ctx.fillStyle = pal.mock;
       ctx.font = '600 13px ui-monospace, monospace';
       ctx.textAlign = 'center';
       ctx.fillText('MOCK SNAPSHOT · LAYOUT ONLY · NO SIMULATION', canvas.width / 2, 24);
     }
-    renderPanels(s);
+    renderPanels();
   }
 
-  function renderPanels(s) {
+  function renderPanels() {
+    if (!scene || !vol) return;
+    const s = scene;
+    const v = vol;
     const nextCatalogSignature = JSON.stringify(s.catalog);
     if (nextCatalogSignature !== catalogSignature) {
       catalogSignature = nextCatalogSignature;
@@ -653,48 +1014,16 @@
     }
 
     const runStatus = document.getElementById('run-status');
-    runStatus.textContent = s.run.status;
-    const runClass = s.run.running ? ' running' : (s.run.status === 'failed' ? ' error' : (s.run.status.startsWith('halted') ? ' halted' : ''));
+    runStatus.textContent = v.run.status;
+    const runClass = v.run.running ? ' running' : (v.run.status === 'failed' ? ' error' : (v.run.status.startsWith('halted') ? ' halted' : ''));
     runStatus.className = 'status-pill' + runClass;
-    document.getElementById('btn-run').textContent = s.run.running ? '● Running' : '▶ Run';
+    document.getElementById('btn-run').textContent = v.run.running ? '● Running' : '▶ Run';
     document.getElementById('status-pc').textContent =
-      s.run.pc === 0 ? '-' : '0x' + Number(s.run.pc).toString(16);
-    document.getElementById('status-instructions').textContent = String(s.run.instructions);
-    document.getElementById('status-state').textContent = s.run.status;
+      v.run.pc === 0 ? '-' : '0x' + Number(v.run.pc).toString(16);
+    document.getElementById('status-instructions').textContent = String(v.run.instructions);
+    document.getElementById('status-state').textContent = v.run.status;
 
-    if (s.uart !== uartSignature) {
-      uartSignature = s.uart;
-      const consoleEl = document.getElementById('uart-console');
-      consoleEl.textContent = s.uart;
-      consoleEl.scrollTop = consoleEl.scrollHeight;
-    }
-
-    const nextDiagnostics = JSON.stringify(s.diagnostics);
-    if (nextDiagnostics !== diagnosticsSignature) {
-      diagnosticsSignature = nextDiagnostics;
-      const diags = document.getElementById('diagnostics');
-      diags.textContent = '';
-      for (const d of s.diagnostics) {
-        const li = document.createElement('li');
-        li.textContent = d;
-        diags.appendChild(li);
-      }
-    }
-
-    const recent = (s.gpio_events || []).slice(-4);
-    const nextEvents = JSON.stringify(recent);
-    if (nextEvents !== eventsSignature) {
-      eventsSignature = nextEvents;
-      const events = document.getElementById('gpio-events');
-      events.textContent = '';
-      for (const ev of recent) {
-        const li = document.createElement('li');
-        li.className = ev.high ? 'high' : 'low';
-        li.title = 'sequence #' + ev.seq;
-        li.textContent = 'GPIO' + ev.pin + ' -> ' + (ev.high ? 'HIGH' : 'LOW');
-        events.appendChild(li);
-      }
-    }
+    syncStatusLabels();
 
     if (s.mock) setBanner('MOCK · layout only', 'error');
     else setBanner('LIVE · Blood/Wasm core (' + s.chip + ')', 'live');
@@ -710,14 +1039,26 @@
     };
   }
 
+  function hitTerminal(x, y) {
+    const r = wasm.wb_hit_terminal(handle, BigInt(x), BigInt(y), 0, 0);
+    if (r === 0n || r === -1n) return null;
+    const needed = Number(-r - 1n);
+    const buf = allocBytes(new Uint8Array(needed));
+    try {
+      const w = wasm.wb_hit_terminal(handle, BigInt(x), BigInt(y), buf.ptr, buf.len);
+      if (w !== BigInt(needed)) return null;
+      return new TextDecoder().decode(memory().subarray(buf.ptr, buf.ptr + needed));
+    } finally {
+      freeBytes(buf);
+    }
+  }
+
+  // Catalog clicks forward only the kind: the placement position policy and
+  // Button selection live in Blood (wb_place_part, web/src/placement.blood).
   function onCatalogClick(kind) {
     if (!wasm || handle === 0n) return;
-    const x = Math.min(820, 450 + (placeCount % 3) * 140);
-    const y = Math.min(450, 300 + Math.floor(placeCount / 3) * 100);
-    placeCount++;
-    const id = withString(kind, (p, n) => wasm.wb_add_part(handle, p, n, BigInt(x), BigInt(y)));
-    if (kind === 'button' && id > 0n) wasm.wb_select(handle, id);
-    logEvent('add-part ' + kind + ' -> id ' + id);
+    const id = withString(kind, (p, n) => wasm.wb_place_part(handle, p, n));
+    logEvent('add-part ' + kind + ' -> ' + id);
     refresh();
   }
 
@@ -728,7 +1069,7 @@
     canvas.setPointerCapture(ev.pointerId);
     const ref = hitTerminal(p.x, p.y);
     if (ref !== null) {
-      if (snapshot && snapshot.pending_wire) {
+      if (vol && vol.pending_wire) {
         const wid = withString(ref, (q, n) => wasm.wb_complete_wire(handle, q, n));
         logEvent('complete-wire ' + ref + ' -> ' + wid);
       } else {
@@ -750,7 +1091,7 @@
     const partId = wasm.wb_hit_part(handle, BigInt(p.x), BigInt(p.y));
     if (partId > 0n) {
       wasm.wb_select(handle, partId);
-      const part = snapshot && snapshot.parts.find((item) => item.id === Number(partId));
+      const part = scene && scene.parts.find((item) => item.id === Number(partId));
       drag = part ? { partId, dx: p.x - part.x, dy: p.y - part.y } : null;
       logEvent('select/drag part ' + partId);
     } else {
@@ -837,7 +1178,7 @@
     const sourceId = keyboardSourceId(ev);
     if (activeButtonSources.has(sourceId)) return;
     const rc = wasm.wb_set_selected_button_source(handle, sourceId, 1n);
-    if (rc === 1 && snapshot) activeButtonSources.set(sourceId, BigInt(snapshot.selected_part));
+    if (rc === 1 && vol) activeButtonSources.set(sourceId, BigInt(vol.selected_part));
     logEvent('button-key-down -> ' + rc);
     refresh();
   });
@@ -869,8 +1210,8 @@
 
   function startRunLoop() {
     if (rafId !== null || !wasm || handle === 0n) return;
-    if (snapshot && snapshot.run.failure) {
-      logEvent('run blocked: ' + snapshot.run.failure.kind);
+    if (vol && vol.run.failure) {
+      logEvent('run blocked: ' + vol.run.failure.kind);
       refresh();
       return;
     }
@@ -880,10 +1221,10 @@
       if (!running || !wasm || handle === 0n) { rafId = null; return; }
       wasm.wb_step(handle, BigInt(budget));
       refresh();
-      if (snapshot && (snapshot.run.failure || snapshot.run.status.startsWith('halted'))) {
+      if (vol && (vol.run.failure || vol.run.status.startsWith('halted'))) {
         stopRunLoop();
         refresh();
-        logEvent((snapshot.run.failure ? 'failed: ' : 'halted: ') + snapshot.run.status);
+        logEvent((vol.run.failure ? 'failed: ' : 'halted: ') + vol.run.status);
         return;
       }
       rafId = requestAnimationFrame(frame);
@@ -919,7 +1260,7 @@
 
   document.getElementById('btn-run').addEventListener('click', async () => {
     if (!wasm || handle === 0n || running) return;
-    if (!snapshot || snapshot.run.status === 'idle') {
+    if (!vol || vol.run.status === 'idle') {
       wasm.wb_load_led_example(handle);
       await fetchDemoFirmware(true);
       return;
@@ -1176,6 +1517,7 @@
   // --- Boot: instantiate the real core, load the wired blinky, and run it ---
 
   async function boot() {
+    initTheme();
     try {
       const resp = await fetch('workbench.wasm');
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -1199,7 +1541,7 @@
       const snap = mocks[chipSlug];
       if (snap) {
         setBanner('WASM UNAVAILABLE · phase 1 mock', 'error');
-        render(snap);
+        applyFullSnapshot(snap);
         logEvent('falling back to phase-1 mock snapshot for ' + chipSlug);
       } else {
         setBanner('WASM UNAVAILABLE · ' + err.message, 'error');

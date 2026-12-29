@@ -49,6 +49,12 @@ pub struct Sim {
     /// Latched fatal execution failure; clear only after a successful reload.
     failure: Option<FailureSnapshot>,
     instructions_per_frame: u64,
+    /// Firmware epoch; incremented on every successful load/reset so the
+    /// shell can detect UART/GPIO sequence restarts in the delta transport.
+    epoch: u64,
+    /// Blood-owned catalog placement counter (see placement.blood). Reset
+    /// only by a fresh Sim, matching the shell's per-session policy.
+    place_count: u64,
 }
 
 pub fn Sim.new(chip: Chip) -> Sim {
@@ -71,6 +77,8 @@ pub fn Sim.new(chip: Chip) -> Sim {
         diagram_error: "",
         failure: .None,
         instructions_per_frame: DEFAULT_INSTRUCTIONS_PER_FRAME,
+        epoch: 0u64,
+        place_count: 0u64,
     }
 }
 
@@ -112,6 +120,7 @@ pub fn Sim.load_firmware(mut s: Sim, data: [u8]) -> bool {
     s.input_error = ""
     s.input_topology_error = ""
     s.workbench.release_buttons()
+    s.epoch = s.epoch + 1u64
     let _ = loaded
     s.sync_inputs()
     true
@@ -126,6 +135,10 @@ pub fn Sim.load_input_demo(mut s: Sim, data: [u8]) -> bool {
     let candidate = Sim.new(s.chip)
     candidate.instructions_per_frame = s.instructions_per_frame
     candidate.diagram_error = s.diagram_error.clone()
+    // Preserve the session-scoped placement counter and make the epoch
+    // strictly increase across the swap so the shell detects the restart.
+    candidate.place_count = s.place_count
+    candidate.epoch = s.epoch
     let scene = try candidate.workbench.load_input_example()
     if scene.is_err() {
         s.last_error = "input scene construction failed"
@@ -227,6 +240,20 @@ pub fn Sim.set_button_source(mut s: Sim, id: u64, source: u64, pressed: bool) ->
 /// Compatibility wrapper for a single direct source (source id zero).
 pub fn Sim.set_button_pressed(mut s: Sim, id: u64, pressed: bool) -> bool {
     s.set_button_source(id, 0u64, pressed)
+}
+
+/// Blood-owned catalog placement: computes the cascade position from the
+/// placement policy, adds the part, and selects it when it is a Button
+/// (keyboard press needs a selection). The shell forwards catalog clicks
+/// here and never computes coordinates or selection policy itself.
+pub fn Sim.place_part(mut s: Sim, kind: PartKind) -> u64 {
+    let pos = placement_position(s.place_count)
+    let id = s.workbench.add_part(kind, pos)
+    s.place_count = s.place_count + 1u64
+    if kind is .Button {
+        s.workbench.select(.Some(id))
+    }
+    id
 }
 
 /// Injects an entire UART RX buffer without changing the TX console.
@@ -422,8 +449,7 @@ pub fn Sim.uart_text(s: Sim) -> str {
 /// accumulated UART text, recent GPIO events, and any simulator error.
 pub fn Sim.snapshot(mut s: Sim, cursor: Point) -> RenderSnapshot {
     s.sync_inputs()
-    let snap = build_snapshot(s.workbench, s.drive_map(), s.input_map(), cursor, s.run_state(), s.uart_text(), false)
-    snap.uart_bytes = s.uart.clone()
+    let snap = build_snapshot(s.workbench, s.drive_map(), s.input_map(), cursor, s.run_state(), s.uart, false)
     if s.last_error != "" {
         snap.diagnostics.push("simulator: ${s.last_error}")
     }
@@ -441,5 +467,60 @@ pub fn Sim.snapshot(mut s: Sim, cursor: Point) -> RenderSnapshot {
         events.push(GpioEventSnapshot { seq: e.seq, pin: e.pin.to_u64(), high: e.high })
     }
     snap.gpio_events = events
+    snap.epoch = s.epoch
+    snap.gpio_seq = gpio_next_seq(snap.gpio_events.view_of())
+    // The revision covers the FINAL diagnostics list (circuit + simulator +
+    // diagram + input channels), recomputed after the pushes above.
+    snap.diag_rev = diagnostics_rev(snap.diagnostics.view_of())
     snap
+}
+
+/// Builds the incremental delta snapshot for the shell's acknowledged marks.
+/// Evaluates the same state as `snapshot` and projects the volatile fields;
+/// UART bytes, GPIO events, and diagnostics are filtered by the acknowledged
+/// offsets so unchanged history payloads are not resent.
+pub fn Sim.delta(mut s: Sim, cursor: Point, uart_offset: u64, gpio_after: u64, diag_rev: u64) -> SnapshotDelta {
+    let snap = s.snapshot(cursor)
+    let ud = uart_delta_for(s.uart.view_of(), uart_offset)
+    let gd = gpio_delta_for(snap.gpio_events.view_of(), gpio_after)
+    let diags: Option<Vec<str>> = if snap.diag_rev == diag_rev {
+        .None
+    } else {
+        .Some(snap.diagnostics.clone())
+    }
+    let pins = Vec.new<PinStateDelta>()
+    for p in snap.pins {
+        pins.push(PinStateDelta { id: p.id.clone(), drive: p.drive.clone(), input_level: p.input_level })
+    }
+    let parts = Vec.new<PartStateDelta>()
+    for p in snap.parts {
+        parts.push(PartStateDelta {
+            id: p.id,
+            label: p.label.clone(),
+            brightness: p.brightness,
+            pressed: p.pressed,
+        })
+    }
+    SnapshotDelta {
+        transport: SNAPSHOT_TRANSPORT_VERSION,
+        epoch: snap.epoch,
+        scene_rev: snap.scene_rev,
+        run: snap.run.clone(),
+        pins,
+        parts,
+        selected_part: snap.selected_part,
+        pending_wire: snap.pending_wire.clone(),
+        uart_seq: ud.seq,
+        uart_reset: ud.reset,
+        uart_text: ud.text,
+        uart_delta: ud.delta,
+        uart_delta_bytes: ud.delta_bytes,
+        gpio_seq: gd.seq,
+        gpio_truncated: gd.truncated,
+        gpio_events: gd.events,
+        diag_rev: snap.diag_rev,
+        diagnostics: diags,
+        circuit: snap.circuit.clone(),
+        uart_baud: snap.uart_baud,
+    }
 }
