@@ -18,6 +18,20 @@ priv fn format_test_config(chip: blood_esp32_builder.chip.Chip, out: str, format
     }
 }
 
+priv fn direct_boot_lcd_test_config(out: str) -> Config
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    fresh_directory(out)?
+    Config {
+        chip: blood_esp32_builder.chip.Chip.C6,
+        target_dir: target_directory()?,
+        out_dir: out.clone(),
+        opt: "1",
+        entry_override: "blood_esp32_target.lcd_main.main",
+        format: .DirectBoot,
+    }
+}
+
 priv fn direct_boot_rejected(elf_path: str, bin_path: str, profile: blood_esp32_core.ChipProfile) -> bool
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError }
@@ -28,6 +42,89 @@ priv fn direct_boot_rejected(elf_path: str, bin_path: str, profile: blood_esp32_
     } catch {
         std.Malformed { .. } => true,
         _ => ?,
+    }
+}
+
+priv fn direct_boot_half_le(data: [u8], offset: u64) -> u64 {
+    data[offset].to_u64() | (data[offset + 1u64].to_u64() << 8u64)
+}
+
+priv fn direct_boot_load_vaddresses(headers: str) -> Vec<u32> fails { std.Malformed } {
+    let out: Vec<u32> = Vec.new<u32>()
+    for line in headers.lines() {
+        let words = direct_boot_words(line)
+        if words.len() >= 8u64 && words[0u64] == "LOAD" {
+            out.push(direct_boot_parse_hex(words[2u64])?)
+        }
+    }
+    out
+}
+
+priv fn direct_boot_set_word_le(mut data: Vec<u8>, offset: u64, value: u32) {
+    data[offset] = value.to_u8()
+    data[offset + 1u64] = (value >> 8u32).to_u8()
+    data[offset + 2u64] = (value >> 16u32).to_u8()
+    data[offset + 3u64] = (value >> 24u32).to_u8()
+}
+
+/// Locates p_flags by ELF32 PHDR contents, never by assuming PHDR order.
+/// With `entry_containing`, matches the PT_LOAD containing e_entry; otherwise
+/// matches the PT_LOAD whose p_vaddr is exactly `vaddr`.
+priv fn direct_boot_load_flags_offset(data: [u8], vaddr: u32, entry_containing: bool) -> u64
+    fails { std.Malformed }
+{
+    if data.len() < 52u64 { fail std.Malformed { at: 0 } }
+    let phoff: u64 = direct_boot_word_le(data, 0x1cu64).to_u64()
+    let phentsize: u64 = direct_boot_half_le(data, 0x2au64)
+    let phnum: u64 = direct_boot_half_le(data, 0x2cu64)
+    if phentsize < 32u64 || phnum == 0u64 { fail std.Malformed { at: 0 } }
+    let entry: u64 = direct_boot_word_le(data, 0x18u64).to_u64()
+    let wanted: u64 = vaddr.to_u64()
+    let not_found: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let found: u64 = not_found
+    for i in 0..phnum {
+        if i > not_found / phentsize { fail std.Malformed { at: 0 } }
+        let relative: u64 = i * phentsize
+        if phoff > not_found - relative { fail std.Malformed { at: 0 } }
+        let base: u64 = phoff + relative
+        if base > data.len() || data.len() - base < 32u64 { fail std.Malformed { at: 0 } }
+        let p_type: u32 = direct_boot_word_le(data, base)
+        let load_vaddr: u64 = direct_boot_word_le(data, base + 8u64).to_u64()
+        let memory_size: u64 = direct_boot_word_le(data, base + 20u64).to_u64()
+        let matches: bool = if entry_containing {
+            p_type == 1u32 && entry >= load_vaddr && entry - load_vaddr < memory_size
+        } else {
+            p_type == 1u32 && load_vaddr == wanted
+        }
+        if matches {
+            if found != not_found { fail std.Malformed { at: 0 } }
+            found = base + 24u64
+        }
+    }
+    if found == not_found { fail std.Malformed { at: 0 } }
+    found
+}
+
+priv fn direct_boot_flags_rejected(
+    mut elf_data: Vec<u8>,
+    bin_path: str,
+    out_path: str,
+    flags_offset: u64,
+    new_flags: u32,
+    expected_diagnostic: str,
+    profile: blood_esp32_core.ChipProfile,
+) -> bool
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed }
+{
+    direct_boot_set_word_le(mut elf_data, flags_offset, new_flags)
+    std.sys.Fs.write(out_path, elf_data)?
+    provide { std.sys.Stdio.Capture } {
+        let rejected = direct_boot_rejected(out_path, bin_path, profile)?
+        let diagnostic = std.sys.Stdio.Capture.stderr_text()?
+        assert rejected
+        assert diagnostic.contains(expected_diagnostic)
+        rejected
     }
 }
 
@@ -99,6 +196,7 @@ test "direct-boot linker rendering and entry stub preserve the raw boot contract
         assert rendered.contains("ENTRY(_esp_bootloader_entry)")
         assert rendered.contains("EXTERN(_esp_bootloader_entry)")
         assert rendered.contains("KEEP(*(.direct_boot.entry))")
+        assert rendered.contains("header PT_LOAD FLAGS(5);")
         assert rendered.contains("LONG(0xaedb041d)")
         assert rendered.contains("AT(ADDR(.bss))")
         assert rendered.contains("_data_load = LOADADDR(.data)")
@@ -138,6 +236,42 @@ test "direct-boot builder validates actual ELF and raw artifact structure" {
         let sections = direct_boot_readelf(elf, "-S")?
         let (_, _, bss_type) = direct_boot_section(sections, ".bss")?
         assert bss_type == "NOBITS"
+        let loads = direct_boot_readelf(elf, "-l")?
+        let header_flags = direct_boot_load_flags(loads, profile.flash_base)?
+        assert header_flags == "RE"
+        let text_address = direct_boot_symbol(symbols, "_text_start")?
+        let (text_section_address, _, _) = direct_boot_section(sections, ".text")?
+        assert text_address == text_section_address
+        let text_flags = direct_boot_load_flags(loads, text_address)?
+        assert text_flags == "RE"
+        let (rodata_address, rodata_size, _) = direct_boot_section(sections, ".rodata")?
+        assert direct_boot_symbol(symbols, "_rodata_start")? == rodata_address
+        if rodata_size == 0u32 {
+            // Parse every LOAD VMA without converting absence into a caught
+            // error. Any malformed metadata fails the test; absence itself is
+            // an explicit negative assertion. The LCD-entry test below covers
+            // a real nonempty rodata LOAD.
+            let load_vaddresses = direct_boot_load_vaddresses(loads)?
+            let rodata_load_present: bool = false
+            for address in load_vaddresses.view_of() {
+                if address == rodata_address { rodata_load_present = true }
+            }
+            assert !rodata_load_present
+            assert load_vaddresses.len() == 4u64 // header, text, data, BSS only
+        } else {
+            let rodata_flags = direct_boot_load_flags(loads, rodata_address)?
+            assert rodata_flags == "R"
+        }
+        let data_address = direct_boot_symbol(symbols, "_data_start")?
+        let (data_section_address, _, _) = direct_boot_section(sections, ".data")?
+        assert data_address == data_section_address
+        let data_flags = direct_boot_load_flags(loads, data_address)?
+        assert data_flags == "RW"
+        let bss_address = direct_boot_symbol(symbols, "_bss_start")?
+        let (bss_section_address, _, _) = direct_boot_section(sections, ".bss")?
+        assert bss_address == bss_section_address
+        let bss_flags = direct_boot_load_flags(loads, bss_address)?
+        assert bss_flags == "RW"
         let script = std.sys.Fs.read_text("$out/link.ld")?
         assert script.contains("KEEP(*(.direct_boot.entry))")
         assert script.contains("AT(ADDR(.bss))")
@@ -180,6 +314,112 @@ test "direct-boot validator rejects entry text gap and appended-byte corruption"
         appended.push(0xffu8) // gap fill alone must not make extra length valid
         std.sys.Fs.write("$out/appended.bin", appended)?
         assert direct_boot_rejected(elf, "$out/appended.bin", profile)?
+    }
+}
+
+test "direct-boot validator rejects a non-executable entry LOAD selected by PHDR contents" {
+    provide { std.sys.Host } {
+        let out = "/tmp/blood-esp32-direct-boot-acceptance/nonexec-entry"
+        let cfg = format_test_config(blood_esp32_builder.chip.Chip.C6, out, .DirectBoot)?
+        assert build(cfg)? == 0u8
+        let elf = "$out/firmware.elf"
+        let bin = "$out/firmware.bin"
+        let profile = blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C6)
+        validate_direct_boot_artifacts(elf, bin, profile)?
+
+        let elf_data = std.sys.Fs.read(elf)?
+        // ELF32 e_entry @0x18, e_phoff @0x1c, e_phentsize @0x2a,
+        // e_phnum @0x2c. The helper requires exactly one PT_LOAD containing
+        // e_entry and returns that PHDR's p_flags offset (PHDR+24).
+        let flags_offset = direct_boot_load_flags_offset(elf_data.view_of(), 0u32, true)?
+        let header_offset = direct_boot_load_flags_offset(elf_data.view_of(), profile.flash_base, false)?
+        assert flags_offset == header_offset
+        assert direct_boot_word_le(elf_data.view_of(), flags_offset - 24u64 + 8u64) == profile.flash_base
+        let flags = direct_boot_word_le(elf_data.view_of(), flags_offset)
+        assert flags & 7u32 == 5u32 // PF_R|PF_X, not writable
+        assert direct_boot_flags_rejected(
+            mut elf_data.clone(), bin, "$out/header-nonexec.elf", flags_offset, flags & ~1u32,
+            "header LOAD containing the offset-8 entry must be R|X, not writable", profile,
+        )?
+    }
+}
+
+@timeout(ms: 120000)
+test "direct-boot validator rejects incorrect text rodata data and BSS LOAD permissions" {
+    provide { std.sys.Host } {
+        let out = "/tmp/blood-esp32-direct-boot-acceptance/bad-load-permissions"
+        // The real LCD entry has a nonempty allocated rodata LOAD, unlike the
+        // small default c6.main fixture used by the other builder tests.
+        let cfg = direct_boot_lcd_test_config(out)?
+        assert build(cfg)? == 0u8
+        let elf = "$out/firmware.elf"
+        let bin = "$out/firmware.bin"
+        let profile = blood_esp32_core.ChipProfile.for_chip(blood_esp32_core.Chip.C6)
+        validate_direct_boot_artifacts(elf, bin, profile)?
+        let symbols = direct_boot_defined_symbols(elf)?
+        let sections = direct_boot_readelf(elf, "-S")?
+        let elf_data = std.sys.Fs.read(elf)?
+
+        let text_address = direct_boot_symbol(symbols, "_text_start")?
+        let (text_section_address, _, _) = direct_boot_section(sections, ".text")?
+        assert text_address == text_section_address
+        let text_offset = direct_boot_load_flags_offset(elf_data.view_of(), text_address, false)?
+        assert direct_boot_word_le(elf_data.view_of(), text_offset - 24u64 + 8u64) == text_section_address
+        let text_flags = direct_boot_word_le(elf_data.view_of(), text_offset)
+        assert text_flags & 7u32 == 5u32
+        assert direct_boot_flags_rejected(
+            mut elf_data.clone(), bin, "$out/text-nonexec.elf", text_offset, text_flags & ~1u32,
+            "text LOAD must be R|X, not writable", profile,
+        )?
+
+        let rodata_address = direct_boot_symbol(symbols, "_rodata_start")?
+        let (rodata_section_address, rodata_size, _) = direct_boot_section(sections, ".rodata")?
+        assert rodata_address == rodata_section_address
+        assert rodata_size > 0u32 // proves this fixture exercises the rodata branch
+        let rodata_offset = direct_boot_load_flags_offset(elf_data.view_of(), rodata_address, false)?
+        assert direct_boot_word_le(elf_data.view_of(), rodata_offset - 24u64 + 8u64) == rodata_section_address
+        let rodata_flags = direct_boot_word_le(elf_data.view_of(), rodata_offset)
+        assert rodata_flags & 7u32 == 4u32 // PF_R only
+        assert direct_boot_flags_rejected(
+            mut elf_data.clone(), bin, "$out/rodata-writable.elf", rodata_offset, rodata_flags | 2u32,
+            "rodata LOAD must be read-only and non-executable", profile,
+        )?
+        assert direct_boot_flags_rejected(
+            mut elf_data.clone(), bin, "$out/rodata-exec.elf", rodata_offset, rodata_flags | 1u32,
+            "rodata LOAD must be read-only and non-executable", profile,
+        )?
+
+        let data_address = direct_boot_symbol(symbols, "_data_start")?
+        let (data_section_address, _, _) = direct_boot_section(sections, ".data")?
+        assert data_address == data_section_address
+        let data_offset = direct_boot_load_flags_offset(elf_data.view_of(), data_address, false)?
+        assert direct_boot_word_le(elf_data.view_of(), data_offset - 24u64 + 8u64) == data_section_address
+        let data_flags = direct_boot_word_le(elf_data.view_of(), data_offset)
+        assert data_flags & 7u32 == 6u32 // PF_R|PF_W
+        assert direct_boot_flags_rejected(
+            mut elf_data.clone(), bin, "$out/data-nonwritable.elf", data_offset, data_flags & ~2u32,
+            "data LOAD must be R|W and non-executable", profile,
+        )?
+        assert direct_boot_flags_rejected(
+            mut elf_data.clone(), bin, "$out/data-exec.elf", data_offset, data_flags | 1u32,
+            "data LOAD must be R|W and non-executable", profile,
+        )?
+
+        let bss_address = direct_boot_symbol(symbols, "_bss_start")?
+        let (bss_section_address, _, _) = direct_boot_section(sections, ".bss")?
+        assert bss_address == bss_section_address
+        let bss_offset = direct_boot_load_flags_offset(elf_data.view_of(), bss_address, false)?
+        assert direct_boot_word_le(elf_data.view_of(), bss_offset - 24u64 + 8u64) == bss_section_address
+        let bss_flags = direct_boot_word_le(elf_data.view_of(), bss_offset)
+        assert bss_flags & 7u32 == 6u32
+        assert direct_boot_flags_rejected(
+            mut elf_data.clone(), bin, "$out/bss-nonwritable.elf", bss_offset, bss_flags & ~2u32,
+            "BSS LOAD must be R|W and non-executable", profile,
+        )?
+        assert direct_boot_flags_rejected(
+            mut elf_data.clone(), bin, "$out/bss-exec.elf", bss_offset, bss_flags | 1u32,
+            "BSS LOAD must be R|W and non-executable", profile,
+        )?
     }
 }
 

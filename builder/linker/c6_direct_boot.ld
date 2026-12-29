@@ -52,7 +52,10 @@ MEMORY {
 }
 
 PHDRS {
-    header PT_LOAD FLAGS(4);
+    /* The offset-8 entry stub resides in this LOAD, so it must be executable
+     * for any PHDR-respecting ELF inspector/loader as well as for raw ROM
+     * direct boot, which ignores ELF permissions. */
+    header PT_LOAD FLAGS(5);
     text PT_LOAD FLAGS(5);
     rodata PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);

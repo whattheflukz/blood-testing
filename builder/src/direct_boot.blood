@@ -3,7 +3,8 @@ namespace blood_esp32_builder
 // Validation for the raw ESP32-C6 ROM direct-boot artifacts.  The emulator's
 // RAM ELF loader is intentionally not used here: a direct-boot ELF has flash
 // XIP addresses and a RAM data VMA, so its raw binary and LLVM metadata are
-// checked directly instead.
+// checked directly instead. LOAD permissions are still validated so a
+// PHDR-respecting inspector cannot reject the offset-8 entry as non-executable.
 
 priv fn direct_boot_require(condition: bool, message: str) -> ()
     needs { std.sys.Stdio } fails { std.Malformed }
@@ -149,6 +150,26 @@ priv fn direct_boot_load_segment(headers: str, vma: u32) -> (u32, u32, u32) fail
     fail std.Malformed { at: 0 }
 }
 
+/// Returns the PF_* flag letters for the LOAD segment whose virtual address
+/// is `vma`. llvm-readelf prints these after FileSiz/MemSiz and before Align.
+priv fn direct_boot_load_flags(headers: str, vma: u32) -> str fails { std.Malformed } {
+    for line in headers.lines() {
+        let words = direct_boot_words(line)
+        if words.len() >= 8u64 && words[0] == "LOAD" {
+            let address = direct_boot_parse_hex(words[2])?
+            if address == vma {
+                let flags: Vec<str> = Vec.new()
+                let flags_end: u64 = words.len() - 1u64
+                for i in 6u64..flags_end {
+                    flags.push(words[i].clone())
+                }
+                return std.text.join(flags, "")
+            }
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
 /// File offset of a named section in `llvm-readelf -S` output.
 priv fn direct_boot_section_file_offset(headers: str, name: str) -> u32 fails { std.Malformed } {
     for line in headers.lines() {
@@ -283,6 +304,8 @@ priv fn validate_direct_boot_artifacts(elf_path: str, bin_path: str, profile: bl
     direct_boot_require(entry - header_address == 8u32, "entry is not at offset 8 in its header section")?
     let (header_physical, header_file_size, header_memory_size) = direct_boot_load_segment(program_headers, header_address)?
     direct_boot_require(header_physical == header_address && header_file_size == header_size && header_memory_size == header_size, "header LOAD segment mismatch")?
+    let header_flags = direct_boot_load_flags(program_headers, header_address)?
+    direct_boot_require(header_flags == "RE", "header LOAD containing the offset-8 entry must be R|X, not writable")?
     let header_section_offset = direct_boot_section_file_offset(section_headers, ".direct_boot.header")?
     let header_load_offset = direct_boot_load_file_offset(program_headers, header_address)?
     direct_boot_require(header_section_offset == header_load_offset, "header section/LOAD file offsets disagree")?
@@ -294,6 +317,8 @@ priv fn validate_direct_boot_artifacts(elf_path: str, bin_path: str, profile: bl
     direct_boot_require(text_address.to_u64() + text_size.to_u64() <= profile.flash_base.to_u64() + profile.flash_size, "text lies outside flash")?
     let (text_physical, text_file_size, text_memory_size) = direct_boot_load_segment(program_headers, text_address)?
     direct_boot_require(text_physical == text_address && text_file_size == text_size && text_memory_size == text_size, "text LOAD segment mismatch")?
+    let text_flags = direct_boot_load_flags(program_headers, text_address)?
+    direct_boot_require(text_flags == "RE", "text LOAD must be R|X, not writable")?
     let text_section_offset = direct_boot_section_file_offset(section_headers, ".text")?
     let text_load_offset = direct_boot_load_file_offset(program_headers, text_address)?
     direct_boot_require(text_section_offset == text_load_offset, "text section/LOAD file offsets disagree")?
@@ -305,6 +330,8 @@ priv fn validate_direct_boot_artifacts(elf_path: str, bin_path: str, profile: bl
     if rodata_size > 0u32 {
         let (rodata_physical, rodata_file_size, rodata_memory_size) = direct_boot_load_segment(program_headers, rodata_address)?
         direct_boot_require(rodata_physical == rodata_address && rodata_file_size == rodata_size && rodata_memory_size == rodata_size, "rodata LOAD segment mismatch")?
+        let rodata_flags = direct_boot_load_flags(program_headers, rodata_address)?
+        direct_boot_require(rodata_flags == "R", "rodata LOAD must be read-only and non-executable")?
         let rodata_section_offset = direct_boot_section_file_offset(section_headers, ".rodata")?
         let rodata_load_offset = direct_boot_load_file_offset(program_headers, rodata_address)?
         direct_boot_require(rodata_section_offset == rodata_load_offset, "rodata section/LOAD file offsets disagree")?
@@ -328,6 +355,8 @@ priv fn validate_direct_boot_artifacts(elf_path: str, bin_path: str, profile: bl
     direct_boot_require(data_type == "PROGBITS" && data_address == data_start && data_section_size.to_u64() == data_size, "data section and symbols disagree")?
     let (data_physical, data_file_size, data_memory_size) = direct_boot_load_segment(program_headers, data_start)?
     direct_boot_require(data_physical == data_load && data_file_size.to_u64() == data_size && data_memory_size.to_u64() == data_size, "data LOAD segment has the wrong flash LMA or size")?
+    let data_flags = direct_boot_load_flags(program_headers, data_start)?
+    direct_boot_require(data_flags == "RW", "data LOAD must be R|W and non-executable")?
     let data_section_offset = direct_boot_section_file_offset(section_headers, ".data")?
     let data_load_offset = direct_boot_load_file_offset(program_headers, data_start)?
     direct_boot_require(data_section_offset == data_load_offset, "data section/LOAD file offsets disagree")?
@@ -360,6 +389,8 @@ priv fn validate_direct_boot_artifacts(elf_path: str, bin_path: str, profile: bl
     direct_boot_require(bss_type == "NOBITS" && bss_address == bss_start && bss_section_size.to_u64() == bss_size, "BSS is not NOLOAD/NOBITS at its RAM VMA")?
     let (bss_physical, bss_file_size, bss_memory_size) = direct_boot_load_segment(program_headers, bss_start)?
     direct_boot_require(bss_physical == bss_start && bss_file_size == 0u32 && bss_memory_size.to_u64() == bss_size, "BSS LOAD segment is not NOLOAD at AT(ADDR(.bss))")?
+    let bss_flags = direct_boot_load_flags(program_headers, bss_start)?
+    direct_boot_require(bss_flags == "RW", "BSS LOAD must be R|W and non-executable")?
 
     // Preserve the two runtime state words in their respective sections and
     // verify the initialized magic in the actual raw data image.
