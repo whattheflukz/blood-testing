@@ -715,6 +715,70 @@ pub fn LinuxTty.read_until(mut ty: LinuxTty, max: u64, deadline: u64) -> Vec<u8>
     }
 }
 
+/// Probes currently readable bytes without waiting. This is intentionally
+/// different from `read`/`read_until` with a zero timeout: those retain their
+/// historical immediate-expiry/no-I/O behavior. `probe_read` performs one
+/// zero-timeout poll and, only when the TTY token is readable, one bounded
+/// nonblocking read. It returns empty only when a positive-sized probe finds
+/// no byte currently readable; `max == 0` fails `InvalidProbeSize` and never
+/// claims emptiness. It cannot predict bytes that arrive after the probe; callers requiring a
+/// strict sequence boundary must treat any returned byte as extra data and
+/// must not claim a future-arrival guarantee.
+///
+/// EINTR/EAGAIN during the probe is an operational error rather than being
+/// misreported as proof that no data exists. Hangup/error events and EOF are
+/// disconnects. The read allocation is capped at `TTY_MAX_READ_CHUNK`.
+pub fn LinuxTty.probe_read(mut ty: LinuxTty, max: u64) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    if max == 0u64 { fail .InvalidProbeSize }
+    if ty.raw_fd < 0 { fail .TtyNotOpen }
+    ty.ensure_poller(true, false)?
+    let .Some(p) = ty.poller else { fail .TtyNotOpen }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let wait_result: Result<u64, std.sys.IoError> = try {
+        std.sys.Poll.wait(mut p, mut events, .Some(0u64))?
+    }
+    if wait_result is .Err(e) {
+        fail .TtyIoError { code: 0, detail: std.text.show(e) }
+    }
+    let .Ok(n) = wait_result else { return Vec.new<u8>() }
+    if std.sys.Poller.was_interrupted(p) {
+        fail .TtyIoError { code: LINUX_EINTR, detail: "probe poll interrupted" }
+    }
+    if n == 0u64 { return Vec.new<u8>() }
+
+    for ev in events {
+        if ev.token.raw != 1u64 { continue }
+        if ev.hangup || ev.error { fail .TransportDisconnected }
+        if ev.readable {
+            let chunk: u64 = if max < TTY_MAX_READ_CHUNK { max } else { TTY_MAX_READ_CHUNK }
+            let buf: Vec<u8> = Vec.filled<u8>(chunk, 0u8)
+            let n_result: Result<i64, std.os.Errno> = try {
+                std.os.Libc.read(ty.raw_fd, mut buf.view_of_mut())?
+            }
+            match move n_result {
+                .Ok(nread) => {
+                    if nread <= 0 { fail .TransportDisconnected }
+                    let count: u64 = nread.to_u64()
+                    let out: Vec<u8> = Vec.new<u8>()
+                    for i in 0..count { out.push(buf[i]) }
+                    return out
+                },
+                .Err(e) => {
+                    if e.code == LINUX_EIO { fail .TransportDisconnected }
+                    if e.code == LINUX_EINTR || e.code == LINUX_EAGAIN {
+                        fail .TtyIoError { code: e.code, detail: "probe read was not repeatable" }
+                    }
+                    fail .TtyErrno { code: e.code }
+                },
+            }
+        }
+    }
+    Vec.new<u8>()
+}
+
 /// Writes all `bytes`, looping on short writes and EAGAIN within ONE overall
 /// write deadline computed at entry. Each Poll.wait receives only the
 /// REMAINING duration, so repeated EAGAIN cycles cannot exceed the intended
@@ -1768,6 +1832,65 @@ test "tty zero write timeout means immediate expiry, no I/O attempt" {
         }
 
         ty.close()?
+        pair.close()
+    }
+}
+
+test "tty probe_read observes current bytes without waiting" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: PtyPair = PtyPair.open()?
+        let ty: LinuxTty = LinuxTty.open(pair.slave_path, 500_000_000u64, 500_000_000u64)?
+
+        // Zero means not probed, not an empty boundary, and does no I/O.
+        let zero_rejected: bool = try {
+            let _ = ty.probe_read(0u64)?
+            false
+        } catch {
+            FlasherError.InvalidProbeSize => true,
+            _ => ?,
+        }
+        assert zero_rejected
+
+        // No data is currently readable: the positive-sized zero-timeout probe returns empty.
+        let empty: Vec<u8> = ty.probe_read(16u64)?
+        assert empty.len() == 0u64
+
+        // Data written after open is observable by the next probe and is
+        // consumed only up to the requested bound. A master write can return
+        // before slave readability is visible, so synchronize with a separate
+        // bounded readiness wait; the probe itself remains zero-timeout.
+        std.os.Libc.write(pair.master_fd, [0xAAu8, 0xBBu8])?
+        let ready: bool = ty.wait_ready(true, false, deadline_from_now(500_000_000u64))?
+        assert ready
+        // Zero is rejected even with pending data and does not consume it.
+        let pending_zero_rejected: bool = try {
+            let _ = ty.probe_read(0u64)?
+            false
+        } catch {
+            FlasherError.InvalidProbeSize => true,
+            _ => ?,
+        }
+        assert pending_zero_rejected
+        // A one-byte bound leaves the second byte for the next probe.
+        let first: Vec<u8> = ty.probe_read(1u64)?
+        assert first.len() == 1u64
+        assert first[0u64] == 0xAAu8
+        let second: Vec<u8> = ty.probe_read(16u64)?
+        assert second.len() == 1u64
+        assert second[0u64] == 0xBBu8
+        let empty_again: Vec<u8> = ty.probe_read(16u64)?
+        assert empty_again.len() == 0u64
+
+        ty.close()?
+        // Zero-size error precedence is also pinned on a closed descriptor.
+        let closed_zero_rejected: bool = try {
+            let _ = ty.probe_read(0u64)?
+            false
+        } catch {
+            FlasherError.InvalidProbeSize => true,
+            _ => ?,
+        }
+        assert closed_zero_rejected
         pair.close()
     }
 }

@@ -101,14 +101,14 @@ priv fn popcount_u8(v: u8) -> u64 {
 /// must have an EVEN population count (odd set-bit count means flash
 /// encryption has been enabled; writing plaintext may brick the device).
 /// Matches esptool's `bin(flash_crypt_cnt).count("1") & 1 != 0` check.
-pub fn security_info_validate_identity(info: SecurityInfo) fails { FlasherError } {
+pub fn security_info_validate_identity(info: blood_esp32_flasher_read.SecurityInfo) fails { FlasherError } {
     if info.chip_id != ROM_CHIP_ID_C6 {
         fail .WrongChipId { expected: ROM_CHIP_ID_C6, found: info.chip_id }
     }
-    if SecurityInfo.secure_boot_enabled(info) {
+    if blood_esp32_flasher_read.SecurityInfo.secure_boot_enabled(info) {
         fail .SecureBootEnabled
     }
-    if SecurityInfo.secure_download_enabled(info) {
+    if blood_esp32_flasher_read.SecurityInfo.secure_download_enabled(info) {
         fail .SecureDownloadEnabled
     }
     if popcount_u8(info.flash_crypt_cnt) % 2u64 == 1u64 {
@@ -578,12 +578,12 @@ pub fn RomClient.read_reg(mut c: RomClient, addr: u32) -> u32
 /// be set, and flash_crypt_cnt must have an even population count. On
 /// success, latches `identity_validated` privately, enabling SPI_ATTACH,
 /// SPI_SET_PARAMS, FLASH_BEGIN, and FLASH_DATA.
-pub fn RomClient.get_security_info(mut c: RomClient) -> SecurityInfo
+pub fn RomClient.get_security_info(mut c: RomClient) -> blood_esp32_flasher_read.SecurityInfo
     needs { std.os.Libc, std.sys.Poll }
     fails { FlasherError }
 {
     let resp: RomResponse = c.command(ROM_OP_GET_SECURITY_INFO, [], 0u32, ROM_SECURITY_INFO_C6_LEN)?
-    let info: SecurityInfo = security_info_parse(resp.data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(resp.data.view_of())?
     security_info_validate_identity(info)?
     c.identity_validated = true
     info
@@ -948,13 +948,13 @@ priv fn validated_client() -> RomClient
 test "security_info_parse golden vector C6" {
     provide { std.os.Libc, std.sys.Host } {
     let data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     assert info.flags == 0u32
     assert info.flash_crypt_cnt == 0u8
     assert info.chip_id == 13u32
     assert info.api_version == 1u32
-    assert !SecurityInfo.secure_boot_enabled(info)
-    assert !SecurityInfo.secure_download_enabled(info)
+    assert !blood_esp32_flasher_read.SecurityInfo.secure_boot_enabled(info)
+    assert !blood_esp32_flasher_read.SecurityInfo.secure_download_enabled(info)
     }
 }
 
@@ -975,7 +975,7 @@ test "security_info_parse reject too short" {
 test "security_info_validate_identity accepts C6 with no flags" {
     provide { std.os.Libc, std.sys.Host } {
     let data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     security_info_validate_identity(info)?
     }
 }
@@ -983,7 +983,7 @@ test "security_info_validate_identity accepts C6 with no flags" {
 test "security_info_validate_identity rejects wrong chip id" {
     provide { std.os.Libc, std.sys.Host } {
     let data: Vec<u8> = build_security_info_data(0u32, 0u8, 5u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     let rejected: bool = try {
         security_info_validate_identity(info)?
         false
@@ -998,7 +998,7 @@ test "security_info_validate_identity rejects wrong chip id" {
 test "security_info_validate_identity rejects secure boot" {
     provide { std.os.Libc, std.sys.Host } {
     let data: Vec<u8> = build_security_info_data(SEC_FLAG_SECURE_BOOT_EN, 0u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     let rejected: bool = try {
         security_info_validate_identity(info)?
         false
@@ -1013,7 +1013,7 @@ test "security_info_validate_identity rejects secure boot" {
 test "security_info_validate_identity rejects secure download" {
     provide { std.os.Libc, std.sys.Host } {
     let data: Vec<u8> = build_security_info_data(SEC_FLAG_SECURE_DOWNLOAD_ENABLE, 0u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     let rejected: bool = try {
         security_info_validate_identity(info)?
         false
@@ -1029,7 +1029,7 @@ test "security_info_validate_identity rejects both secure flags" {
     provide { std.os.Libc, std.sys.Host } {
     let flags: u32 = SEC_FLAG_SECURE_BOOT_EN | SEC_FLAG_SECURE_DOWNLOAD_ENABLE
     let data: Vec<u8> = build_security_info_data(flags, 0u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     let rejected: bool = try {
         security_info_validate_identity(info)?
         false
@@ -1044,7 +1044,7 @@ test "security_info_validate_identity rejects both secure flags" {
 test "security_info_validate_identity rejects flash_crypt_cnt=1 (popcount 1, odd)" {
     provide { std.os.Libc, std.sys.Host } {
     let data: Vec<u8> = build_security_info_data(0u32, 1u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     let rejected: bool = try {
         security_info_validate_identity(info)?
         false
@@ -1061,7 +1061,7 @@ test "security_info_validate_identity rejects flash_crypt_cnt=2 (popcount 1, odd
     // cnt=2 = 0b00000010: one set bit => encryption enabled. Integer parity
     // would incorrectly accept this; popcount parity correctly rejects.
     let data: Vec<u8> = build_security_info_data(0u32, 2u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     let rejected: bool = try {
         security_info_validate_identity(info)?
         false
@@ -1078,7 +1078,7 @@ test "security_info_validate_identity accepts flash_crypt_cnt=3 (popcount 2, eve
     // cnt=3 = 0b00000011: two set bits => encryption disabled. Integer parity
     // would incorrectly reject this; popcount parity correctly accepts.
     let data: Vec<u8> = build_security_info_data(0u32, 3u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     security_info_validate_identity(info)?
     }
 }
@@ -1086,7 +1086,7 @@ test "security_info_validate_identity accepts flash_crypt_cnt=3 (popcount 2, eve
 test "security_info_validate_identity accepts flash_crypt_cnt=0 (popcount 0, even)" {
     provide { std.os.Libc, std.sys.Host } {
     let data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     security_info_validate_identity(info)?
     }
 }
@@ -1095,7 +1095,7 @@ test "security_info_validate_identity rejects flash_crypt_cnt=7 (popcount 3, odd
     provide { std.os.Libc, std.sys.Host } {
     // cnt=7 = 0b00000111: three set bits => encryption enabled.
     let data: Vec<u8> = build_security_info_data(0u32, 7u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     let rejected: bool = try {
         security_info_validate_identity(info)?
         false
@@ -1111,7 +1111,7 @@ test "security_info_validate_identity accepts flash_crypt_cnt=15 (popcount 4, ev
     provide { std.os.Libc, std.sys.Host } {
     // cnt=15 = 0b00001111: four set bits => encryption disabled.
     let data: Vec<u8> = build_security_info_data(0u32, 15u8, 13u32, 1u32)
-    let info: SecurityInfo = security_info_parse(data.view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
     security_info_validate_identity(info)?
     }
 }
@@ -1365,7 +1365,7 @@ test "client get_security_info latches identity validation" {
     assert !c.is_identity_validated()
     let sec_data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
     c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
-    let info: SecurityInfo = c.get_security_info()?
+    let info: blood_esp32_flasher_read.SecurityInfo = c.get_security_info()?
     assert info.chip_id == 13u32
     assert c.is_identity_validated()
     }
@@ -1973,7 +1973,7 @@ test "client security info with C6 ROM 4-byte trailer" {
     let c: RomClient = synced_client()?
     let sec_data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
     c.transport.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
-    let info: SecurityInfo = c.get_security_info()?
+    let info: blood_esp32_flasher_read.SecurityInfo = c.get_security_info()?
     assert info.chip_id == 13u32
     assert c.is_identity_validated()
     }
@@ -2016,7 +2016,7 @@ test "client full C6 ROM write sequence" {
     // 2. Security info (valid C6, no secure flags, flash_crypt_cnt=0)
     let sec_data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
     c.transport.queue_read(.Data { bytes: ok_data_frame_rom(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
-    let info: SecurityInfo = c.get_security_info()?
+    let info: blood_esp32_flasher_read.SecurityInfo = c.get_security_info()?
     assert info.chip_id == 13u32
     assert c.is_identity_validated()
 
@@ -2227,7 +2227,7 @@ test "capture logs get_security_info request and response" {
 
         let sec_data: Vec<u8> = build_security_info_data(0u32, 0u8, 13u32, 1u32)
         c.transport.queue_read(.Data { bytes: ok_data_frame(ROM_OP_GET_SECURITY_INFO, 0u32, sec_data.view_of()) })
-        let info: SecurityInfo = c.get_security_info()?
+        let info: blood_esp32_flasher_read.SecurityInfo = c.get_security_info()?
         assert info.chip_id == 13u32
 
         let frames: Vec<CapturedFrame> = c.captured_frames()

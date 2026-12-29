@@ -139,7 +139,7 @@ test "e2e RomClient get_security_info over real LinuxTty PTY" {
         let sn: i64 = std.os.Libc.write(pair.master_fd, sec_frame.view_of())?
         assert sn == sec_frame.len().to_i64()
 
-        let info: SecurityInfo = c.get_security_info()?
+        let info: blood_esp32_flasher_read.SecurityInfo = c.get_security_info()?
         assert info.chip_id == 13u32
         assert info.flags == 0u32
         assert c.is_identity_validated()

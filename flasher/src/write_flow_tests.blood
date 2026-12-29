@@ -551,10 +551,10 @@ test "write flow TTY rejection leaves the real transport open and untouched" {
 // --- Pure security, revision, and capability policy ---
 
 test "write flow security evidence accepts zero policy and rejects every flag class" {
-    let info: SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, [0u8; 7], 13u32).view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, [0u8; 7], 13u32).view_of())?
     validate_security_evidence(info, 0u32, 0u32, 0u32)?
 
-    let aggressive: SecurityInfo = security_info_parse(flow_security_data(SEC_FLAG_SECURE_BOOT_AGGRESSIVE_REVOKE, 0u8, [0u8; 7], 13u32).view_of())?
+    let aggressive: blood_esp32_flasher_read.SecurityInfo = security_info_parse(flow_security_data(SEC_FLAG_SECURE_BOOT_AGGRESSIVE_REVOKE, 0u8, [0u8; 7], 13u32).view_of())?
     let aggressive_rejected: bool = try {
         validate_security_evidence(aggressive, 0u32, 0u32, EFUSE_SECURE_BOOT_AGGRESSIVE_REVOKE)?
         false
@@ -564,7 +564,7 @@ test "write flow security evidence accepts zero policy and rejects every flag cl
     }
     assert aggressive_rejected
 
-    let revoke: SecurityInfo = security_info_parse(flow_security_data(SEC_FLAG_SECURE_BOOT_KEY_REVOKE0, 0u8, [0u8; 7], 13u32).view_of())?
+    let revoke: blood_esp32_flasher_read.SecurityInfo = security_info_parse(flow_security_data(SEC_FLAG_SECURE_BOOT_KEY_REVOKE0, 0u8, [0u8; 7], 13u32).view_of())?
     let revoke_rejected: bool = try {
         validate_security_evidence(revoke, 0u32, 1u32 << 21u32, 0u32)?
         false
@@ -574,7 +574,7 @@ test "write flow security evidence accepts zero policy and rejects every flag cl
     }
     assert revoke_rejected
 
-    let jtag: SecurityInfo = security_info_parse(flow_security_data(SEC_FLAG_SOFT_DIS_JTAG, 0u8, [0u8; 7], 13u32).view_of())?
+    let jtag: blood_esp32_flasher_read.SecurityInfo = security_info_parse(flow_security_data(SEC_FLAG_SOFT_DIS_JTAG, 0u8, [0u8; 7], 13u32).view_of())?
     let jtag_rejected: bool = try {
         validate_security_evidence(jtag, 0u32, 0u32, 0u32)?
         false
@@ -595,7 +595,7 @@ test "write flow security evidence accepts zero policy and rejects every flag cl
 }
 
 test "write flow security evidence cross-checks crypt revoke and secure-boot words" {
-    let info: SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, [0u8; 7], 13u32).view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, [0u8; 7], 13u32).view_of())?
     let crypt_mismatch: bool = try {
         validate_security_evidence(info, 0u32, 1u32 << 18u32, 0u32)?
         false
@@ -632,7 +632,7 @@ test "write flow security evidence cross-checks crypt revoke and secure-boot wor
     }
     assert revoke_mismatch
 
-    let odd_info: SecurityInfo = security_info_parse(flow_security_data(0u32, 1u8, [0u8; 7], 13u32).view_of())?
+    let odd_info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(flow_security_data(0u32, 1u8, [0u8; 7], 13u32).view_of())?
     let odd_rejected: bool = try {
         validate_security_evidence(odd_info, 0u32, 1u32 << 18u32, 0u32)?
         false
@@ -645,7 +645,7 @@ test "write flow security evidence cross-checks crypt revoke and secure-boot wor
 
 test "write flow key purposes are cross-checked and unsafe or unverified purposes stop" {
     let purposes: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-    let info: SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, purposes, 13u32).view_of())?
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, purposes, 13u32).view_of())?
     let mismatch: bool = try {
         validate_security_evidence(info, 0u32, 4u32 << 24u32, 0u32)?
         false
@@ -656,7 +656,7 @@ test "write flow key purposes are cross-checked and unsafe or unverified purpose
     assert mismatch
 
     let xts_purposes: [u8; 7] = [4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-    let xts: SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, xts_purposes, 13u32).view_of())?
+    let xts: blood_esp32_flasher_read.SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, xts_purposes, 13u32).view_of())?
     let xts_rejected: bool = try {
         validate_security_evidence(xts, 0u32, 4u32 << 24u32, 0u32)?
         false
@@ -667,7 +667,7 @@ test "write flow key purposes are cross-checked and unsafe or unverified purpose
     assert xts_rejected
 
     let unverified_purposes: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
-    let unverified: SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, unverified_purposes, 13u32).view_of())?
+    let unverified: blood_esp32_flasher_read.SecurityInfo = security_info_parse(flow_security_data(0u32, 0u8, unverified_purposes, 13u32).view_of())?
     let unverified_rejected: bool = try {
         validate_security_evidence(unverified, 0u32, 0u32, 0u32)?
         false

@@ -36,10 +36,14 @@ pub enum FlasherError {
     SlipResyncLimit { skipped: u64, max: u64 },
     /// Transport returned no data (timeout) while a frame was expected.
     SlipTimeout,
+    /// A strict reader was used after its poisoning error boundary.
+    SlipReaderPoisoned,
 
     // --- Transport ---
     /// The transport link was disconnected.
     TransportDisconnected,
+    /// A zero-sized probe was requested; zero means not probed, never empty.
+    InvalidProbeSize,
     /// The transport accepted fewer bytes than requested (short write).
     TransportShortWrite { requested: u64, written: u64 },
 

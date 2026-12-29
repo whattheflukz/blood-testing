@@ -1,0 +1,136 @@
+namespace blood_esp32_flasher_read
+
+// Fixed, sanitized error categories for the narrow read package.
+//
+// SANITIZATION POLICY: `ReadError` variants carry NO payload fields. No raw
+// register values, chip ids, payload bytes, sizes, paths, OS codes, or
+// legacy error details ever appear in this type, so formatting a `ReadError`
+// (e.g. via `Show`) cannot leak response payload content, device paths, or
+// other raw values into logs or public error text. This is intentionally
+// stricter than the legacy `blood_esp32_flasher.FlasherError`, which carries
+// raw fields for diagnostics.
+//
+// `read_error_from_flasher` is the SINGLE total mapping from every legacy
+// `FlasherError` variant onto these fixed categories. The match is
+// exhaustive, so the compiler enforces totality: adding a legacy variant
+// breaks this function until it is mapped. The current 52 variants are also
+// pinned individually in client_tests.blood. Variants with no read-path
+// meaning (identity-latch policy, write-flow, MD5/flash verify) map to
+// `.LegacyUnsupported`; the read client never produces them.
+
+/// Fixed sanitized failure categories for the read client and parser.
+@derive(Copy, Eq, Show)
+pub enum ReadError {
+    /// The transport link disconnected or hung up mid-operation.
+    Disconnected,
+    /// A bounded wait/deadline expired before a complete frame arrived
+    /// (includes a missing frame in a fixed-length sequence).
+    Timeout,
+    /// A transport I/O failure: short write, TTY open/configure/syscall
+    /// error. Sanitized: no path, OS code, or detail string is carried.
+    Io,
+    /// SLIP framing violation: pre-frame noise, empty (C0C0) frame,
+    /// bad/truncated escape, missing delimiter, or oversize frame.
+    MalformedFrame,
+    /// A frame arrived shorter than the fixed expected shape (includes a
+    /// missing status/trailer).
+    TruncatedFrame,
+    /// Extra data beyond the expected sequence: an over-long frame or
+    /// trailing bytes observed in the reader or by the current transport probe.
+    UnexpectedExtraData,
+    /// The response direction byte was not ROM-to-host (0x01).
+    WrongDirection,
+    /// The response op byte did not match the request op.
+    WrongOp,
+    /// The response header Size field is inconsistent with the actual
+    /// post-header byte count of the fixed expected shape.
+    HeaderSizeMismatch,
+    /// The ROM returned a non-zero status byte.
+    StatusFailure,
+    /// The SYNC sequence was invalid: a zero response value or another
+    /// sequence-level inconsistency.
+    SyncFailed,
+    /// The security-info payload failed strict parsing.
+    SecurityInfoInvalid,
+    /// Local usage error: invalid argument, operation on a closed client,
+    /// oversize request, or a host-service dispatch misuse.
+    InvalidUsage,
+    /// A legacy flasher error category with no read-path meaning (identity
+    /// latch policy, write-flow acceptance, MD5/flash verify). The read
+    /// client never produces this; it exists only to keep the legacy
+    /// mapping total and sanitized.
+    LegacyUnsupported,
+}
+
+/// Total mapping from any legacy `blood_esp32_flasher.FlasherError` onto the
+/// fixed sanitized `ReadError` categories. Every legacy variant is covered
+/// (exhaustive match); all raw payload fields are dropped.
+priv fn read_error_from_flasher(e: blood_esp32_flasher.FlasherError) -> ReadError {
+    match e {
+        // --- SLIP codec -> framing categories ---
+        blood_esp32_flasher.FlasherError.SlipMissingStart => .MalformedFrame,
+        blood_esp32_flasher.FlasherError.SlipMissingEnd => .MalformedFrame,
+        blood_esp32_flasher.FlasherError.SlipTruncatedEscape => .MalformedFrame,
+        blood_esp32_flasher.FlasherError.SlipInvalidEscape { .. } => .MalformedFrame,
+        blood_esp32_flasher.FlasherError.SlipEmptyFrame => .MalformedFrame,
+        blood_esp32_flasher.FlasherError.SlipFrameTooLarge { .. } => .MalformedFrame,
+        blood_esp32_flasher.FlasherError.SlipResyncLimit { .. } => .MalformedFrame,
+        blood_esp32_flasher.FlasherError.SlipTimeout => .Timeout,
+        blood_esp32_flasher.FlasherError.SlipReaderPoisoned => .InvalidUsage,
+
+        // --- Transport ---
+        blood_esp32_flasher.FlasherError.TransportDisconnected => .Disconnected,
+        blood_esp32_flasher.FlasherError.TransportShortWrite { .. } => .Io,
+        blood_esp32_flasher.FlasherError.InvalidProbeSize => .InvalidUsage,
+
+        // --- ROM packet codec ---
+        blood_esp32_flasher.FlasherError.PacketTooShort { .. } => .TruncatedFrame,
+        blood_esp32_flasher.FlasherError.PacketWrongDirection { .. } => .WrongDirection,
+        blood_esp32_flasher.FlasherError.PacketWrongOp { .. } => .WrongOp,
+        blood_esp32_flasher.FlasherError.PacketLengthMismatch { .. } => .HeaderSizeMismatch,
+        blood_esp32_flasher.FlasherError.PacketMissingStatus { .. } => .TruncatedFrame,
+        blood_esp32_flasher.FlasherError.PacketStatusFailure { .. } => .StatusFailure,
+        blood_esp32_flasher.FlasherError.RequestTooLarge { .. } => .InvalidUsage,
+
+        // --- ROM command client ---
+        // Identity-latch policy errors have no read-path meaning: the read
+        // client parses newly returned bytes and makes no policy claims.
+        blood_esp32_flasher.FlasherError.WrongChipId { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.SecureBootEnabled => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.SecureDownloadEnabled => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.FlashCryptCountOdd { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.IdentityNotValidated => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.SyncFailed { .. } => .SyncFailed,
+        blood_esp32_flasher.FlasherError.CommandExhausted { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.SecurityInfoTooShort { .. } => .SecurityInfoInvalid,
+        blood_esp32_flasher.FlasherError.Md5NotAsciiHex { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.Md5Mismatch { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.FlashChunkEmpty => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.FlashBlockTooLarge { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.FlashRangeInvalid { .. } => .LegacyUnsupported,
+
+        // --- Fake-only write-flow acceptance driver: no read-path meaning ---
+        blood_esp32_flasher.FlasherError.WriteFlowRequiresFake => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowPlanInvalid { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowSecurity { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowEvidenceMismatch { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowKeyPurpose { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowPhysicalFlash { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowFlashCapability { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowRevisionIncompatible => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowDirectBootAckRequired => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowApproval { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowApprovalAlreadyUsed => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowBlockCount { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowMd5RegionEmpty { .. } => .LegacyUnsupported,
+        blood_esp32_flasher.FlasherError.WriteFlowState { .. } => .LegacyUnsupported,
+
+        // --- Linux TTY transport (paths/codes/details dropped) ---
+        blood_esp32_flasher.FlasherError.TtyOpenFailed { .. } => .Io,
+        blood_esp32_flasher.FlasherError.TtyConfigureFailed { .. } => .Io,
+        blood_esp32_flasher.FlasherError.TtyNotOpen => .InvalidUsage,
+        blood_esp32_flasher.FlasherError.TtyErrno { .. } => .Io,
+        blood_esp32_flasher.FlasherError.TtyIoError { .. } => .Io,
+        blood_esp32_flasher.FlasherError.TtyRequiresHost => .InvalidUsage,
+    }
+}

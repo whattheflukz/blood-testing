@@ -98,6 +98,16 @@ pub fn slip_decode_frame(frame: [u8]) -> Vec<u8> fails { FlasherError } {
 /// up to `max_skip` bytes, and returns one decoded frame payload per call.
 /// State (partial frame bytes) is retained between calls so a frame split
 /// across multiple transport reads is reassembled correctly.
+///
+/// Two policies exist on this ONE shared reader (no second SLIP reader):
+/// - Lenient (default): `new`/`with_defaults` skip bounded pre-frame noise
+///   and coalesce `C0 C0` pairs into a fresh frame opening. Legacy users
+///   (`RomClient`) keep this behavior unchanged.
+/// - Strict: `new_strict` rejects ANY pre-frame noise byte and any
+///   `C0 C0`/empty frame immediately, while retaining the same bounded
+///   frame/deadline behavior. Used by the narrow read client
+///   (blood_esp32_flasher_read), which must fail on malformed input instead
+///   of resynchronizing past it.
 pub struct SlipReader {
     /// Buffered bytes read from the transport but not yet processed.
     priv buf: Vec<u8>,
@@ -115,9 +125,16 @@ pub struct SlipReader {
     priv in_escape: bool,
     /// Current frame payload being assembled (still escaped).
     priv frame: Vec<u8>,
+    /// Strict policy: reject pre-frame noise and empty frames instead of
+    /// skipping/coalescing them. Set only by `new_strict`.
+    priv strict: bool,
+    /// Strict readers are poisoned after any framing/transport error. Lenient
+    /// readers retain historical reusable/resynchronizing behavior except for
+    /// the intentional transport-0.2.0 decoded-bound bug fix documented below.
+    priv poisoned: bool,
 }
 
-/// Creates a `SlipReader` with the given bounds.
+/// Creates a `SlipReader` with the given bounds (lenient policy).
 pub fn SlipReader.new(max_skip: u64, max_frame: u64) -> SlipReader {
     SlipReader {
         buf: Vec.new<u8>(),
@@ -128,12 +145,51 @@ pub fn SlipReader.new(max_skip: u64, max_frame: u64) -> SlipReader {
         in_frame: false,
         in_escape: false,
         frame: Vec.new<u8>(),
+        strict: false,
+        poisoned: false,
     }
 }
 
-/// Creates a `SlipReader` with the default bounds.
+/// Creates a `SlipReader` with the default bounds (lenient policy).
 pub fn SlipReader.with_defaults() -> SlipReader {
     SlipReader.new(SLIP_DEFAULT_MAX_SKIP, SLIP_DEFAULT_MAX_FRAME)
+}
+
+/// Creates a strict `SlipReader` with the given decoded-frame bound.
+///
+/// Strict policy:
+/// - ANY non-0xC0 byte before a frame opening fails immediately with
+///   `SlipResyncLimit { skipped: 1, max: 0 }` (the strict reader allows zero
+///   skipped bytes): no boot-log noise tolerance.
+/// - A `C0 C0` pair (empty frame / stale shared delimiter inside one read)
+///   fails `SlipEmptyFrame` instead of being coalesced into a fresh opening.
+/// - Bounded frame size and the single absolute frame deadline behave
+///   exactly as in the lenient reader.
+pub fn SlipReader.new_strict(max_frame: u64) -> SlipReader {
+    SlipReader {
+        buf: Vec.new<u8>(),
+        pos: 0u64,
+        max_skip: 0u64,
+        max_frame: max_frame,
+        skipped: 0u64,
+        in_frame: false,
+        in_escape: false,
+        frame: Vec.new<u8>(),
+        strict: true,
+        poisoned: false,
+    }
+}
+
+/// Returns the number of bytes read from the transport but not yet consumed
+/// by frame decoding (buffered trailing data).
+///
+/// This is the minimum shared accessor a strict sequenced reader needs to
+/// detect trailing buffered data at sequence end: after the final expected
+/// frame of a fixed-length exchange (e.g. the 8th SYNC response), a nonzero
+/// value means extra bytes arrived beyond the expected frames. It does NOT
+/// read from the transport and has no side effects.
+pub fn SlipReader.buffered_len(r: SlipReader) -> u64 {
+    r.buf.len() - r.pos
 }
 
 /// Compacts the internal buffer, dropping consumed bytes.
@@ -162,7 +218,7 @@ priv fn SlipReader.compact(mut r: SlipReader) {
 /// the total bound by getting a fresh timeout per chunk. The fake transport
 /// ignores the absolute deadline (deterministic scripted behavior).
 ///
-/// Noise policy (lenient resync reader):
+/// Noise policy (lenient resync reader, the default):
 /// - Non-0xC0 bytes before a frame opening are skipped as boot-log noise,
 ///   bounded by `max_skip`.
 /// - A `C0 C0` pair (join-mid-stream or shared delimiter between frames) is
@@ -172,6 +228,14 @@ priv fn SlipReader.compact(mut r: SlipReader) {
 /// - A `0xDB` escape followed by an invalid byte is a hard error (genuinely
 ///   malformed, not noise).
 ///
+/// Noise policy (strict reader, from `new_strict`):
+/// - ANY non-0xC0 byte before a frame opening fails immediately with
+///   `SlipResyncLimit { skipped: 1, max: 0 }` (zero noise tolerated).
+/// - A `C0 C0` pair within one read fails `SlipEmptyFrame` instead of being
+///   coalesced into a fresh opening.
+/// - All other bounds (frame size, single absolute deadline, disconnect)
+///   are identical to the lenient policy.
+///
 /// Fails with:
 /// - `SlipResyncLimit` when too much noise precedes the frame
 /// - `SlipTimeout` when the frame deadline expires mid-frame or while resyncing
@@ -179,6 +243,40 @@ priv fn SlipReader.compact(mut r: SlipReader) {
 /// - `SlipInvalidEscape` for malformed escapes
 /// - `TransportDisconnected` when the link drops
 pub fn SlipReader.read_frame(mut r: SlipReader, mut t: Transport) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    // A strict reader is a single-error-boundary: after any failure, no
+    // buffered byte can be reinterpreted as a fresh frame by a later call.
+    // Lenient readers deliberately retain the old reusable behavior apart from
+    // the documented transport-0.2.0 decoded-bound bug fix.
+    if r.poisoned {
+        fail .SlipReaderPoisoned
+    }
+    let outcome: Result<Vec<u8>, FlasherError> = try {
+        r.read_frame_inner(mut t)?
+    }
+    match move outcome {
+        .Ok(frame) => frame,
+        .Err(e) => {
+            if r.strict {
+                r.poisoned = true
+                r.buf.clear()
+                r.pos = 0u64
+                r.skipped = 0u64
+                r.in_frame = false
+                r.in_escape = false
+                r.frame.clear()
+            }
+            fail e
+        },
+    }
+}
+
+/// Implementation of one frame read. The public wrapper above owns the
+/// strict post-error poison boundary; legacy lenient resync/reuse is unchanged
+/// except for the intentional decoded-bound bug fix in transport 0.2.0.
+priv fn SlipReader.read_frame_inner(mut r: SlipReader, mut t: Transport) -> Vec<u8>
     needs { std.os.Libc, std.sys.Poll }
     fails { FlasherError }
 {
@@ -208,7 +306,11 @@ pub fn SlipReader.read_frame(mut r: SlipReader, mut t: Transport) -> Vec<u8>
                     r.frame.clear()
                 } else {
                     r.skipped = r.skipped + 1u64
-                    if r.skipped > r.max_skip {
+                    // Strict policy rejects the FIRST noise byte outright
+                    // (max_skip is 0 for strict readers, so the bound check
+                    // alone would already fire; the explicit strict check
+                    // keeps the intent obvious and robust).
+                    if r.strict || r.skipped > r.max_skip {
                         fail .SlipResyncLimit { skipped: r.skipped, max: r.max_skip }
                     }
                 }
@@ -225,15 +327,27 @@ pub fn SlipReader.read_frame(mut r: SlipReader, mut t: Transport) -> Vec<u8>
                 } else {
                     fail .SlipInvalidEscape { second: b }
                 }
+                // Escapes decode to bytes too; enforce the bound before
+                // another chunk can grow an unterminated frame without limit.
+                if r.frame.len() > r.max_frame {
+                    fail .SlipFrameTooLarge { size: r.frame.len(), max: r.max_frame }
+                }
             } else if b == SLIP_ESC {
                 r.in_escape = true
             } else if b == SLIP_END {
                 if r.frame.len() == 0u64 {
-                    // C0C0 join-mid-stream / shared delimiter: the previous
-                    // 0xC0 was stale or shared between frames. Treat this
-                    // 0xC0 as a fresh frame opening and continue resync.
-                    // The strict one-shot decoder (slip_decode_frame) still
-                    // rejects empty frames; this lenient reader does not.
+                    // Strict policy: a C0C0 pair (empty frame / stale shared
+                    // delimiter within one read) is a hard error, never
+                    // coalesced into a fresh opening.
+                    if r.strict {
+                        fail .SlipEmptyFrame
+                    }
+                    // Lenient policy: C0C0 join-mid-stream / shared
+                    // delimiter: the previous 0xC0 was stale or shared
+                    // between frames. Treat this 0xC0 as a fresh frame
+                    // opening and continue resync. The strict one-shot
+                    // decoder (slip_decode_frame) still rejects empty
+                    // frames; this lenient reader does not.
                     r.in_frame = true
                     r.in_escape = false
                     r.frame.clear()
@@ -788,5 +902,254 @@ test "slip_reader escaped frame split across reads" {
     assert frame[0u64] == 0x01u8
     assert frame[1u64] == 0xDBu8
     assert frame[2u64] == 0x02u8
+    }
+}
+
+// --- Strict policy tests (shared reader, new_strict) ---
+
+test "slip_reader strict reads clean frame" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    t.queue_read(.Data { bytes: slip_encode([0x01u8, 0x02u8, 0x03u8]) })
+    let r: SlipReader = SlipReader.new_strict(1024u64)
+    let frame: Vec<u8> = r.read_frame(mut t)?
+    assert frame.len() == 3u64
+    assert frame[0u64] == 0x01u8
+    assert frame[2u64] == 0x03u8
+    // Fully consumed: no trailing buffered data.
+    assert r.buffered_len() == 0u64
+    }
+}
+
+test "slip_reader strict rejects pre-frame noise immediately" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    // One noise byte before an otherwise valid frame: strict fails on the
+    // first byte instead of skipping it.
+    let stream: Vec<u8> = Vec.new<u8>()
+    stream.push(0x41u8)
+    stream.push_bytes(slip_encode([0xAAu8, 0xBBu8]).view_of())
+    t.queue_read(.Data { bytes: stream })
+    let r: SlipReader = SlipReader.new_strict(1024u64)
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipResyncLimit { skipped: 1u64, max: 0u64 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader strict rejects C0C0 empty frame" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    // Leading C0C0 pair, then a valid frame: strict fails on the empty
+    // frame instead of coalescing (the lenient reader skips it; see the
+    // lenient C0C0 tests above).
+    let stream: Vec<u8> = Vec.new<u8>()
+    stream.push(0xC0u8)
+    stream.push(0xC0u8)
+    stream.push_bytes(slip_encode([0xAAu8, 0xBBu8]).view_of())
+    t.queue_read(.Data { bytes: stream })
+    let r: SlipReader = SlipReader.new_strict(1024u64)
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipEmptyFrame => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader strict rejects shared delimiter between frames" {
+    provide { std.os.Libc, std.sys.Host } {
+    // frame1 C0 C0 frame2 in ONE buffer: the first read succeeds; the
+    // second read opens on the extra C0 and immediately sees another C0
+    // with an empty frame -> strict SlipEmptyFrame. The lenient reader
+    // coalesces this exact stream (test above).
+    let t: Transport = Transport.fake()
+    let stream: Vec<u8> = Vec.new<u8>()
+    stream.push_bytes(slip_encode([0x01u8, 0x02u8]).view_of())
+    stream.push(0xC0u8) // extra shared delimiter
+    stream.push_bytes(slip_encode([0x03u8, 0x04u8]).view_of())
+    t.queue_read(.Data { bytes: stream })
+    let r: SlipReader = SlipReader.new_strict(1024u64)
+    let f1: Vec<u8> = r.read_frame(mut t)?
+    assert f1.len() == 2u64
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipEmptyFrame => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader strict retains bounded deadline behavior" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Timeout mid-frame still fails SlipTimeout under the strict policy.
+    let t: Transport = Transport.fake()
+    t.queue_read(.Data { bytes: [0xC0u8, 0x01u8, 0x02u8] })
+    t.queue_read(.Timeout)
+    let r: SlipReader = SlipReader.new_strict(1024u64)
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipTimeout => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader strict retains frame size bound" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    let big: Vec<u8> = Vec.new<u8>()
+    big.push(0xC0u8)
+    for _ in 0..100u64 {
+        big.push(0x41u8)
+    }
+    big.push(0xC0u8)
+    t.queue_read(.Data { bytes: big })
+    let r: SlipReader = SlipReader.new_strict(10u64)
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipFrameTooLarge { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader buffered_len detects trailing buffered data" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Two frames arrive in ONE chunk. After reading the first, the second
+    // frame's bytes remain buffered: buffered_len reports them so a strict
+    // sequenced client can reject trailing data at sequence end.
+    let t: Transport = Transport.fake()
+    let combined: Vec<u8> = Vec.new<u8>()
+    combined.push_bytes(slip_encode([0x01u8, 0x02u8]).view_of())
+    combined.push_bytes(slip_encode([0x03u8, 0x04u8]).view_of())
+    t.queue_read(.Data { bytes: combined })
+    let r: SlipReader = SlipReader.new_strict(1024u64)
+    let f1: Vec<u8> = r.read_frame(mut t)?
+    assert f1.len() == 2u64
+    assert r.buffered_len() > 0u64
+    let f2: Vec<u8> = r.read_frame(mut t)?
+    assert f2.len() == 2u64
+    assert r.buffered_len() == 0u64
+    }
+}
+
+test "slip_reader lenient policy unchanged by strict addition" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Explicit contrast: the SAME noisy stream that strict rejects is still
+    // skipped by the default lenient reader.
+    let t: Transport = Transport.fake()
+    let stream: Vec<u8> = Vec.new<u8>()
+    stream.push(0x41u8)
+    stream.push(0x42u8)
+    stream.push_bytes(slip_encode([0xAAu8, 0xBBu8]).view_of())
+    t.queue_read(.Data { bytes: stream })
+    let r: SlipReader = SlipReader.with_defaults()
+    let frame: Vec<u8> = r.read_frame(mut t)?
+    assert frame.len() == 2u64
+    assert frame[0u64] == 0xAAu8
+    }
+}
+
+
+test "slip_reader strict escape-produced bytes obey early frame bound" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    // Five decoded 0xDB bytes via escapes, with no closing delimiter. The
+    // fifth decoded byte must fail immediately at max_frame=4, not wait for
+    // a later timeout or closing delimiter.
+    t.queue_read(.Data { bytes: [0xC0u8, 0xDBu8, 0xDDu8, 0xDBu8, 0xDDu8, 0xDBu8, 0xDDu8, 0xDBu8, 0xDDu8, 0xDBu8, 0xDDu8] })
+    let r: SlipReader = SlipReader.new_strict(4u64)
+    let rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipFrameTooLarge { size: 5u64, max: 4u64 } => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "slip_reader strict poisoning clears post-error buffered frames" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    let stream: Vec<u8> = Vec.new<u8>()
+    stream.push(0x41u8) // strict noise error
+    stream.push_bytes(slip_encode([0x01u8, 0x02u8]).view_of())
+    t.queue_read(.Data { bytes: stream })
+    let r: SlipReader = SlipReader.new_strict(1024u64)
+    let first_rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipResyncLimit { skipped: 1u64, max: 0u64 } => true,
+        _ => ?,
+    }
+    assert first_rejected
+    let second_rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipReaderPoisoned => true,
+        _ => ?,
+    }
+    assert second_rejected
+    assert r.buffered_len() == 0u64
+    }
+}
+
+test "slip_reader lenient policy remains reusable after an error" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: Transport = Transport.fake()
+    // Force the lenient resync bound on the first call, then provide a valid
+    // frame on the next call. Strict-only poisoning must not change this.
+    t.queue_read(.Data { bytes: [0x41u8, 0x42u8] })
+    t.queue_read(.Data { bytes: slip_encode([0x07u8]) })
+    let r: SlipReader = SlipReader.new(1u64, 1024u64)
+    let first_rejected: bool = try {
+        let _ = r.read_frame(mut t)?
+        false
+    } catch {
+        FlasherError.SlipResyncLimit { .. } => true,
+        _ => ?,
+    }
+    assert first_rejected
+    let frame: Vec<u8> = r.read_frame(mut t)?
+    assert frame.len() == 1u64
+    assert frame[0u64] == 0x07u8
+    }
+}
+
+test "slip_reader lenient escape bound change is pinned for transport 0.2" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        t.queue_read(.Data { bytes: [0xC0u8, 0xDBu8, 0xDDu8, 0xDBu8, 0xDDu8, 0xDBu8, 0xDDu8, 0xDBu8, 0xDDu8, 0xDBu8, 0xDDu8] })
+        let r: SlipReader = SlipReader.new(1u64, 4u64)
+        let rejected: bool = try {
+            let _ = r.read_frame(mut t)?
+            false
+        } catch {
+            FlasherError.SlipFrameTooLarge { size: 5u64, max: 4u64 } => true,
+            _ => ?,
+        }
+        assert rejected
     }
 }

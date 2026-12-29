@@ -1,0 +1,167 @@
+namespace blood_esp32_flasher
+
+// Limited compatibility layer for the security-info declarations that moved
+// to the blood_esp32_flasher_read package (namespace
+// blood_esp32_flasher_read, file flasher_read/src/security.blood).
+//
+// INTENTIONAL BREAKING SOURCE MIGRATION (flasher/flasher_transport 0.2.0):
+// this file does NOT preserve the old `blood_esp32_flasher.SecurityInfo`
+// type path or the transport-only public API. Blood has no supported type
+// alias, and a reverse transport->read dependency would cycle. Consumers
+// must use the read-owned DTO path below; see docs/READ_PACKAGE.md.
+//
+// The DTO (`SecurityInfo`), the flag constants, `ROM_SECURITY_INFO_C6_LEN`,
+// and the strict parser are now READ-OWNED. Nothing here duplicates them:
+//
+// - Constants are plain aliases of the read-owned constants, so legacy code
+//   naming `SEC_FLAG_*` / `ROM_SECURITY_INFO_C6_LEN` unqualified keeps
+//   compiling unchanged.
+// - `security_info_parse` is a thin wrapper that calls the read-owned parser
+//   and maps its fixed `SecurityInfoError` categories back to the legacy
+//   `FlasherError.SecurityInfoTooShort`, preserving legacy behavior exactly:
+//   input shorter than 20 bytes fails with the ORIGINAL size payload, and
+//   trailing bytes beyond the 20-byte C6 layout are ignored (the wrapper
+//   slices to the exact length before calling the strict read parser, which
+//   rejects trailing input by design).
+//
+// Migrating type annotations must name the read-owned DTO explicitly as
+// `blood_esp32_flasher_read.SecurityInfo` (Blood has no type aliases); this
+// file deliberately does NOT re-declare the struct or claim source equality
+// with the removed transport-era type path.
+//
+// Identity policy (`popcount_u8`, `security_info_validate_identity`) and the
+// `RomClient` identity latch intentionally remain in flasher/src/client.blood
+// and are unchanged.
+
+/// Legacy alias of the read-owned flag constant (bit 0).
+pub const SEC_FLAG_SECURE_BOOT_EN: u32 = blood_esp32_flasher_read.SEC_FLAG_SECURE_BOOT_EN
+/// Legacy alias of the read-owned flag constant (bit 1).
+pub const SEC_FLAG_SECURE_BOOT_AGGRESSIVE_REVOKE: u32 = blood_esp32_flasher_read.SEC_FLAG_SECURE_BOOT_AGGRESSIVE_REVOKE
+/// Legacy alias of the read-owned flag constant (bit 2).
+pub const SEC_FLAG_SECURE_DOWNLOAD_ENABLE: u32 = blood_esp32_flasher_read.SEC_FLAG_SECURE_DOWNLOAD_ENABLE
+/// Legacy alias of the read-owned flag constant (bit 3).
+pub const SEC_FLAG_SECURE_BOOT_KEY_REVOKE0: u32 = blood_esp32_flasher_read.SEC_FLAG_SECURE_BOOT_KEY_REVOKE0
+/// Legacy alias of the read-owned flag constant (bit 4).
+pub const SEC_FLAG_SECURE_BOOT_KEY_REVOKE1: u32 = blood_esp32_flasher_read.SEC_FLAG_SECURE_BOOT_KEY_REVOKE1
+/// Legacy alias of the read-owned flag constant (bit 5).
+pub const SEC_FLAG_SECURE_BOOT_KEY_REVOKE2: u32 = blood_esp32_flasher_read.SEC_FLAG_SECURE_BOOT_KEY_REVOKE2
+/// Legacy alias of the read-owned flag constant (bit 6).
+pub const SEC_FLAG_SOFT_DIS_JTAG: u32 = blood_esp32_flasher_read.SEC_FLAG_SOFT_DIS_JTAG
+/// Legacy alias of the read-owned flag constant (bit 7).
+pub const SEC_FLAG_HARD_DIS_JTAG: u32 = blood_esp32_flasher_read.SEC_FLAG_HARD_DIS_JTAG
+/// Legacy alias of the read-owned flag constant (bit 8).
+pub const SEC_FLAG_DIS_USB: u32 = blood_esp32_flasher_read.SEC_FLAG_DIS_USB
+/// Legacy alias of the read-owned flag constant (bit 9).
+pub const SEC_FLAG_DIS_DOWNLOAD_DCACHE: u32 = blood_esp32_flasher_read.SEC_FLAG_DIS_DOWNLOAD_DCACHE
+/// Legacy alias of the read-owned flag constant (bit 10).
+pub const SEC_FLAG_DIS_DOWNLOAD_ICACHE: u32 = blood_esp32_flasher_read.SEC_FLAG_DIS_DOWNLOAD_ICACHE
+/// Legacy alias of the read-owned documented-flags mask.
+pub const SEC_FLAG_ALL_DOCUMENTED: u32 = blood_esp32_flasher_read.SEC_FLAG_ALL_DOCUMENTED
+
+/// Legacy alias of the read-owned C6 GET_SECURITY_INFO data length (20).
+pub const ROM_SECURITY_INFO_C6_LEN: u64 = blood_esp32_flasher_read.ROM_SECURITY_INFO_C6_LEN
+
+/// Legacy `security_info_parse`: calls the read-owned strict parser and maps
+/// failures back to `FlasherError.SecurityInfoTooShort`.
+///
+/// Legacy behavior preserved exactly:
+/// - Input shorter than the 20-byte C6 layout fails
+///   `FlasherError.SecurityInfoTooShort { size }` with the ORIGINAL input
+///   size, as the pre-move parser did.
+/// - Trailing bytes beyond the 20-byte layout are IGNORED (sliced off)
+///   before calling the strict read parser, matching the pre-move lenient
+///   behavior. The read-owned parser itself rejects trailing input with
+///   `SecurityInfoError.TooLong`; that strictness is intentional for the
+///   read package and is not imposed on legacy callers here.
+///
+/// Returns the read-owned `blood_esp32_flasher_read.SecurityInfo` DTO; no
+/// legacy duplicate of the struct exists.
+pub fn security_info_parse(data: [u8]) -> blood_esp32_flasher_read.SecurityInfo fails { FlasherError } {
+    if data.len() < ROM_SECURITY_INFO_C6_LEN {
+        fail .SecurityInfoTooShort { size: data.len() }
+    }
+    // Slice to the exact C6 layout length: preserves the legacy lenient
+    // trailing-byte behavior against the strict exact-length read parser.
+    let exact: [u8] = data[0u64..ROM_SECURITY_INFO_C6_LEN]
+    let parsed: Result<blood_esp32_flasher_read.SecurityInfo, blood_esp32_flasher_read.SecurityInfoError> = try {
+        blood_esp32_flasher_read.security_info_parse(exact)?
+    }
+    match parsed {
+        .Ok(info) => info,
+        // Unreachable after the length check + exact slice above; mapped
+        // defensively to the only legacy category that exists.
+        .Err(blood_esp32_flasher_read.SecurityInfoError.TooShort) =>
+            fail .SecurityInfoTooShort { size: data.len() },
+        .Err(blood_esp32_flasher_read.SecurityInfoError.TooLong) =>
+            fail .SecurityInfoTooShort { size: data.len() },
+    }
+}
+
+// --- Tests: legacy compatibility behavior is preserved ---
+
+/// Builds a 20-byte C6 security-info data block (local test helper).
+priv fn compat_test_data(flags: u32, crypt: u8, chip_id: u32, api_version: u32) -> Vec<u8> {
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(flags)
+    data.push(crypt)
+    for _ in 0..7u64 {
+        data.push(0u8)
+    }
+    data.push_u32_le(chip_id)
+    data.push_u32_le(api_version)
+    data
+}
+
+test "compat: legacy constants are aliases of the read-owned constants" {
+    assert SEC_FLAG_SECURE_BOOT_EN == blood_esp32_flasher_read.SEC_FLAG_SECURE_BOOT_EN
+    assert SEC_FLAG_SECURE_BOOT_AGGRESSIVE_REVOKE == blood_esp32_flasher_read.SEC_FLAG_SECURE_BOOT_AGGRESSIVE_REVOKE
+    assert SEC_FLAG_SECURE_DOWNLOAD_ENABLE == blood_esp32_flasher_read.SEC_FLAG_SECURE_DOWNLOAD_ENABLE
+    assert SEC_FLAG_SECURE_BOOT_KEY_REVOKE0 == blood_esp32_flasher_read.SEC_FLAG_SECURE_BOOT_KEY_REVOKE0
+    assert SEC_FLAG_SECURE_BOOT_KEY_REVOKE1 == blood_esp32_flasher_read.SEC_FLAG_SECURE_BOOT_KEY_REVOKE1
+    assert SEC_FLAG_SECURE_BOOT_KEY_REVOKE2 == blood_esp32_flasher_read.SEC_FLAG_SECURE_BOOT_KEY_REVOKE2
+    assert SEC_FLAG_SOFT_DIS_JTAG == blood_esp32_flasher_read.SEC_FLAG_SOFT_DIS_JTAG
+    assert SEC_FLAG_HARD_DIS_JTAG == blood_esp32_flasher_read.SEC_FLAG_HARD_DIS_JTAG
+    assert SEC_FLAG_DIS_USB == blood_esp32_flasher_read.SEC_FLAG_DIS_USB
+    assert SEC_FLAG_DIS_DOWNLOAD_DCACHE == blood_esp32_flasher_read.SEC_FLAG_DIS_DOWNLOAD_DCACHE
+    assert SEC_FLAG_DIS_DOWNLOAD_ICACHE == blood_esp32_flasher_read.SEC_FLAG_DIS_DOWNLOAD_ICACHE
+    assert SEC_FLAG_ALL_DOCUMENTED == blood_esp32_flasher_read.SEC_FLAG_ALL_DOCUMENTED
+    assert ROM_SECURITY_INFO_C6_LEN == blood_esp32_flasher_read.ROM_SECURITY_INFO_C6_LEN
+}
+
+test "compat: legacy security_info_parse golden vector via read parser" {
+    let data: Vec<u8> = compat_test_data(0x10u32, 2u8, 13u32, 1u32)
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(data.view_of())?
+    assert info.flags == 0x10u32
+    assert info.flash_crypt_cnt == 2u8
+    assert info.chip_id == 13u32
+    assert info.api_version == 1u32
+}
+
+test "compat: legacy security_info_parse maps TooShort back to FlasherError" {
+    let data: Vec<u8> = compat_test_data(0u32, 0u8, 13u32, 1u32)
+    let short: [u8] = data.view_of()[0u64..12u64]
+    let rejected: bool = try {
+        let _ = security_info_parse(short)?
+        false
+    } catch {
+        FlasherError.SecurityInfoTooShort { size: 12u64 } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "compat: legacy security_info_parse keeps lenient trailing-byte behavior" {
+    // Pre-move legacy behavior accepted input LONGER than 20 bytes and
+    // ignored the trailing bytes. The wrapper slices to the exact C6 length
+    // before calling the strict read parser, preserving that behavior.
+    let data: Vec<u8> = compat_test_data(0u32, 0u8, 13u32, 1u32)
+    let long: Vec<u8> = Vec.new<u8>()
+    long.push_bytes(data.view_of())
+    for _ in 0..5u64 {
+        long.push(0xFFu8)
+    }
+    assert long.len() == 25u64
+    let info: blood_esp32_flasher_read.SecurityInfo = security_info_parse(long.view_of())?
+    assert info.chip_id == 13u32
+    assert info.api_version == 1u32
+}

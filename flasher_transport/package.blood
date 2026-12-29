@@ -1,6 +1,6 @@
 Package {
     name: "blood_esp32_flasher_transport"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Tty, .Clock, .Stdio]
     ffi: Ffi {}
     deps: []

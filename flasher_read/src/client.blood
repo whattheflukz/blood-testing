@@ -1,0 +1,458 @@
+namespace blood_esp32_flasher_read
+
+// Narrow strict READ client for the ESP32-C6 ROM bootloader.
+//
+// This is the phase-2 infrastructure package for the planned read-only
+// driver. It deliberately exposes ONLY:
+//   - `ReadClient.open(path, timeout_ns)` / `ReadClient.close`
+//   - `ReadClient.sync_strict` (one SYNC request + exactly eight nonzero,
+//     header-consistent responses in the reviewed 12-byte C6 shape)
+//   - `ReadClient.security_info` (one GET_SECURITY_INFO request/response
+//     with an exact 32-byte frame: 8 header + 20 data + 4 trailer)
+//   - the read-owned `SecurityInfo` / `SyncReport` DTOs,
+//     `security_info_parse`, and the sanitized `ReadError` /
+//     `SecurityInfoError` types.
+//
+// There is intentionally NO public generic command, no read_reg(addr), no
+// spi_flash_md5, no flash/SPI/write/modem/reopen method, no caller-supplied
+// opcode or payload, and no transport type in any public signature. The
+// R1 register table and the execution driver are a separate pending plan
+// review and are NOT implemented here.
+//
+// STRICT CURRENT-BOUNDARY POLICY: every exchange issues one request and
+// reads the exact expected response count. It fails immediately on observed
+// malformed/truncated/wrong-op/wrong-direction/header-inconsistent/extra/
+// missing frames, with no protocol retries or silent frame discards. The
+// shared `SlipReader` rejects pre-frame noise and C0C0/empty frames; the
+// shared `rom_decode_response` remains lenient for legacy users and is NOT
+// used here — this client adds exact length/header/status checks.
+//
+// FRESHNESS LIMIT (intentional, not an absolute guarantee): the final
+// boundary probe observes reader-buffered and currently transport-readable
+// bytes at one instant. A frame arriving after that probe can be ignored by
+// the current call and can be consumed as stale valid-shaped input by a later
+// call. Thus "newly parsed" is not a hardware-generation/freshness
+// attestation. R1 must not claim absolute no-stale/no-extra behavior or
+// complete/pass until a separate generation/freshness design is reviewed.
+// The probe is destructive: returned trailing bytes are consumed before the
+// client is poisoned; this client is not a raw-evidence capture API.
+//
+// NO IDENTITY LATCH: unlike the legacy `RomClient`, `ReadClient` has no
+// `identity_validated` and no `last_header_consistent` field. `security_info`
+// parses bytes returned by this call without identity validation or a latch;
+// this is not a freshness attestation. Legacy identity policy remains in the blood_esp32_flasher
+// package, unchanged.
+//
+// All protocol facts reference the same esptool 5.7.0 ROM loader and the
+// approved C6 capture as the legacy package; no physical hardware execution
+// happens in this package's tests (scripted fakes and kernel PTYs only).
+//
+// EFFECTFUL API, NOT A HARDWARE SANDBOX: open/close can change termios and
+// modem lines and can reset a board. The caller must restrict the path and
+// obtain the separate hardware-effects approval required by the gate plan.
+// Repeated open/close is semantically reopen even though no method is named
+// `reopen`. DTOs are plain forgeable data, not attestations of hardware
+// observation; error sanitization does not make arbitrary DTO logging safe.
+
+/// Number of SYNC responses the ROM sends for one SYNC request
+/// (1 initial + 7 more; esptool 5.7.0 sync).
+priv const READ_SYNC_RESPONSES: u64 = 8u64
+
+/// Exact SLIP-decoded frame length of one C6 ROM SYNC response:
+/// 8-byte header + 4-byte C6 trailer (status, reason, 2 reserved) = 12.
+priv const READ_SYNC_RESPONSE_FRAME_LEN: u64 = 12u64
+
+/// Exact SLIP-decoded frame length of one C6 ROM GET_SECURITY_INFO
+/// response: 8-byte header + 20-byte data + 4-byte C6 trailer = 32.
+priv const READ_SECURITY_INFO_FRAME_LEN: u64 = 32u64
+
+/// Strict bound for one decoded SLIP frame payload in the read client.
+/// Legitimate read responses are at most 32 bytes; this generous bound only
+/// catches runaway garbage early (the exact-length checks below are the
+/// real gate).
+priv const READ_MAX_FRAME: u64 = 1024u64
+
+/// SYNC request data length: 4 magic bytes + 32 x 0x55.
+priv const READ_SYNC_DATA_LEN: u64 = 36u64
+
+/// A narrow strict read client over a ROM transport.
+///
+/// State contains the transport, strict reader, and explicit poisoned/closed
+/// lifecycle flags. There is NO identity_validated latch and NO
+/// last_header_consistent diagnostic latch. Lifecycle flags prevent reuse
+/// after observed errors/close; they do not prove absolute frame freshness.
+///
+/// All fields are package-private: external code cannot issue out-of-band
+/// writes or manipulate frame state, and no transport type appears in any
+/// public signature.
+pub struct ReadClient {
+    /// The underlying transport (scripted fake in tests, Linux TTY in the
+    /// field). Package-private.
+    priv transport: blood_esp32_flasher.Transport,
+    /// The strict-policy SLIP frame reader. Package-private.
+    priv reader: blood_esp32_flasher.SlipReader,
+    /// Set after any public exchange error; later exchanges are rejected.
+    /// This does not claim to detect arrivals after the boundary probe.
+    priv poisoned: bool,
+    /// Set by close, including a failing close; exchange methods reject it.
+    priv closed: bool,
+    /// Remembers a failed close so a repeated close cannot report false success.
+    priv close_failed: bool,
+}
+
+/// Read-owned SYNC evidence report.
+///
+/// `sync_strict` FAILS unless all eight responses arrive, every header
+/// value is nonzero, and every response header Size is consistent with the
+/// actual frame shape — so a returned report describes the observed valid
+/// sequence (responses == 8, nonzero_values == 8, header_consistent == true)
+/// at the current boundary, not an absolute freshness attestation.
+@derive(Copy, Eq, Show)
+pub struct SyncReport {
+    /// Responses received (always `READ_SYNC_RESPONSES` = 8 on success).
+    pub responses: u64,
+    /// Responses whose header value field was nonzero (always == responses
+    /// on success; a zero value fails the sequence immediately).
+    pub nonzero_values: u64,
+    /// True when every response header Size equaled the actual post-header
+    /// byte count (always true on success; an inconsistency fails
+    /// immediately).
+    pub header_consistent: bool,
+}
+
+/// Opens a strict read client on a TTY device path.
+///
+/// OPEN EFFECTS (documented; identical to the legacy transport open):
+/// - Opens `path` O_RDWR | O_NOCTTY | O_NONBLOCK.
+/// - Saves the current termios and switches the port to raw mode
+///   (TCSETSF semantics: input buffered before open may be discarded by the
+///   kernel).
+/// - Opening a USB-serial port can toggle modem lines (DTR/RTS), which may
+///   reset the chip; this client issues NO explicit modem-line writes
+///   itself. `timeout_ns` bounds both read and write timeouts and thereby
+///   the single absolute per-frame deadline of the strict reader.
+///
+/// Fails `ReadError.Io` (sanitized: the raw path and OS error code are NOT
+/// carried into the public error) when the port cannot be opened or
+/// configured.
+pub fn ReadClient.open(path: str, timeout_ns: u64) -> ReadClient
+    needs { std.os.Libc, std.sys.Tty }
+    fails { ReadError }
+{
+    let opened: Result<blood_esp32_flasher.LinuxTty, blood_esp32_flasher.FlasherError> = try {
+        blood_esp32_flasher.LinuxTty.open(path, timeout_ns, timeout_ns)?
+    }
+    let ty: blood_esp32_flasher.LinuxTty = match opened {
+        .Ok(ty) => ty,
+        .Err(e) => fail read_error_from_flasher(e),
+    }
+    ReadClient {
+        transport: blood_esp32_flasher.Transport.tty(move ty),
+        reader: blood_esp32_flasher.SlipReader.new_strict(READ_MAX_FRAME),
+        poisoned: false,
+        closed: false,
+        close_failed: false,
+    }
+}
+
+/// Closes the client and its transport.
+///
+/// CLOSE EFFECTS (documented; identical to the legacy transport close): for
+/// a TTY this best-effort deasserts DTR/RTS (which can reset the chip),
+/// restores the saved termios, and closes the fd. After close the client
+/// must NOT be used; construct a fresh client with `ReadClient.open`.
+/// Lifecycle state is cleared only by constructing a fresh client. A repeated
+/// close after a failed first close fails `ReadError.Io` rather than hiding
+/// that earlier cleanup failure.
+pub fn ReadClient.close(mut c: ReadClient) -> ()
+    needs { std.os.Libc, std.sys.Tty, std.sys.Poll }
+    fails { ReadError }
+{
+    if c.closed {
+        if c.close_failed { fail .Io }
+        return
+    }
+    // Mark closed before cleanup so even a failing close cannot be followed
+    // by an exchange on the same client.
+    c.closed = true
+    let closed: Result<(), blood_esp32_flasher.FlasherError> = try {
+        c.transport.close_io()?
+    }
+    match closed {
+        .Ok(()) => (),
+        .Err(e) => {
+            c.poisoned = true
+            c.close_failed = true
+            fail read_error_from_flasher(e)
+        },
+    }
+}
+
+/// Package-private TEST MACHINERY: builds a `ReadClient` over an existing
+/// (fake) transport with a strict reader.
+///
+/// This is a free `priv` function, so it is visible by its bare name to
+/// other files of this package+namespace (the fake tests) but NOT to any
+/// external package: no transport type appears in any public signature and
+/// the /tmp boundary fixture proves `blood_esp32_flasher.Transport` is
+/// unnameable without a declared dep. Not part of the public API.
+priv fn read_client_for_testing(move t: blood_esp32_flasher.Transport) -> ReadClient {
+    ReadClient {
+        transport: t,
+        reader: blood_esp32_flasher.SlipReader.new_strict(READ_MAX_FRAME),
+        poisoned: false,
+        closed: false,
+        close_failed: false,
+    }
+}
+
+/// Writes one SLIP-framed request packet. Fails immediately on transport
+/// error or short write; never retries.
+priv fn ReadClient.write_request(mut c: ReadClient, pkt: [u8]) -> ()
+    needs { std.os.Libc, std.sys.Poll }
+    fails { ReadError }
+{
+    let frame: Vec<u8> = blood_esp32_flasher.slip_encode(pkt)
+    let written: Result<u64, blood_esp32_flasher.FlasherError> = try {
+        c.transport.write_io(frame.view_of())?
+    }
+    let n: u64 = match written {
+        .Ok(n) => n,
+        .Err(e) => fail read_error_from_flasher(e),
+    }
+    if n != frame.len() {
+        // Short write: map through the single total mapping so the public
+        // error stays in the fixed sanitized categories.
+        fail read_error_from_flasher(blood_esp32_flasher.FlasherError.TransportShortWrite {
+            requested: frame.len(),
+            written: n,
+        })
+    }
+}
+
+/// Strictly validates one response frame against the fixed expected shape
+/// and returns its 32-bit header value field.
+///
+/// Checks, in order (first failure wins; no expected-frame discards/retries):
+/// - exact total frame length (shorter -> `TruncatedFrame`, longer ->
+///   `UnexpectedExtraData`)
+/// - direction byte == 0x01 (ROM-to-host) else `WrongDirection`
+/// - op byte == the request op else `WrongOp`
+/// - header Size field == expected post-header byte count
+///   (`expected_len - 8`) else `HeaderSizeMismatch`
+/// - status byte at offset `8 + data_len` == 0 else `StatusFailure`
+priv fn check_response_frame(raw: [u8], expected_op: u8, expected_len: u64, data_len: u64) -> u32 fails { ReadError } {
+    if raw.len() < expected_len {
+        fail .TruncatedFrame
+    }
+    if raw.len() > expected_len {
+        fail .UnexpectedExtraData
+    }
+    if raw[0u64] != blood_esp32_flasher.ROM_DIR_RESPONSE {
+        fail .WrongDirection
+    }
+    if raw[1u64] != expected_op {
+        fail .WrongOp
+    }
+    let header_size: u64 = raw[2u64].to_u64() | (raw[3u64].to_u64() << 8u64)
+    if header_size != expected_len - blood_esp32_flasher.ROM_HEADER_SIZE {
+        fail .HeaderSizeMismatch
+    }
+    let value: u32 = raw[4u64].to_u32()
+        | (raw[5u64].to_u32() << 8u32)
+        | (raw[6u64].to_u32() << 16u32)
+        | (raw[7u64].to_u32() << 24u32)
+    let status_at: u64 = blood_esp32_flasher.ROM_HEADER_SIZE + data_len
+    if raw[status_at] != 0u8 {
+        fail .StatusFailure
+    }
+    value
+}
+
+/// Reads exactly ONE response frame via the strict SLIP reader and validates
+/// it against the fixed expected shape. Returns the raw frame payload and
+/// its header value field. Any transport/framing/shape failure fails
+/// immediately; nothing is discarded or retried.
+priv fn ReadClient.read_response_strict(mut c: ReadClient, expected_op: u8, expected_len: u64, data_len: u64) -> (Vec<u8>, u32)
+    needs { std.os.Libc, std.sys.Poll }
+    fails { ReadError }
+{
+    let read: Result<Vec<u8>, blood_esp32_flasher.FlasherError> = try {
+        c.reader.read_frame(mut c.transport)?
+    }
+    let raw: Vec<u8> = match read {
+        .Ok(raw) => raw,
+        .Err(e) => fail read_error_from_flasher(e),
+    }
+    let value: u32 = check_response_frame(raw.view_of(), expected_op, expected_len, data_len)?
+    (raw, value)
+}
+
+/// Fails `UnexpectedExtraData` when bytes remain buffered or are currently
+/// available from the transport after the final expected frame. The probe is
+/// zero-timeout and bounded to one 4096-byte read; any returned byte is extra.
+/// It cannot detect bytes that arrive after the probe, so this is a current-
+/// boundary check, not a future-arrival guarantee. The public exchange
+/// wrapper poisons the client on this error.
+priv fn ReadClient.require_no_trailing_data(mut c: ReadClient) -> ()
+    needs { std.os.Libc, std.sys.Poll }
+    fails { ReadError }
+{
+    if c.reader.buffered_len() != 0u64 {
+        fail .UnexpectedExtraData
+    }
+    let probed: Result<Vec<u8>, blood_esp32_flasher.FlasherError> = try {
+        c.transport.probe_io(4096u64)?
+    }
+    match probed {
+        .Ok(bytes) => {
+            if bytes.len() != 0u64 { fail .UnexpectedExtraData }
+        },
+        .Err(e) => fail read_error_from_flasher(e),
+    }
+}
+
+/// Builds the exact SYNC request packet (op 0x08, data `07 07 12 20`
+/// followed by 32 x `0x55`, checksum 0).
+priv fn build_sync_request() -> Vec<u8> fails { ReadError } {
+    let sync_data: Vec<u8> = Vec.new<u8>()
+    sync_data.push(0x07u8)
+    sync_data.push(0x07u8)
+    sync_data.push(0x12u8)
+    sync_data.push(0x20u8)
+    for _ in 0..32u64 {
+        sync_data.push(0x55u8)
+    }
+    let built: Result<Vec<u8>, blood_esp32_flasher.FlasherError> = try {
+        blood_esp32_flasher.rom_encode_request(
+            blood_esp32_flasher.ROM_OP_SYNC,
+            sync_data.view_of(),
+            0u32,
+        )?
+    }
+    match built {
+        .Ok(pkt) => pkt,
+        .Err(e) => fail read_error_from_flasher(e),
+    }
+}
+
+/// Sends exactly ONE SYNC request and reads exactly EIGHT responses in the
+/// reviewed 12-byte C6 shape (8-byte header + 4-byte trailer).
+///
+/// Strict current-boundary policy: fails IMMEDIATELY (no protocol retries or
+/// silent expected-frame discards) on
+/// any transport/framing error, any short/long frame, any wrong direction
+/// or op, any header-Size inconsistency, any nonzero status, any ZERO header
+/// value, any missing response (timeout), and any trailing data already
+/// buffered or currently available from the transport after the 8th response.
+/// This is exact shape/status validation, not byte-for-byte canonical
+/// validation: reason/reserved bytes are retained but not interpreted, and
+/// the eight nonzero SYNC values are not required to be identical.
+///
+/// Returns the read-owned `SyncReport` only when all eight responses are
+/// nonzero and header-consistent.
+pub fn ReadClient.sync_strict(mut c: ReadClient) -> SyncReport
+    needs { std.os.Libc, std.sys.Poll }
+    fails { ReadError }
+{
+    if c.poisoned || c.closed { fail .InvalidUsage }
+    let outcome: Result<SyncReport, ReadError> = try {
+        c.sync_strict_inner()?
+    }
+    match move outcome {
+        .Ok(report) => report,
+        .Err(e) => {
+            c.poisoned = true
+            fail e
+        },
+    }
+}
+
+priv fn ReadClient.sync_strict_inner(mut c: ReadClient) -> SyncReport
+    needs { std.os.Libc, std.sys.Poll }
+    fails { ReadError }
+{
+    let pkt: Vec<u8> = build_sync_request()?
+    c.write_request(pkt.view_of())?
+    let nonzero_values: u64 = 0u64
+    for _ in 0..READ_SYNC_RESPONSES {
+        let (_raw, value): (Vec<u8>, u32) = c.read_response_strict(
+            blood_esp32_flasher.ROM_OP_SYNC,
+            READ_SYNC_RESPONSE_FRAME_LEN,
+            0u64,
+        )?
+        if value == 0u32 {
+            // A zero sync value means the sequence is not the reviewed
+            // nonzero ROM evidence; fail immediately.
+            fail .SyncFailed
+        }
+        nonzero_values = nonzero_values + 1u64
+    }
+    c.require_no_trailing_data()?
+    SyncReport {
+        responses: READ_SYNC_RESPONSES,
+        nonzero_values: nonzero_values,
+        header_consistent: true,
+    }
+}
+
+/// Sends exactly ONE GET_SECURITY_INFO request (op 0x14, empty data) and
+/// reads exactly ONE response with the exact 32-byte frame shape
+/// (8 header + 20 data + 4 trailer), then parses the 20-byte data with the
+/// strict read-owned parser.
+///
+/// Returns newly parsed bytes from this call: NO identity validation, NO
+/// policy claims, NO latch, and NO absolute freshness attestation. Strict sequence policy as in `sync_strict`: any
+/// malformed/truncated/wrong-op/wrong-direction/inconsistent/extra/missing
+/// frame fails immediately. The boundary probe checks currently available
+/// transport bytes as well as reader-buffered bytes; later arrivals are not
+/// predictable. Reason/reserved bytes and the response header value are not
+/// interpreted as identity evidence. This is shape/status validation, not
+/// byte-for-byte canonical validation.
+pub fn ReadClient.security_info(mut c: ReadClient) -> SecurityInfo
+    needs { std.os.Libc, std.sys.Poll }
+    fails { ReadError }
+{
+    if c.poisoned || c.closed { fail .InvalidUsage }
+    let outcome: Result<SecurityInfo, ReadError> = try {
+        c.security_info_inner()?
+    }
+    match move outcome {
+        .Ok(info) => info,
+        .Err(e) => {
+            c.poisoned = true
+            fail e
+        },
+    }
+}
+
+priv fn ReadClient.security_info_inner(mut c: ReadClient) -> SecurityInfo
+    needs { std.os.Libc, std.sys.Poll }
+    fails { ReadError }
+{
+    let built: Result<Vec<u8>, blood_esp32_flasher.FlasherError> = try {
+        blood_esp32_flasher.rom_encode_request(blood_esp32_flasher.ROM_OP_GET_SECURITY_INFO, [], 0u32)?
+    }
+    let pkt: Vec<u8> = match built {
+        .Ok(pkt) => pkt,
+        .Err(e) => fail read_error_from_flasher(e),
+    }
+    c.write_request(pkt.view_of())?
+    let (raw, _value): (Vec<u8>, u32) = c.read_response_strict(
+        blood_esp32_flasher.ROM_OP_GET_SECURITY_INFO,
+        READ_SECURITY_INFO_FRAME_LEN,
+        ROM_SECURITY_INFO_C6_LEN,
+    )?
+    c.require_no_trailing_data()?
+    // Exact 20-byte data slice (the frame length was already checked, so
+    // this slice is in-bounds and exact-length for the strict parser).
+    let data: [u8] = raw.view_of()[blood_esp32_flasher.ROM_HEADER_SIZE..blood_esp32_flasher.ROM_HEADER_SIZE + ROM_SECURITY_INFO_C6_LEN]
+    let parsed: Result<SecurityInfo, SecurityInfoError> = try {
+        security_info_parse(data)?
+    }
+    match parsed {
+        .Ok(info) => info,
+        .Err(SecurityInfoError.TooShort) => fail .SecurityInfoInvalid,
+        .Err(SecurityInfoError.TooLong) => fail .SecurityInfoInvalid,
+    }
+}

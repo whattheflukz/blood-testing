@@ -1,0 +1,945 @@
+namespace blood_esp32_flasher_read
+
+// Fake-transport and kernel-PTY tests for the narrow strict read client.
+//
+// No hardware, serial, USB, or network access: everything runs against the
+// scripted in-memory fake transport or a kernel PTY from
+// blood_esp32_flasher_transport. These tests pin the exact request wire
+// bytes, the strict sequence policy (fail immediately on
+// malformed/truncated/wrong-op/wrong-direction/inconsistent/extra/missing
+// frames; no retries/discards), the sanitized error categories, and the
+// total legacy-error mapping.
+
+// --- Test helpers ---
+
+/// Builds one SLIP-encoded ROM response frame with full control over every
+/// field, so tests can produce wrong-op/wrong-direction/short/long/
+/// header-mismatch/status-failure shapes.
+///
+/// Payload layout: direction, op, header Size u16 LE, value u32 LE, data,
+/// status, reason, then `trailer_reserved` reserved bytes.
+priv fn read_test_response_frame(direction: u8, op: u8, header_size: u16, value: u32, data: [u8], status: u8, reason: u8, trailer_reserved: u64) -> Vec<u8> {
+    let pkt: Vec<u8> = Vec.new<u8>()
+    pkt.push(direction)
+    pkt.push(op)
+    pkt.push_u16_le(header_size)
+    pkt.push_u32_le(value)
+    pkt.push_bytes(data)
+    pkt.push(status)
+    pkt.push(reason)
+    for _ in 0..trailer_reserved {
+        pkt.push(0u8)
+    }
+    blood_esp32_flasher.slip_encode(pkt.view_of())
+}
+
+/// A valid strict C6 SYNC response: 12-byte payload (8 header + 4 trailer),
+/// header Size = 4, nonzero value, status 0.
+priv fn read_test_sync_response(value: u32) -> Vec<u8> {
+    read_test_response_frame(0x01u8, 0x08u8, 4u16, value, [], 0u8, 0u8, 2u64)
+}
+
+/// Builds a 20-byte C6 security-info data block.
+priv fn read_test_security_data(flags: u32, crypt: u8, purposes: [u8; 7], chip_id: u32, api_version: u32) -> Vec<u8> {
+    let data: Vec<u8> = Vec.new<u8>()
+    data.push_u32_le(flags)
+    data.push(crypt)
+    for i in 0..7u64 {
+        data.push(purposes[i])
+    }
+    data.push_u32_le(chip_id)
+    data.push_u32_le(api_version)
+    data
+}
+
+/// A valid strict C6 GET_SECURITY_INFO response: exact 32-byte payload
+/// (8 header + 20 data + 4 trailer), header Size = 24, status 0.
+priv fn read_test_security_info_response(data: [u8], value: u32) -> Vec<u8> {
+    read_test_response_frame(0x01u8, 0x14u8, 24u16, value, data, 0u8, 0u8, 2u64)
+}
+
+/// Fully literal pin of the exact SYNC request wire bytes:
+/// C0 00 08 24 00 00 00 00 00 07 07 12 20 <32 x 55> C0 (46 bytes; no payload
+/// byte is 0xC0/0xDB, so no escaping occurs).
+priv fn read_test_expected_sync_request_frame() -> Vec<u8> {
+    let expected: Vec<u8> = Vec.new<u8>()
+    expected.push(0xC0u8)
+    expected.push(0x00u8) // direction: host-to-ROM request
+    expected.push(0x08u8) // op = SYNC
+    expected.push(0x24u8) // data length Lo = 36
+    expected.push(0x00u8) // data length Hi
+    expected.push(0x00u8) // checksum u32 LE byte 0
+    expected.push(0x00u8)
+    expected.push(0x00u8)
+    expected.push(0x00u8)
+    expected.push(0x07u8) // sync magic
+    expected.push(0x07u8)
+    expected.push(0x12u8)
+    expected.push(0x20u8)
+    for _ in 0..32u64 {
+        expected.push(0x55u8)
+    }
+    expected.push(0xC0u8)
+    expected
+}
+
+/// Fully literal pin of the exact GET_SECURITY_INFO request wire bytes:
+/// C0 00 14 00 00 00 00 00 00 C0 (10 bytes).
+priv fn read_test_expected_security_info_request_frame() -> Vec<u8> {
+    let expected: Vec<u8> = Vec.new<u8>()
+    expected.push(0xC0u8)
+    expected.push(0x00u8) // direction: request
+    expected.push(0x14u8) // op = GET_SECURITY_INFO
+    expected.push(0x00u8) // data length Lo = 0
+    expected.push(0x00u8) // data length Hi
+    expected.push(0x00u8) // checksum u32 LE (4 bytes)
+    expected.push(0x00u8)
+    expected.push(0x00u8)
+    expected.push(0x00u8)
+    expected.push(0xC0u8)
+    expected
+}
+
+/// Asserts two byte sequences are exactly equal.
+priv fn read_test_assert_bytes_eq(actual: [u8], expected: [u8]) {
+    assert actual.len() == expected.len()
+    for i in 0..expected.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+/// Queues one scripted Data read on a fake transport.
+priv fn read_test_queue_data(mut t: blood_esp32_flasher.Transport, bytes: Vec<u8>) {
+    t.queue_read(blood_esp32_flasher.FakeRead.Data { bytes: bytes.clone() })
+}
+
+/// Queues `count` valid nonzero sync responses as SEPARATE read entries.
+priv fn read_test_queue_sync_responses(mut t: blood_esp32_flasher.Transport, count: u64, value: u32) {
+    for _ in 0..count {
+        read_test_queue_data(mut t, read_test_sync_response(value))
+    }
+}
+
+/// Builds a fake-transport client pre-loaded with `count` valid sync
+/// responses (separate entries).
+priv fn read_test_sync_client(count: u64, value: u32) -> ReadClient {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_sync_responses(mut t, count, value)
+    read_client_for_testing(move t)
+}
+
+/// Writes bytes to a PTY master fd; asserts the full write (test helper, so
+/// it asserts instead of failing with a legacy error type).
+priv fn read_test_feed_master(master_fd: i32, bytes: [u8]) -> () needs { std.os.Libc } {
+    let n: i64 = std.os.Libc.write(master_fd, bytes) ?? -1
+    assert n >= 0
+    assert n.to_u64() == bytes.len()
+}
+
+// --- SYNC: success and exact request bytes ---
+
+test "sync_strict success: 8 nonzero header-consistent responses" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: ReadClient = read_test_sync_client(8u64, 0x1234u32)
+    let report: SyncReport = c.sync_strict()?
+    assert report.responses == 8u64
+    assert report.nonzero_values == 8u64
+    assert report.header_consistent
+    // Exactly ONE request was written, with the exact pinned wire bytes.
+    let writes: Vec<Vec<u8>> = c.transport.writes()
+    assert writes.len() == 1u64
+    read_test_assert_bytes_eq(writes[0u64].view_of(), read_test_expected_sync_request_frame().view_of())
+    }
+}
+
+test "sync_strict success when all 8 responses arrive in one chunk" {
+    provide { std.os.Libc, std.sys.Host } {
+    // One buffered chunk containing all 8 frames: the reader reassembles
+    // them from its buffer; no trailing data remains after the 8th.
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let all: Vec<u8> = Vec.new<u8>()
+    for _ in 0..8u64 {
+        all.push_bytes(read_test_sync_response(0x77u32).view_of())
+    }
+    read_test_queue_data(mut t, all)
+    let c: ReadClient = read_client_for_testing(move t)
+    let report: SyncReport = c.sync_strict()?
+    assert report.responses == 8u64
+    assert report.nonzero_values == 8u64
+    }
+}
+
+// --- SYNC: strict sequence failures (no retries/discards) ---
+
+test "sync_strict rejects wrong op immediately" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    // First response has op 0x0A (READ_REG) instead of 0x08 (SYNC); a valid
+    // sync response follows, but the client must NOT discard-and-continue.
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x0Au8, 4u16, 0x1234u32, [], 0u8, 0u8, 2u64))
+    read_test_queue_data(mut t, read_test_sync_response(0x1234u32))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.WrongOp => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects wrong direction immediately" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_data(mut t, read_test_response_frame(0x00u8, 0x08u8, 4u16, 0x1234u32, [], 0u8, 0u8, 2u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.WrongDirection => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects short frame (stub-style 2-byte trailer)" {
+    provide { std.os.Libc, std.sys.Host } {
+    // 10-byte payload (8 header + 2 trailer): the strict client requires the
+    // reviewed 12-byte C6 shape and fails instead of accepting the stub
+    // trailer shape.
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x08u8, 2u16, 0x1234u32, [], 0u8, 0u8, 0u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.TruncatedFrame => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects long frame" {
+    provide { std.os.Libc, std.sys.Host } {
+    // 14-byte payload (2 extra bytes beyond the 12-byte shape).
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x08u8, 6u16, 0x1234u32, [], 0u8, 0u8, 4u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.UnexpectedExtraData => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects header-size mismatch" {
+    provide { std.os.Libc, std.sys.Host } {
+    // 12-byte payload (correct length) but header Size field = 2 instead of
+    // the consistent 4: header/post-header inconsistency fails immediately.
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x08u8, 2u16, 0x1234u32, [], 0u8, 0u8, 2u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.HeaderSizeMismatch => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects nonzero status" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x08u8, 4u16, 0x1234u32, [], 0x01u8, 0x05u8, 2u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.StatusFailure => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects zero sync value" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Seven nonzero responses then a ZERO value: the sequence fails
+    // immediately on the zero value (no latch, no lenient summary).
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_sync_responses(mut t, 7u64, 0x1234u32)
+    read_test_queue_data(mut t, read_test_sync_response(0u32))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.SyncFailed => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects pre-frame noise (strict reader)" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let stream: Vec<u8> = Vec.new<u8>()
+    stream.push(0x41u8) // boot-log noise byte
+    stream.push_bytes(read_test_sync_response(0x1234u32).view_of())
+    read_test_queue_data(mut t, stream)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.MalformedFrame => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects C0C0 empty frame (strict reader)" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let stream: Vec<u8> = Vec.new<u8>()
+    stream.push(0xC0u8)
+    stream.push(0xC0u8) // empty frame: strict reader fails, never coalesces
+    stream.push_bytes(read_test_sync_response(0x1234u32).view_of())
+    read_test_queue_data(mut t, stream)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.MalformedFrame => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects invalid SLIP escape" {
+    provide { std.os.Libc, std.sys.Host } {
+    // C0 01 DB 00 C0: 0xDB followed by 0x00 is a malformed escape.
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let bad: Vec<u8> = Vec.new<u8>()
+    bad.push(0xC0u8)
+    bad.push(0x01u8)
+    bad.push(0xDBu8)
+    bad.push(0x00u8)
+    bad.push(0xC0u8)
+    read_test_queue_data(mut t, bad)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.MalformedFrame => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects missing frames (timeout)" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Only 7 of the 8 required responses arrive, then the bounded wait
+    // times out: the sequence fails; there is no retry.
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_sync_responses(mut t, 7u64, 0x1234u32)
+    t.queue_read(blood_esp32_flasher.FakeRead.Timeout)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.Timeout => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects extra frames buffered at sequence end" {
+    provide { std.os.Libc, std.sys.Host } {
+    // NINE responses in ONE chunk: after the 8th, the 9th frame's bytes
+    // remain buffered, and the strict sequence-end check fails.
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let all: Vec<u8> = Vec.new<u8>()
+    for _ in 0..9u64 {
+        all.push_bytes(read_test_sync_response(0x1234u32).view_of())
+    }
+    read_test_queue_data(mut t, all)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.UnexpectedExtraData => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects disconnect on first read" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    t.queue_read(blood_esp32_flasher.FakeRead.Disconnect)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.Disconnected => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects disconnect mid-sequence" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_sync_responses(mut t, 3u64, 0x1234u32)
+    t.queue_read(blood_esp32_flasher.FakeRead.Disconnect)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.Disconnected => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects short write" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_sync_responses(mut t, 8u64, 0x1234u32)
+    t.queue_write(blood_esp32_flasher.FakeWrite.Short { count: 2u64 })
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.Io => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "sync_strict rejects write disconnect" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_sync_responses(mut t, 8u64, 0x1234u32)
+    t.queue_write(blood_esp32_flasher.FakeWrite.Disconnect)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.Disconnected => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+// --- GET_SECURITY_INFO: success, exact bytes, newly parsed DTO ---
+
+test "security_info success: exact 32-byte frame and exact request bytes" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let purposes: [u8; 7] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let data: Vec<u8> = read_test_security_data(0x10u32, 2u8, purposes, 13u32, 3u32)
+    read_test_queue_data(mut t, read_test_security_info_response(data.view_of(), 0u32))
+    let c: ReadClient = read_client_for_testing(move t)
+    let info: SecurityInfo = c.security_info()?
+    assert info.flags == 0x10u32
+    assert info.flash_crypt_cnt == 2u8
+    assert info.key_purposes[0u64] == 1u8
+    assert info.key_purposes[6u64] == 7u8
+    assert info.chip_id == 13u32
+    assert info.api_version == 3u32
+    // Exactly ONE request, with the exact pinned wire bytes.
+    let writes: Vec<Vec<u8>> = c.transport.writes()
+    assert writes.len() == 1u64
+    read_test_assert_bytes_eq(writes[0u64].view_of(), read_test_expected_security_info_request_frame().view_of())
+    }
+}
+
+test "security_info parses new DTO data without identity latch or freshness attestation" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Two sequential calls with DIFFERENT responses: each parses newly
+    // returned bytes without an identity latch or freshness attestation.
+    // The second response is queued only after the first exchange's boundary
+    // probe. It has chip_id = 5 (NOT the C6 id 13):
+    // the read client performs NO identity validation and latches nothing,
+    // so the parse evidence is returned as-is.
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let data1: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+    let data2: Vec<u8> = read_test_security_data(SEC_FLAG_SECURE_BOOT_EN, 1u8, [0u8; 7], 5u32, 9u32)
+    // Only the first response is available for the first exchange. The
+    // boundary probe must see an empty transport before the second response
+    // is deliberately queued for the next request.
+    read_test_queue_data(mut t, read_test_security_info_response(data1.view_of(), 0u32))
+    let c: ReadClient = read_client_for_testing(move t)
+    let first: SecurityInfo = c.security_info()?
+    assert first.chip_id == 13u32
+    assert first.api_version == 1u32
+    read_test_queue_data(mut c.transport, read_test_security_info_response(data2.view_of(), 0u32))
+    let second: SecurityInfo = c.security_info()?
+    // Newly parsed DTO: no identity policy applied, no stale latch.
+    assert second.chip_id == 5u32
+    assert second.api_version == 9u32
+    assert second.flags == SEC_FLAG_SECURE_BOOT_EN
+    assert SecurityInfo.secure_boot_enabled(second)
+    }
+}
+
+// --- GET_SECURITY_INFO: strict sequence failures ---
+
+test "security_info rejects wrong op" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let data: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x08u8, 24u16, 0u32, data.view_of(), 0u8, 0u8, 2u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.WrongOp => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info rejects wrong direction" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let data: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+    read_test_queue_data(mut t, read_test_response_frame(0x00u8, 0x14u8, 24u16, 0u32, data.view_of(), 0u8, 0u8, 2u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.WrongDirection => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info rejects short frame (stub-style 2-byte trailer)" {
+    provide { std.os.Libc, std.sys.Host } {
+    // 30-byte payload (8 header + 20 data + 2 trailer): the strict client
+    // requires the exact 32-byte C6 shape (4-byte trailer).
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let data: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x14u8, 22u16, 0u32, data.view_of(), 0u8, 0u8, 0u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.TruncatedFrame => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info rejects long frame" {
+    provide { std.os.Libc, std.sys.Host } {
+    // 34-byte payload (2 extra bytes beyond the exact 32-byte shape).
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let data: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x14u8, 26u16, 0u32, data.view_of(), 0u8, 0u8, 4u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.UnexpectedExtraData => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info rejects header-size mismatch" {
+    provide { std.os.Libc, std.sys.Host } {
+    // 32-byte payload (correct length) but header Size = 20 instead of the
+    // consistent 24 (20 data + 4 trailer).
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let data: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x14u8, 20u16, 0u32, data.view_of(), 0u8, 0u8, 2u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.HeaderSizeMismatch => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info rejects nonzero status" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let data: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x14u8, 24u16, 0u32, data.view_of(), 0x03u8, 0x09u8, 2u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.StatusFailure => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info rejects trailing buffered data after the response" {
+    provide { std.os.Libc, std.sys.Host } {
+    // The valid response plus an EXTRA frame in one chunk: after the
+    // response, trailing bytes remain buffered -> strict failure.
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let data: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+    let both: Vec<u8> = Vec.new<u8>()
+    both.push_bytes(read_test_security_info_response(data.view_of(), 0u32).view_of())
+    both.push_bytes(read_test_sync_response(0x1234u32).view_of())
+    read_test_queue_data(mut t, both)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.UnexpectedExtraData => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info rejects missing response (timeout)" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    t.queue_read(blood_esp32_flasher.FakeRead.Timeout)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.Timeout => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info rejects disconnect" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    t.queue_read(blood_esp32_flasher.FakeRead.Disconnect)
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.Disconnected => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+// --- Sanitized public errors: raw values never formatted ---
+
+test "ReadError mapping is total over every legacy FlasherError variant" {
+    // Exhaustive by construction (the match in read_error_from_flasher is
+    // exhaustive; the compiler rejects a missing variant). This test pins
+    // every category choice with distinctive raw payloads.
+    let fe: blood_esp32_flasher.FlasherError = blood_esp32_flasher.FlasherError.SlipMissingStart
+    assert read_error_from_flasher(fe) == ReadError.MalformedFrame
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SlipMissingEnd) == ReadError.MalformedFrame
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SlipTruncatedEscape) == ReadError.MalformedFrame
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SlipInvalidEscape { second: 0xDBu8 }) == ReadError.MalformedFrame
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SlipEmptyFrame) == ReadError.MalformedFrame
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SlipFrameTooLarge { size: 70000u64, max: 65536u64 }) == ReadError.MalformedFrame
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SlipResyncLimit { skipped: 5000u64, max: 4096u64 }) == ReadError.MalformedFrame
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SlipTimeout) == ReadError.Timeout
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SlipReaderPoisoned) == ReadError.InvalidUsage
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.TransportDisconnected) == ReadError.Disconnected
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.TransportShortWrite { requested: 46u64, written: 2u64 }) == ReadError.Io
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.InvalidProbeSize) == ReadError.InvalidUsage
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.PacketTooShort { size: 4u64 }) == ReadError.TruncatedFrame
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.PacketWrongDirection { found: 0x00u8 }) == ReadError.WrongDirection
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.PacketWrongOp { expected: 0x08u8, found: 0x0Au8 }) == ReadError.WrongOp
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.PacketLengthMismatch { header_len: 4u64, actual_len: 2u64 }) == ReadError.HeaderSizeMismatch
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.PacketMissingStatus { size: 9u64 }) == ReadError.TruncatedFrame
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.PacketStatusFailure { status: 0x01u8, reason: 0x05u8 }) == ReadError.StatusFailure
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.RequestTooLarge { size: 70000u64, max: 65535u64 }) == ReadError.InvalidUsage
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WrongChipId { expected: 13u32, found: 5u32 }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SecureBootEnabled) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SecureDownloadEnabled) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.FlashCryptCountOdd { count: 0xFFu8 }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.IdentityNotValidated) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SyncFailed { responses: 3u64 }) == ReadError.SyncFailed
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.CommandExhausted { op: 0x08u8, attempts: 100u64 }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.SecurityInfoTooShort { size: 12u64 }) == ReadError.SecurityInfoInvalid
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.Md5NotAsciiHex { at: 3u64, byte: 0x5Au8 }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.Md5Mismatch { expected: "aaaa", found: "bbbb" }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.FlashChunkEmpty) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.FlashBlockTooLarge { size: 0x2000u64, max: 0x400u64 }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.FlashRangeInvalid { size: 1u64, offset: 2u64, detail: "secret-detail" }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowRequiresFake) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowPlanInvalid { detail: "secret" }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowSecurity { detail: "secret" }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowEvidenceMismatch { check: "secret" }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowKeyPurpose { index: 7u64 }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowPhysicalFlash { detail: "secret" }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowFlashCapability { detail: "secret" }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowRevisionIncompatible) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowDirectBootAckRequired) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowApproval { detail: "secret" }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowApprovalAlreadyUsed) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowBlockCount { expected: 1u64, found: 2u64 }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowMd5RegionEmpty { size: 4096u64 }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.WriteFlowState { detail: "secret" }) == ReadError.LegacyUnsupported
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.TtyOpenFailed { path: "/dev/ttySECRET0", code: 13i32 }) == ReadError.Io
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.TtyConfigureFailed { path: "/dev/ttySECRET0", detail: "secret-detail" }) == ReadError.Io
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.TtyNotOpen) == ReadError.InvalidUsage
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.TtyErrno { code: 5i32 }) == ReadError.Io
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.TtyIoError { code: 5i32, detail: "secret-detail" }) == ReadError.Io
+    assert read_error_from_flasher(blood_esp32_flasher.FlasherError.TtyRequiresHost) == ReadError.InvalidUsage
+}
+
+test "ReadError formatting never contains raw legacy payload values" {
+    // Map legacy errors carrying distinctive raw values, format the resulting
+    // ReadError, and prove none of the raw values appear in the public text.
+    let cases: Vec<blood_esp32_flasher.FlasherError> = Vec.new<blood_esp32_flasher.FlasherError>()
+    cases.push(blood_esp32_flasher.FlasherError.TtyOpenFailed { path: "/dev/ttySECRET0", code: 13i32 })
+    cases.push(blood_esp32_flasher.FlasherError.TtyConfigureFailed { path: "/dev/ttySECRET0", detail: "secret-detail" })
+    cases.push(blood_esp32_flasher.FlasherError.PacketWrongOp { expected: 0x08u8, found: 0xABu8 })
+    cases.push(blood_esp32_flasher.FlasherError.PacketWrongDirection { found: 0x7Eu8 })
+    cases.push(blood_esp32_flasher.FlasherError.SlipInvalidEscape { second: 0xDBu8 })
+    cases.push(blood_esp32_flasher.FlasherError.SlipFrameTooLarge { size: 70000u64, max: 65536u64 })
+    cases.push(blood_esp32_flasher.FlasherError.PacketStatusFailure { status: 0x63u8, reason: 0x64u8 })
+    cases.push(blood_esp32_flasher.FlasherError.WrongChipId { expected: 13u32, found: 0xDEADBEEFu32 })
+    cases.push(blood_esp32_flasher.FlasherError.FlashRangeInvalid { size: 1234u64, offset: 5678u64, detail: "secret-detail" })
+    cases.push(blood_esp32_flasher.FlasherError.Md5Mismatch { expected: "secret-md5-a", found: "secret-md5-b" })
+    for e in cases {
+        let mapped: ReadError = read_error_from_flasher(e)
+        let shown: str = std.text.show(mapped)
+        assert !shown.contains("SECRET")
+        assert !shown.contains("secret")
+        assert !shown.contains("171")   // 0xAB
+        assert !shown.contains("126")   // 0x7E
+        assert !shown.contains("219")   // 0xDB
+        assert !shown.contains("70000")
+        assert !shown.contains("65536")
+        assert !shown.contains("99")    // 0x63
+        assert !shown.contains("100")   // 0x64
+        assert !shown.contains("3735928559") // 0xDEADBEEF
+        assert !shown.contains("1234")
+        assert !shown.contains("5678")
+    }
+}
+
+test "client errors are sanitized end-to-end (wrong op with raw bytes)" {
+    provide { std.os.Libc, std.sys.Host } {
+    // A wrong-op response carrying distinctive raw bytes; the public
+    // ReadError text must not contain them.
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0xABu8, 4u16, 0xDEADBEEFu32, [], 0u8, 0u8, 2u64))
+    let c: ReadClient = read_client_for_testing(move t)
+    let outcome: Result<SyncReport, ReadError> = try {
+        c.sync_strict()?
+    }
+    match outcome {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e == ReadError.WrongOp
+            let shown: str = std.text.show(e)
+            assert !shown.contains("171")
+            assert !shown.contains("3735928559")
+        },
+    }
+    }
+}
+
+// --- Kernel PTY end-to-end: open / sync_strict / security_info / close ---
+
+test "read client end-to-end over kernel PTY" {
+    provide { std.os.Libc, std.sys.Host } {
+        let pair: blood_esp32_flasher.PtyPair = blood_esp32_flasher.PtyPair.open()?
+        // Open FIRST: LinuxTty.open switches the port to raw mode with
+        // TCSETSF semantics, which flushes input buffered before open. Feeding
+        // before open would discard the frames (documented open effect).
+        let c: ReadClient = ReadClient.open(pair.slave_path, 2_000_000_000u64)?
+        // Preload scripted responses for codec/TTY integration. This is not
+        // an independent request/response ROM model or a freshness proof.
+        for _ in 0..8u64 {
+            read_test_feed_master(pair.master_fd, read_test_sync_response(0x1234u32).view_of())
+        }
+        let report: SyncReport = c.sync_strict()?
+        assert report.responses == 8u64
+        assert report.nonzero_values == 8u64
+        assert report.header_consistent
+        // Preload the next scripted response after the prior exchange; the
+        // strict boundary probe must find no currently available extra data.
+        let sec_data: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+        read_test_feed_master(pair.master_fd, read_test_security_info_response(sec_data.view_of(), 0u32).view_of())
+        let info: SecurityInfo = c.security_info()?
+        assert info.chip_id == 13u32
+        assert info.api_version == 1u32
+        c.close()?
+        blood_esp32_flasher.PtyPair.close(move pair)
+    }
+}
+
+test "read client open failure is sanitized (bad path)" {
+    provide { std.os.Libc, std.sys.Host } {
+    // A nonexistent path must fail with the sanitized ReadError.Io; the raw
+    // path must not appear in the formatted public error.
+    let outcome: Result<ReadClient, ReadError> = try {
+        ReadClient.open("/dev/ttySECRET-NONEXISTENT", 1_000_000_000u64)?
+    }
+    match outcome {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e == ReadError.Io
+            let shown: str = std.text.show(e)
+            assert !shown.contains("SECRET")
+            assert !shown.contains("tty")
+        },
+    }
+    }
+}
+
+
+test "sync_strict rejects a separately queued ninth response" {
+    provide { std.os.Libc, std.sys.Host } {
+    // Each response is a distinct fake read. The first eight are consumed by
+    // the sequence; the zero-timeout transport probe must consume/observe the
+    // ninth rather than treating the current boundary as an absolute
+    // freshness guarantee for a later call.
+    let c: ReadClient = read_test_sync_client(9u64, 0x1234u32)
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.UnexpectedExtraData => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "security_info rejects a separately queued trailing response" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let data1: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+    let data2: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 2u32)
+    read_test_queue_data(mut t, read_test_security_info_response(data1.view_of(), 0u32))
+    read_test_queue_data(mut t, read_test_security_info_response(data2.view_of(), 0u32))
+    let c: ReadClient = read_client_for_testing(move t)
+    let rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.UnexpectedExtraData => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "strict client cannot reuse buffered evidence after a shape error" {
+    provide { std.os.Libc, std.sys.Host } {
+    let t: blood_esp32_flasher.Transport = blood_esp32_flasher.Transport.fake()
+    let good: Vec<u8> = read_test_security_data(0u32, 0u8, [0u8; 7], 13u32, 1u32)
+    // Wrong-op first, valid frame second in a separate fake read.
+    read_test_queue_data(mut t, read_test_response_frame(0x01u8, 0x08u8, 24u16, 0u32, good.view_of(), 0u8, 0u8, 2u64))
+    read_test_queue_data(mut t, read_test_security_info_response(good.view_of(), 0u32))
+    let c: ReadClient = read_client_for_testing(move t)
+    let first_rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.WrongOp => true,
+        _ => ?,
+    }
+    assert first_rejected
+    let second_rejected: bool = try {
+        let _ = c.security_info()?
+        false
+    } catch {
+        ReadError.InvalidUsage => true,
+        _ => ?,
+    }
+    assert second_rejected
+    // The poisoned client rejects before writing another request.
+    assert c.transport.writes().len() == 1u64
+    }
+}
+
+test "strict client rejects exchange after close" {
+    provide { std.os.Libc, std.sys.Host } {
+    let c: ReadClient = read_test_sync_client(8u64, 0x1234u32)
+    c.close()?
+    let rejected: bool = try {
+        let _ = c.sync_strict()?
+        false
+    } catch {
+        ReadError.InvalidUsage => true,
+        _ => ?,
+    }
+    assert rejected
+    }
+}
+
+test "strict client repeated close reports earlier failure" {
+    provide { std.os.Libc, std.sys.Host } {
+        let c: ReadClient = read_test_sync_client(8u64, 0x1234u32)
+        // Package-local state injection isolates the repeated-close branch;
+        // production sets these flags on the first failing close.
+        c.closed = true
+        c.close_failed = true
+        let rejected: bool = try {
+            c.close()?
+            false
+        } catch {
+            ReadError.Io => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}

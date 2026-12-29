@@ -228,7 +228,7 @@ priv fn fake_write_preflight(
 /// JTAG/USB/cache flag direct mappings are not guessed; a real gate must finish
 /// that mapping separately. All security-info flags must be zero regardless.
 priv fn validate_security_evidence(
-    info: SecurityInfo,
+    info: blood_esp32_flasher_read.SecurityInfo,
     dis_download_word: u32,
     crypt_revoke_key_word: u32,
     secure_boot_key_word: u32,
@@ -243,7 +243,7 @@ priv fn validate_security_evidence(
     }
 
     let direct_secure_boot: bool = (secure_boot_key_word & EFUSE_SECURE_BOOT_EN) != 0u32
-    if direct_secure_boot != SecurityInfo.secure_boot_enabled(info) {
+    if direct_secure_boot != blood_esp32_flasher_read.SecurityInfo.secure_boot_enabled(info) {
         fail .WriteFlowEvidenceMismatch { check: "secure_boot_en" }
     }
     let direct_aggressive: bool = (secure_boot_key_word & EFUSE_SECURE_BOOT_AGGRESSIVE_REVOKE) != 0u32
@@ -376,7 +376,7 @@ priv fn run_fake_write_flow_inner(
     }
     state = transition(state, .Idle, .Synced, mut states)?
 
-    let info: SecurityInfo = c.get_security_info()?
+    let info: blood_esp32_flasher_read.SecurityInfo = c.get_security_info()?
     require_header_consistency(c)?
     state = transition(state, .Synced, .IdentityValidated, mut states)?
 

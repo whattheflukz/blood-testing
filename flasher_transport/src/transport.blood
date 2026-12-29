@@ -4,8 +4,8 @@ namespace blood_esp32_flasher
 //
 // Two variants exist: the scripted in-memory fake (deterministic tests) and
 // the Linux TTY (real serial via nonblocking fd + Poll). Both are exercised
-// through the effectful `write_io`/`read_io`/`read_io_until`/`close_io`
-// dispatch, which carry the host-service `needs` row. The pure `write`/
+// through the effectful `write_io`/`read_io`/`read_io_until`/`probe_io`/
+// `close_io` dispatch, which carry the host-service `needs` row. The pure `write`/
 // `read` dispatch handles only the fake; the TTY variant fails
 // `TtyRequiresHost` there.
 //
@@ -388,6 +388,34 @@ pub fn Transport.read_io_until(mut t: Transport, max: u64, deadline: u64) -> Vec
         }
         .Tty(ty) => {
             let result: Result<Vec<u8>, FlasherError> = try { ty.read_until(max, deadline)? }
+            t = .Tty(ty)
+            result?
+        }
+    }
+}
+
+/// Effectful nonblocking probe for bytes currently available at the
+/// transport boundary. The fake consumes one scripted read (including a
+/// separately queued frame), making trailing-data tests deterministic. The
+/// TTY performs a zero-timeout poll and at most one bounded read. For a
+/// positive `max`, empty means no byte was available at that instant, never a
+/// guarantee about future arrivals; `max == 0` fails `InvalidProbeSize`.
+/// Any returned bytes must be treated as extra by a strict sequence.
+pub fn Transport.probe_io(mut t: Transport, max: u64) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Poll }
+    fails { FlasherError }
+{
+    // Zero is "not probed", not proof of an empty boundary. Reject it before
+    // touching fake queue/remainder state or polling a TTY.
+    if max == 0u64 { fail .InvalidProbeSize }
+    match move t {
+        .Fake(f) => {
+            let result: Result<Vec<u8>, FlasherError> = try { f.read(max)? }
+            t = .Fake(f)
+            result?
+        }
+        .Tty(ty) => {
+            let result: Result<Vec<u8>, FlasherError> = try { ty.probe_read(max)? }
             t = .Tty(ty)
             result?
         }
@@ -779,4 +807,36 @@ test "transport fake multiple scripted reads in order" {
     assert r3.len() == 2u64
     assert r3[0u64] == 0x02u8
     assert t.pending_reads() == 0u64
+}
+
+test "transport probe rejects zero without consuming fake data" {
+    provide { std.os.Libc, std.sys.Host } {
+        let t: Transport = Transport.fake()
+        t.queue_read(.Data { bytes: [0xAAu8, 0xBBu8] })
+        let rejected: bool = try {
+            let _ = t.probe_io(0u64)?
+            false
+        } catch {
+            FlasherError.InvalidProbeSize => true,
+            _ => ?,
+        }
+        assert rejected
+        // The rejected zero probe did not drop or rearrange queued Data.
+        let first: Vec<u8> = t.probe_io(1u64)?
+        assert first.len() == 1u64
+        assert first[0u64] == 0xAAu8
+        // The one-byte read created a remainder. A second zero probe must
+        // preserve that remainder too, and the next positive probe returns it.
+        let remainder_zero_rejected: bool = try {
+            let _ = t.probe_io(0u64)?
+            false
+        } catch {
+            FlasherError.InvalidProbeSize => true,
+            _ => ?,
+        }
+        assert remainder_zero_rejected
+        let second: Vec<u8> = t.probe_io(1u64)?
+        assert second.len() == 1u64
+        assert second[0u64] == 0xBBu8
+    }
 }

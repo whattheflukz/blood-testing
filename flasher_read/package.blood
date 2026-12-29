@@ -1,0 +1,9 @@
+Package {
+    name: "blood_esp32_flasher_read"
+    version: "0.2.0"
+    caps: [.Tty, .Clock, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "blood_esp32_flasher_transport", source: .Path { path: "../flasher_transport" }, caps: [.Tty, .Clock, .Stdio], allow_ffi: true }
+    ]
+}
