@@ -129,8 +129,10 @@ priv fn rgb565_bytes(color: u16) -> [u8; 2] {
 /// True when a logical LEDC duty is within the project's 500-per-mille
 /// backlight cap. `resolution` is the timer's duty-bit count, so full scale is
 /// `1 << resolution` (not that value minus one). Cross-multiplication avoids
-/// rounding and division by zero.
-priv fn backlight_duty_within_cap(duty: u32, resolution: u8) -> bool {
+/// rounding and division by zero. Shared (pub) so the pure candidate transforms
+/// in `hal.ledc` reuse this single cap arithmetic instead of duplicating it;
+/// the generic 1..20 domain and behavior are unchanged.
+pub fn backlight_duty_within_cap(duty: u32, resolution: u8) -> bool {
     if resolution == 0u8 || resolution > 20u8 { return false }
     let full_scale: u64 = 1u64 << resolution.to_u64()
     duty.to_u64() * 1000u64 <= full_scale * blood_esp32_target.waveshare_board.LCD_BACKLIGHT_MAX_PERMILLE.to_u64()
@@ -139,8 +141,9 @@ priv fn backlight_duty_within_cap(duty: u32, resolution: u8) -> bool {
 /// Converts per-mille brightness to a logical LEDC duty using the esp-hal v3
 /// formula `(2^resolution * per_mille) / 1000`, rounding DOWN so the project
 /// cap cannot be exceeded by rounding. Resolutions outside 1..20 and values
-/// above 500 per-mille are rejected.
-priv fn backlight_duty(per_mille: u16, resolution: u8) -> Option<u32> {
+/// above 500 per-mille are rejected. Shared (pub) for reuse by `hal.ledc`;
+/// the generic 1..20 domain and behavior are unchanged.
+pub fn backlight_duty(per_mille: u16, resolution: u8) -> Option<u32> {
     if per_mille > blood_esp32_target.waveshare_board.LCD_BACKLIGHT_MAX_PERMILLE { return .None }
     if resolution == 0u8 || resolution > 20u8 { return .None }
     let full_scale: u64 = 1u64 << resolution.to_u64()
@@ -152,7 +155,8 @@ priv fn backlight_duty(per_mille: u16, resolution: u8) -> Option<u32> {
 
 /// Encodes a logical duty in the C6 v3 CHn_DUTY register (`duty << 4`).
 /// Returns `.None` if the shifted value does not fit the register's 25 bits.
-priv fn backlight_register_value(duty: u32) -> Option<u32> {
+/// Shared (pub) for reuse by `hal.ledc`; behavior is unchanged.
+pub fn backlight_register_value(duty: u32) -> Option<u32> {
     let encoded: u64 = duty.to_u64() << 4u64
     if encoded > 0x01ff_ffffu64 { return .None }
     .Some(encoded.to_u32())

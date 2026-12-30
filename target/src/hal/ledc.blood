@@ -1,0 +1,333 @@
+namespace blood_esp32_target.hal.ledc
+
+// Pure LEDC candidate transforms and constants for the OFFLINE
+// visible-backlight Increment 1 (design v4, reviewed GO for Increment 1 only).
+//
+// Status: EMULATOR-ONLY, pure functions. No MMIO, no ROM, no active
+// A-sequence, no A4F, no target entry, no hardware access, no flashing.
+// Nothing here is hardware-ready or a physical-output/commit proof. Register
+// addresses, masks, and resets come from the esp32c6 PAC; the divider formula
+// and range check come from esp-hal v3 (timer.rs / low_level/v3.rs).
+//
+// Candidate acceptance domain (design v4 section 4.1): exactly resolutions
+// 12 and 13. Every other resolution is rejected BEFORE any legacy generic
+// helper. This is a reviewed candidate subset, not an authoritative PAC/HAL
+// maximum or hardware-domain proof. The legacy generic 1..20 helpers in
+// `hal.st7789` are reused through wrappers (single cap implementation); their
+// domain, behavior, and tests are unchanged.
+
+// --- Register addresses (esp32c6 PAC ledc.rs / pcr.rs; LEDC base 0x60007000) ---
+
+pub const C6_LEDC_CH0_CONF0: u32 = 0x6000_7000u32
+pub const C6_LEDC_CH0_HPOINT: u32 = 0x6000_7004u32
+pub const C6_LEDC_CH0_DUTY: u32 = 0x6000_7008u32
+pub const C6_LEDC_CH0_CONF1: u32 = 0x6000_700cu32
+pub const C6_LEDC_CH0_DUTY_R: u32 = 0x6000_7010u32
+pub const C6_LEDC_TIMER0_CONF: u32 = 0x6000_70a0u32
+pub const C6_LEDC_TIMER0_VALUE: u32 = 0x6000_70a4u32
+pub const C6_LEDC_CH0_GAMMA_WR: u32 = 0x6000_7100u32
+pub const C6_LEDC_CH0_GAMMA_WR_ADDR: u32 = 0x6000_7104u32
+pub const C6_LEDC_CH0_GAMMA_CONF: u32 = 0x6000_7180u32
+pub const C6_LEDC_GLOBAL_CONF: u32 = 0x6000_71f0u32
+pub const C6_PCR_LEDC_CONF: u32 = 0x6009_6034u32
+pub const C6_PCR_LEDC_SCLK_CONF: u32 = 0x6009_6038u32
+
+// --- Reader masks (implemented read-back bits; writer-only bits excluded) ---
+
+pub const MASK_TIMER0_CONF: u32 = 0x03ff_ffffu32
+pub const MASK_TIMER0_VALUE: u32 = 0x000f_ffffu32
+pub const MASK_CH0_CONF0: u32 = 0x0000_ffefu32
+pub const MASK_CH0_HPOINT: u32 = 0x000f_ffffu32
+pub const MASK_CH0_DUTY: u32 = 0x01ff_ffffu32
+pub const MASK_CH0_CONF1_READ: u32 = 0x8000_0000u32
+pub const MASK_CH0_DUTY_R: u32 = 0x01ff_ffffu32
+pub const MASK_CH0_GAMMA_WR: u32 = 0x7fff_ffffu32
+pub const MASK_CH0_GAMMA_SCALE: u32 = 0x001f_f800u32
+pub const MASK_CH0_GAMMA_WR_ADDR: u32 = 0x0000_000fu32
+pub const MASK_CH0_GAMMA_CONF: u32 = 0x0000_001fu32
+pub const MASK_GLOBAL_CONF: u32 = 0x8000_00ffu32
+pub const MASK_PCR_LEDC_CONF: u32 = 0x0000_0003u32
+pub const MASK_PCR_LEDC_SCLK_CONF: u32 = 0x0070_0000u32
+
+// --- PAC reset values ---
+
+pub const RESET_TIMER0_CONF: u32 = 0x0100_0000u32
+pub const RESET_GLOBAL_CONF: u32 = 0u32
+pub const RESET_PCR_LEDC_CONF: u32 = 0x0000_0001u32
+pub const RESET_PCR_LEDC_SCLK_CONF: u32 = 0x0040_0000u32
+
+// --- Candidate domain constants ---
+
+/// The only two accepted candidate resolutions (design v4 section 4.1).
+pub const CANDIDATE_RESOLUTION_12: u8 = 12u8
+pub const CANDIDATE_RESOLUTION_13: u8 = 13u8
+/// Nominal PLL_F80M source. Engineering choice only; actual source frequency
+/// is unmeasured and PLL_F80M operation is not proven by this candidate.
+pub const CANDIDATE_SOURCE_FREQ_HZ: u32 = 80_000_000u32
+/// Reviewed candidate PWM frequency (matches the vendor's 5000 Hz).
+pub const CANDIDATE_FREQUENCY_HZ: u32 = 5_000u32
+/// Raw divider range from the esp-hal v3 check `256..=0x3ffff` (10.8 fixed).
+pub const CANDIDATE_DIVIDER_MIN: u32 = 256u32
+pub const CANDIDATE_DIVIDER_MAX: u32 = 0x3ffffu32
+/// Raw CHn_DUTY bound (25-bit field).
+pub const CANDIDATE_RAW_DUTY_MAX: u32 = 0x01ff_ffffu32
+
+// TIMER0_CONF bit positions (esp32c6 PAC timer/conf.rs).
+priv const TIMER0_PAUSE_BIT: u32 = 23u32
+priv const TIMER0_RST_BIT: u32 = 24u32
+priv const TIMER0_PARA_UP_BIT: u32 = 26u32
+
+// CH0_GAMMA_WR field layout (esp32c6 PAC ch_gamma_wr.rs):
+// inc bit 0; cycle bits 1:10; scale bits 11:20; num bits 21:30.
+priv const GAMMA_INC_SHIFT: u32 = 0u32
+priv const GAMMA_CYCLE_SHIFT: u32 = 1u32
+priv const GAMMA_SCALE_SHIFT: u32 = 11u32
+priv const GAMMA_NUM_SHIFT: u32 = 21u32
+priv const GAMMA_FIELD_MASK: u32 = 0x3ffu32
+
+// --- Candidate acceptance gate ---
+
+/// Candidate resolution acceptance: exactly 12 and 13 (design v4 section 4.1).
+/// Every other resolution is rejected before any legacy generic helper.
+pub fn candidate_resolution_accepted(resolution: u8) -> bool {
+    resolution == CANDIDATE_RESOLUTION_12 || resolution == CANDIDATE_RESOLUTION_13
+}
+
+// --- Pure candidate transforms (wrappers over the single generic cap arithmetic) ---
+
+/// Candidate per-mille to logical duty. Rejects every resolution outside
+/// {12, 13} BEFORE delegating to the legacy generic 1..20 helper, which
+/// enforces the project 500-per-mille cap. No second cap implementation.
+pub fn candidate_duty(per_mille: u16, resolution: u8) -> Option<u32> {
+    if !candidate_resolution_accepted(resolution) { return .None }
+    blood_esp32_target.hal.st7789.backlight_duty(per_mille, resolution)
+}
+
+/// Candidate logical-duty cap check. Rejects resolutions outside {12, 13}
+/// before delegating to the legacy generic helper.
+pub fn candidate_duty_within_cap(duty: u32, resolution: u8) -> bool {
+    if !candidate_resolution_accepted(resolution) { return false }
+    blood_esp32_target.hal.st7789.backlight_duty_within_cap(duty, resolution)
+}
+
+/// Candidate raw CHn_DUTY encoding (`duty << 4`), bounding the result to the
+/// register's 25 bits via the legacy generic helper.
+pub fn candidate_raw_duty(logical_duty: u32) -> Option<u32> {
+    blood_esp32_target.hal.st7789.backlight_register_value(logical_duty)
+}
+
+/// Candidate raw clock divider (unsigned 10.8 fixed point):
+/// `raw_div = (source_freq_hz << 8) / frequency_hz / (1 << resolution)`,
+/// matching the esp-hal v3 formula. Candidate policy rejects zero frequency
+/// BEFORE division to prevent division by zero; the HAL formula divides
+/// without a zero guard, so this guard is candidate policy, not HAL.
+/// Resolutions outside {12, 13} and raw divisors outside 256..=0x3ffff are
+/// rejected.
+pub fn candidate_raw_divider(source_freq_hz: u32, frequency_hz: u32, resolution: u8) -> Option<u32> {
+    if !candidate_resolution_accepted(resolution) { return .None }
+    if frequency_hz == 0u32 { return .None }
+    let full_scale: u64 = 1u64 << resolution.to_u64()
+    let raw: u64 = (source_freq_hz.to_u64() << 8u64) / frequency_hz.to_u64() / full_scale
+    if raw < CANDIDATE_DIVIDER_MIN.to_u64() || raw > CANDIDATE_DIVIDER_MAX.to_u64() { return .None }
+    .Some(raw.to_u32())
+}
+
+/// Persistent TIMER0_CONF payload: `(raw_div << 5) | resolution`
+/// (clk_div bits 5:22 unsigned 10.8, duty_res bits 0:4). Pure encoder; no
+/// write is performed.
+pub fn candidate_timer0_conf_persistent(raw_div: u32, resolution: u8) -> Option<u32> {
+    if !candidate_resolution_accepted(resolution) { return .None }
+    if raw_div < CANDIDATE_DIVIDER_MIN || raw_div > CANDIDATE_DIVIDER_MAX { return .None }
+    .Some((raw_div << 5u32) | resolution.to_u32())
+}
+
+/// A5-style TIMER0_CONF write image: para_up | rst | pause | persistent.
+/// Pure encoder only; Increment 1 performs no MMIO and no active sequence.
+pub fn candidate_timer0_conf_write_with_rst_pause(raw_div: u32, resolution: u8) -> Option<u32> {
+    let .Some(persistent) = candidate_timer0_conf_persistent(raw_div, resolution) else { return .None }
+    .Some(persistent | (1u32 << TIMER0_PARA_UP_BIT) | (1u32 << TIMER0_RST_BIT) | (1u32 << TIMER0_PAUSE_BIT))
+}
+
+/// A12-style TIMER0_CONF write image: para_up | persistent (pause/rst
+/// cleared). Pure encoder only; no MMIO.
+pub fn candidate_timer0_conf_write_para_up(raw_div: u32, resolution: u8) -> Option<u32> {
+    let .Some(persistent) = candidate_timer0_conf_persistent(raw_div, resolution) else { return .None }
+    .Some(persistent | (1u32 << TIMER0_PARA_UP_BIT))
+}
+
+/// The sole accepted no-fade gamma tuple (design v4 section 4.1):
+/// inc=1, cycle=1, num=1, scale=0, encoding CH0_GAMMA_WR raw 0x00200003,
+/// matching esp-hal v3 `start_duty_without_fading`. Every other gamma/fade
+/// tuple is rejected; `scale` must be zero. The raw word is derived from the
+/// PAC field layout, not hardcoded.
+pub fn candidate_gamma_no_fade_raw(inc: u32, cycle: u32, num: u32, scale: u32) -> Option<u32> {
+    if inc != 1u32 || cycle != 1u32 || num != 1u32 || scale != 0u32 { return .None }
+    let raw: u32 = ((inc & 1u32) << GAMMA_INC_SHIFT)
+        | ((cycle & GAMMA_FIELD_MASK) << GAMMA_CYCLE_SHIFT)
+        | ((scale & GAMMA_FIELD_MASK) << GAMMA_SCALE_SHIFT)
+        | ((num & GAMMA_FIELD_MASK) << GAMMA_NUM_SHIFT)
+    .Some(raw)
+}
+
+/// Every runtime fade request is rejected: this candidate exposes no fade API
+/// (design v4 section 4.1). Always returns `.None` for all parameters.
+pub fn candidate_runtime_fade_raw(duty_inc: bool, duty_steps: u32, cycles_per_step: u32, duty_per_cycle: u32) -> Option<u32> {
+    if duty_inc || duty_steps > 0u32 || cycles_per_step > 0u32 || duty_per_cycle > 0u32 { return .None }
+    .None
+}
+
+// --- Pure tests ---
+
+test "ledc candidate accepts exactly resolutions 12 and 13" {
+    assert candidate_resolution_accepted(12u8)
+    assert candidate_resolution_accepted(13u8)
+    assert !candidate_resolution_accepted(0u8)
+    assert !candidate_resolution_accepted(1u8)
+    assert !candidate_resolution_accepted(11u8)
+    assert !candidate_resolution_accepted(14u8)
+    assert !candidate_resolution_accepted(20u8)
+    assert !candidate_resolution_accepted(21u8)
+    assert !candidate_resolution_accepted(255u8)
+}
+
+test "ledc candidate duty preserves the reviewed 13-bit and 12-bit vectors" {
+    // 13-bit reference (full scale 8192).
+    assert candidate_duty(0u16, 13u8) == .Some(0u32)
+    assert candidate_duty(125u16, 13u8) == .Some(1024u32)
+    assert candidate_duty(250u16, 13u8) == .Some(2048u32)
+    assert candidate_duty(500u16, 13u8) == .Some(4096u32)
+    assert candidate_duty(501u16, 13u8) is .None
+    // 12-bit adopted vectors (full scale 4096), unchanged.
+    assert candidate_duty(125u16, 12u8) == .Some(512u32)
+    assert candidate_duty(250u16, 12u8) == .Some(1024u32)
+    assert candidate_duty(500u16, 12u8) == .Some(2048u32)
+    assert candidate_duty(501u16, 12u8) is .None
+    // Resolutions outside {12,13} are rejected BEFORE the generic helper,
+    // even where the generic 1..20 helper would accept them.
+    assert candidate_duty(250u16, 11u8) is .None
+    assert candidate_duty(250u16, 14u8) is .None
+    assert candidate_duty(250u16, 0u8) is .None
+    assert candidate_duty(250u16, 20u8) is .None
+    // The legacy generic helper still accepts resolution 11 (1..20 domain);
+    // only the candidate wrapper rejects it. 2^11 * 250 / 1000 = 512.
+    assert blood_esp32_target.hal.st7789.backlight_duty(250u16, 11u8) == .Some(512u32)
+}
+
+test "ledc candidate raw duty vectors and 25-bit bound" {
+    // 13-bit start duty 1024 -> raw 0x4000; cap 4096 -> raw 0x10000.
+    assert candidate_raw_duty(1024u32) == .Some(0x4000u32)
+    assert candidate_raw_duty(4096u32) == .Some(0x10000u32)
+    // 12-bit start 512 -> raw 0x2000; cap 2048 -> raw 0x8000.
+    assert candidate_raw_duty(512u32) == .Some(0x2000u32)
+    assert candidate_raw_duty(2048u32) == .Some(0x8000u32)
+    // Raw DUTY bound 0x01ffffff (25 bits after the <<4 encoding).
+    assert candidate_raw_duty(0x001f_ffffu32) == .Some(0x01ff_fff0u32)
+    assert candidate_raw_duty(0x0020_0000u32) is .None
+}
+
+test "ledc candidate cap check gates resolution then delegates" {
+    assert candidate_duty_within_cap(4096u32, 13u8)
+    assert !candidate_duty_within_cap(4097u32, 13u8)
+    assert candidate_duty_within_cap(2048u32, 12u8)
+    assert !candidate_duty_within_cap(2049u32, 12u8)
+    // Outside the candidate domain the cap check fails closed.
+    assert !candidate_duty_within_cap(1u32, 11u8)
+    assert !candidate_duty_within_cap(0u32, 0u8)
+}
+
+test "ledc candidate divider matches the reviewed raw vectors" {
+    // 13-bit: raw 500 (500/256 = 1.953125); 12-bit: raw 1000 (1000/256 = 3.90625).
+    assert candidate_raw_divider(80_000_000u32, 5_000u32, 13u8) == .Some(500u32)
+    assert candidate_raw_divider(80_000_000u32, 5_000u32, 12u8) == .Some(1000u32)
+    // Unsigned 10.8 fixed-point interpretation, checked in integer micro units.
+    assert ((500u64 * 1_000_000u64) / 256u64) == 1_953_125u64
+    assert ((1000u64 * 1_000_000u64) / 256u64) == 3_906_250u64
+}
+
+test "ledc candidate divider rejects zero frequency before division" {
+    // Candidate policy guard (the HAL formula has no zero guard).
+    assert candidate_raw_divider(80_000_000u32, 0u32, 13u8) is .None
+    assert candidate_raw_divider(80_000_000u32, 0u32, 12u8) is .None
+    assert candidate_raw_divider(0u32, 0u32, 13u8) is .None
+}
+
+test "ledc candidate divider enforces resolution domain and 256..=0x3ffff range" {
+    // Resolution domain rejected before any arithmetic.
+    assert candidate_raw_divider(80_000_000u32, 5_000u32, 11u8) is .None
+    assert candidate_raw_divider(80_000_000u32, 5_000u32, 14u8) is .None
+    // Raw divisor below 256 (frequency too high).
+    assert candidate_raw_divider(80_000_000u32, 1_000_000u32, 13u8) is .None
+    // Raw divisor above 0x3ffff (frequency too low).
+    assert candidate_raw_divider(80_000_000u32, 1u32, 13u8) is .None
+    // Boundary: a raw divisor of exactly 256 (the minimum) is accepted.
+    // (80_000_000<<8)/9765/8192 = 2097286/8192 = 256 (integer floor).
+    assert candidate_raw_divider(80_000_000u32, 9_765u32, 13u8) == .Some(256u32)
+}
+
+test "ledc candidate TIMER0_CONF encoders preserve the reviewed vectors" {
+    // Persistent payloads.
+    assert candidate_timer0_conf_persistent(500u32, 13u8) == .Some(0x3e8du32)
+    assert candidate_timer0_conf_persistent(1000u32, 12u8) == .Some(0x7d0cu32)
+    // A5 write images and their reader-masked expectations.
+    assert candidate_timer0_conf_write_with_rst_pause(500u32, 13u8) == .Some(0x0580_3e8du32)
+    assert candidate_timer0_conf_write_with_rst_pause(1000u32, 12u8) == .Some(0x0580_7d0cu32)
+    assert (0x0580_3e8du32 & MASK_TIMER0_CONF) == 0x0180_3e8du32
+    assert (0x0580_7d0cu32 & MASK_TIMER0_CONF) == 0x0180_7d0cu32
+    // A12 write images and their reader-masked expectations.
+    assert candidate_timer0_conf_write_para_up(500u32, 13u8) == .Some(0x0400_3e8du32)
+    assert candidate_timer0_conf_write_para_up(1000u32, 12u8) == .Some(0x0400_7d0cu32)
+    assert (0x0400_3e8du32 & MASK_TIMER0_CONF) == 0x0000_3e8du32
+    assert (0x0400_7d0cu32 & MASK_TIMER0_CONF) == 0x0000_7d0cu32
+    // Domain and divider-range rejection.
+    assert candidate_timer0_conf_persistent(500u32, 11u8) is .None
+    assert candidate_timer0_conf_persistent(255u32, 13u8) is .None
+    assert candidate_timer0_conf_persistent(0x40000u32, 13u8) is .None
+    assert candidate_timer0_conf_write_with_rst_pause(500u32, 14u8) is .None
+    assert candidate_timer0_conf_write_para_up(100u32, 13u8) is .None
+}
+
+test "ledc candidate accepts only the sole no-fade gamma tuple" {
+    // inc=1, cycle=1, num=1, scale=0 -> raw 0x00200003 (HAL start_duty_without_fading).
+    assert candidate_gamma_no_fade_raw(1u32, 1u32, 1u32, 0u32) == .Some(0x0020_0003u32)
+    // The scale field (mask 0x001ff800) reads zero in the accepted encoding.
+    assert (0x0020_0003u32 & MASK_CH0_GAMMA_SCALE) == 0u32
+    // Every other tuple is rejected.
+    assert candidate_gamma_no_fade_raw(0u32, 1u32, 1u32, 0u32) is .None
+    assert candidate_gamma_no_fade_raw(2u32, 1u32, 1u32, 0u32) is .None
+    assert candidate_gamma_no_fade_raw(1u32, 0u32, 1u32, 0u32) is .None
+    assert candidate_gamma_no_fade_raw(1u32, 2u32, 1u32, 0u32) is .None
+    assert candidate_gamma_no_fade_raw(1u32, 1u32, 0u32, 0u32) is .None
+    assert candidate_gamma_no_fade_raw(1u32, 1u32, 2u32, 0u32) is .None
+    assert candidate_gamma_no_fade_raw(1u32, 1u32, 1u32, 1u32) is .None
+    assert candidate_gamma_no_fade_raw(1u32, 1u32, 1u32, 0x3ffu32) is .None
+    assert candidate_gamma_no_fade_raw(0u32, 0u32, 0u32, 0u32) is .None
+}
+
+test "ledc candidate rejects every runtime fade request" {
+    assert candidate_runtime_fade_raw(false, 0u32, 0u32, 0u32) is .None
+    assert candidate_runtime_fade_raw(true, 0u32, 0u32, 0u32) is .None
+    assert candidate_runtime_fade_raw(false, 1u32, 0u32, 0u32) is .None
+    assert candidate_runtime_fade_raw(false, 0u32, 1u32, 0u32) is .None
+    assert candidate_runtime_fade_raw(false, 0u32, 0u32, 1u32) is .None
+    assert candidate_runtime_fade_raw(true, 8u32, 4u32, 2u32) is .None
+}
+
+test "ledc candidate register constants match the PAC layout" {
+    assert C6_LEDC_CH0_CONF0 == 0x6000_7000u32
+    assert C6_LEDC_CH0_HPOINT == 0x6000_7004u32
+    assert C6_LEDC_CH0_DUTY == 0x6000_7008u32
+    assert C6_LEDC_CH0_CONF1 == 0x6000_700cu32
+    assert C6_LEDC_CH0_DUTY_R == 0x6000_7010u32
+    assert C6_LEDC_TIMER0_CONF == 0x6000_70a0u32
+    assert C6_LEDC_TIMER0_VALUE == 0x6000_70a4u32
+    assert C6_LEDC_CH0_GAMMA_WR == 0x6000_7100u32
+    assert C6_LEDC_CH0_GAMMA_WR_ADDR == 0x6000_7104u32
+    assert C6_LEDC_CH0_GAMMA_CONF == 0x6000_7180u32
+    assert C6_LEDC_GLOBAL_CONF == 0x6000_71f0u32
+    assert C6_PCR_LEDC_CONF == 0x6009_6034u32
+    assert C6_PCR_LEDC_SCLK_CONF == 0x6009_6038u32
+    assert RESET_TIMER0_CONF == 0x0100_0000u32
+    assert RESET_PCR_LEDC_CONF == 0x1u32
+    assert RESET_PCR_LEDC_SCLK_CONF == 0x0040_0000u32
+    assert RESET_GLOBAL_CONF == 0u32
+}

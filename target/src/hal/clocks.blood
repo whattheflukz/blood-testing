@@ -71,6 +71,31 @@ pub fn initialize_rom_cpu_frequency() -> bool needs { std.Unsafe, blood_esp32_ta
     true
 }
 
+/// Strict pure decoder for the single reviewed 160 MHz CPU preset (design v4
+/// section 4.4, OFFLINE visible-backlight Increment 1). Accepts ONLY:
+/// soc_clk_sel=1 (SPLL, SYSCLK_CONF bits 16:17), SYSCLK_CONF.hs_div_num=2
+/// (bits 8:15, so HP_ROOT = SPLL/3), queried pll_freq=480 (SYSCLK_FREQ_QUERY_0
+/// bits 8:17), cpu_hs_div_num=0, cpu_ls_div_num=0, and cpu_hs_120m_force=0
+/// (CPU_FREQ_CONF), yielding 480 MHz SPLL -> HP_ROOT/3 -> CPU/1 = 160 MHz.
+/// Every other combination is rejected. This is additive: the legacy
+/// `decode_cpu_frequency_mhz` behavior is unchanged, and no result is claimed
+/// about physical hardware. Emulator-only; not hardware-ready.
+pub fn strict_cpu_160mhz(sysclk_conf: u32, cpu_freq_conf: u32, freq_query_0: u32) -> Option<u32> {
+    let soc_clk_sel: u32 = (sysclk_conf >> 16u32) & 3u32
+    let hs_div_num: u32 = (sysclk_conf >> 8u32) & 0xffu32
+    let pll_freq: u32 = (freq_query_0 >> 8u32) & 0x03ffu32
+    let cpu_ls_div_num: u32 = cpu_freq_conf & 0xffu32
+    let cpu_hs_div_num: u32 = (cpu_freq_conf >> 8u32) & 0xffu32
+    let cpu_hs_120m_force: u32 = (cpu_freq_conf >> 16u32) & 1u32
+    if soc_clk_sel != 1u32 { return .None }
+    if hs_div_num != 2u32 { return .None }
+    if pll_freq != 480u32 { return .None }
+    if cpu_hs_div_num != 0u32 { return .None }
+    if cpu_ls_div_num != 0u32 { return .None }
+    if cpu_hs_120m_force != 0u32 { return .None }
+    .Some(160u32)
+}
+
 test "CPU decode accepts exact XTAL presets" {
     // PAC reset: XTAL 40 MHz, source 0, raw LS divider 0.
     assert decode_cpu_frequency_mhz(0x2800_0200u32, 0u32, 0x0001_e014u32) == .Some(40u32)
@@ -99,4 +124,37 @@ test "CPU decode fails closed for unsupported or ambiguous clocks" {
     assert decode_cpu_frequency_mhz(spll, 0u32, 0u32) is .None // PLL query mismatch
     assert decode_cpu_frequency_mhz(0x2900_0200u32, 1u32, query) is .None // 41/2 MHz
     assert decode_cpu_frequency_mhz(0u32, 0u32, query) is .None // zero XTAL
+}
+
+test "strict CPU 160 MHz decode accepts only the exact reviewed preset" {
+    // 480 MHz SPLL, hs_div_num=2 (HP_ROOT/3), CPU/1: the standard 160 MHz word set.
+    assert strict_cpu_160mhz(0x2801_0200u32, 0u32, 0x0001_e014u32) == .Some(160u32)
+}
+
+test "strict CPU 160 MHz decode rejects every other field value" {
+    let good_sysclk: u32 = 0x2801_0200u32
+    let good_query: u32 = 0x0001_e014u32
+    // soc_clk_sel: 0=XTAL, 2=FOSC, 3=reserved all rejected (only 1=SPLL accepted).
+    assert strict_cpu_160mhz(0x2800_0200u32, 0u32, good_query) is .None
+    assert strict_cpu_160mhz(0x2802_0200u32, 0u32, good_query) is .None
+    assert strict_cpu_160mhz(0x2803_0200u32, 0u32, good_query) is .None
+    // hs_div_num (SYSCLK_CONF bits 8:15): only 2 accepted.
+    assert strict_cpu_160mhz(0x2801_0000u32, 0u32, good_query) is .None
+    assert strict_cpu_160mhz(0x2801_0100u32, 0u32, good_query) is .None
+    assert strict_cpu_160mhz(0x2801_0300u32, 0u32, good_query) is .None
+    assert strict_cpu_160mhz(0x2801_ff00u32, 0u32, good_query) is .None
+    // pll_freq (QUERY_0 bits 8:17): only 480 accepted.
+    assert strict_cpu_160mhz(good_sysclk, 0u32, 0x0000_0014u32) is .None
+    assert strict_cpu_160mhz(good_sysclk, 0u32, 0x0000_f014u32) is .None
+    assert strict_cpu_160mhz(good_sysclk, 0u32, 0x0001_e114u32) is .None
+    // cpu_hs_div_num (CPU_FREQ_CONF bits 8:15): only 0 accepted.
+    assert strict_cpu_160mhz(good_sysclk, 0x100u32, good_query) is .None
+    assert strict_cpu_160mhz(good_sysclk, 0x300u32, good_query) is .None
+    // cpu_ls_div_num (CPU_FREQ_CONF bits 0:7): only 0 accepted.
+    assert strict_cpu_160mhz(good_sysclk, 0x1u32, good_query) is .None
+    assert strict_cpu_160mhz(good_sysclk, 0x3u32, good_query) is .None
+    // cpu_hs_120m_force (CPU_FREQ_CONF bit 16): only 0 accepted.
+    assert strict_cpu_160mhz(good_sysclk, 0x1_0000u32, good_query) is .None
+    // All-zero words are rejected.
+    assert strict_cpu_160mhz(0u32, 0u32, 0u32) is .None
 }

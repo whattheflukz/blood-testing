@@ -1,0 +1,533 @@
+namespace blood_esp32_builder
+
+// INDEPENDENT builder-side oracle for the OFFLINE visible-backlight
+// Increment 1 (design v4, reviewed GO for Increment 1 only).
+//
+// Status: EMULATOR-ONLY. No target MMIO entry, no active A-sequence, no A4F,
+// no lcd_visible_main, no hardware access, no flashing. Synthetic fixtures are
+// not hardware evidence and nothing here is hardware-ready.
+//
+// This oracle is the SEPARATE check against common-mode risk shared by the
+// production transforms (target/src/hal/ledc.blood), the core model
+// (core/src/ledc.blood), and the journal. It:
+//   * hand-writes its OWN literal address/value/mask/reset fixtures transcribed
+//     from design v4 sections 3/4 (it does NOT import the target transforms;
+//     the builder package does not even depend on the target package);
+//   * replays raw journal entries and re-derives PAC reader masks from the raw
+//     address, ignoring the journal's peripheral/register labels as evidence;
+//   * exhaustively evaluates the effective-route cross-product against an
+//     independently written rule, including mixed/inverted/HighZ/Unknown cases;
+//   * classifies off-writes versus output-enabling writes;
+//   * re-derives the single access predicate P and tests invalidation; and
+//   * checks synthetic waveforms (13-bit 8192 ticks/period, 1024 high; cap
+//     4096; reject 4097) with its own arithmetic.
+//
+// It never calls the production transforms and never trusts journal labels.
+
+// --- Oracle's OWN literal address fixtures (transcribed from design v4 3.1) ---
+
+priv const ORACLE_CH0_CONF0: u32 = 0x6000_7000u32
+priv const ORACLE_CH0_HPOINT: u32 = 0x6000_7004u32
+priv const ORACLE_CH0_DUTY: u32 = 0x6000_7008u32
+priv const ORACLE_CH0_CONF1: u32 = 0x6000_700cu32
+priv const ORACLE_CH0_DUTY_R: u32 = 0x6000_7010u32
+priv const ORACLE_TIMER0_CONF: u32 = 0x6000_70a0u32
+priv const ORACLE_TIMER0_VALUE: u32 = 0x6000_70a4u32
+priv const ORACLE_CH0_GAMMA_WR: u32 = 0x6000_7100u32
+priv const ORACLE_CH0_GAMMA_WR_ADDR: u32 = 0x6000_7104u32
+priv const ORACLE_CH0_GAMMA_CONF: u32 = 0x6000_7180u32
+priv const ORACLE_GLOBAL_CONF: u32 = 0x6000_71f0u32
+priv const ORACLE_PCR_LEDC_CONF: u32 = 0x6009_6034u32
+priv const ORACLE_PCR_LEDC_SCLK: u32 = 0x6009_6038u32
+priv const ORACLE_GPIO_OUT: u32 = 0x6009_1004u32
+priv const ORACLE_GPIO_OUT_W1TS: u32 = 0x6009_1008u32
+priv const ORACLE_GPIO_OUT_W1TC: u32 = 0x6009_100cu32
+priv const ORACLE_GPIO_ENABLE: u32 = 0x6009_1020u32
+priv const ORACLE_GPIO_ENABLE_W1TS: u32 = 0x6009_1024u32
+priv const ORACLE_GPIO_ENABLE_W1TC: u32 = 0x6009_1028u32
+priv const ORACLE_FUNC_OUT_SEL22: u32 = 0x6009_15acu32
+priv const ORACLE_IO_MUX_GPIO22: u32 = 0x6009_005cu32
+priv const ORACLE_GPIO22_BIT: u32 = 0x0040_0000u32
+
+// --- Oracle's OWN reader-mask table (independent of core/target) ---
+
+priv fn oracle_mask_for_address(address: u32) -> Option<u32> {
+    match address {
+        ORACLE_CH0_CONF0 => .Some(0x0000_ffefu32),
+        ORACLE_CH0_HPOINT => .Some(0x000f_ffffu32),
+        ORACLE_CH0_DUTY => .Some(0x01ff_ffffu32),
+        ORACLE_CH0_CONF1 => .Some(0x8000_0000u32),
+        ORACLE_CH0_DUTY_R => .Some(0x01ff_ffffu32),
+        ORACLE_TIMER0_CONF => .Some(0x03ff_ffffu32),
+        ORACLE_TIMER0_VALUE => .Some(0x000f_ffffu32),
+        ORACLE_CH0_GAMMA_WR => .Some(0x7fff_ffffu32),
+        ORACLE_CH0_GAMMA_WR_ADDR => .Some(0x0000_000fu32),
+        ORACLE_CH0_GAMMA_CONF => .Some(0x0000_001fu32),
+        ORACLE_GLOBAL_CONF => .Some(0x8000_00ffu32),
+        ORACLE_PCR_LEDC_CONF => .Some(0x0000_0003u32),
+        ORACLE_PCR_LEDC_SCLK => .Some(0x0070_0000u32),
+        _ => .None,
+    }
+}
+
+/// Oracle's OWN reset-value table (independent transcription).
+priv fn oracle_reset_for_address(address: u32) -> u32 {
+    match address {
+        ORACLE_TIMER0_CONF => 0x0100_0000u32,
+        ORACLE_PCR_LEDC_CONF => 0x0000_0001u32,
+        ORACLE_PCR_LEDC_SCLK => 0x0040_0000u32,
+        _ => 0u32,
+    }
+}
+
+/// Oracle's OWN peripheral-tag derivation from the raw address (used to check
+/// journal labels independently rather than trusting them).
+priv fn oracle_peripheral_for_address(address: u32) -> u32 {
+    if address == ORACLE_PCR_LEDC_CONF || address == ORACLE_PCR_LEDC_SCLK { return 2u32 }
+    1u32
+}
+
+/// Oracle's OWN register-offset derivation from the raw address.
+priv fn oracle_register_offset(address: u32) -> u32 {
+    if address == ORACLE_PCR_LEDC_CONF { return 0x34u32 }
+    if address == ORACLE_PCR_LEDC_SCLK { return 0x38u32 }
+    address - 0x6000_7000u32
+}
+
+// --- Oracle's OWN independent effective-route rule (design v4 section 4.3) ---
+
+/// Applies OEN inversion (q) and data inversion (i) for a modeled route row.
+priv fn oracle_route_finish(owner: blood_esp32_core.LedcRouteOwner, d: Option<bool>, q: Option<bool>, inv_i: bool, inv_q: bool) -> blood_esp32_core.LedcRouteResult {
+    let .Some(dv) = d else { return .Unknown { owner: owner } }
+    let .Some(qv) = q else { return .Unknown { owner: owner } }
+    let enabled: bool = qv != inv_q
+    if !enabled { return .Modeled { owner: owner, enabled: false, level: .HighZ } }
+    let high: bool = dv != inv_i
+    let level: blood_esp32_core.LedcRouteLevel = if high { .High } else { .Low }
+    .Modeled { owner: owner, enabled: true, level: level }
+}
+
+/// Independent transcription of the design v4 section 4.3 normative table.
+/// Structurally separate from the core model's decode; the exhaustive
+/// cross-product test compares the two over the full input space.
+priv fn oracle_route_rule(f: Option<u32>, m_raw: Option<u32>, out: Option<bool>, en: Option<bool>, l: Option<bool>, n: Option<bool>, held: bool) -> blood_esp32_core.LedcRouteResult {
+    if held { return .Unknown { owner: .Unknown } }
+    let .Some(fv) = f else { return .Unknown { owner: .Unknown } }
+    let .Some(mv) = m_raw else { return .Unknown { owner: .Unknown } }
+    if ((mv >> 12u32) & 7u32) != 1u32 { return .Unknown { owner: .Unknown } }
+    let s: u32 = fv & 0xffu32
+    let inv_i: bool = ((fv >> 8u32) & 1u32) == 1u32
+    let o: u32 = (fv >> 9u32) & 1u32
+    let inv_q: bool = ((fv >> 10u32) & 1u32) == 1u32
+    if s == 0u32 {
+        // out_sel 0 = LEDC_LS_SIG0 data; OEN from N (o=0) or ENABLE (o=1).
+        if o == 0u32 { return oracle_route_finish(.LedcLs0, l, n, inv_i, inv_q) }
+        return oracle_route_finish(.MixedLedcDataManualOen, l, en, inv_i, inv_q)
+    }
+    if s == 128u32 {
+        // out_sel 128 = manual OUT data; o=0 leaves OEN unknown (fail closed).
+        if o == 0u32 { return .Unknown { owner: .MixedManualDataUnknownOen } }
+        return oracle_route_finish(.ManualGpio, out, en, inv_i, inv_q)
+    }
+    .Unknown { owner: .Unknown }
+}
+
+// --- Oracle's OWN independent access predicate P (design v4 section 4.2) ---
+
+priv fn oracle_predicate(global_conf: u32, pcr_conf: u32, sclk: u32, tuple_current: bool, all_known: bool) -> bool {
+    if !tuple_current || !all_known { return false }
+    if (global_conf & 0x8000_0000u32) != 0x8000_0000u32 { return false }
+    if (pcr_conf & 0x0000_0003u32) != 0x0000_0003u32 { return false }
+    if (sclk & 0x0070_0000u32) != 0x0050_0000u32 { return false }
+    true
+}
+
+// --- Oracle's off-write vs output-enabling classifier (design v4 T0/T1) ---
+
+@derive(Copy, Eq, Show)
+priv enum OracleWriteClass {
+    OffWrite,
+    OutputEnabling,
+    UnknownState,
+}
+
+/// True when the decoded route currently connects the pad to a modeled LEDC
+/// source with the driver enabled (so LEDC peripheral writes can drive it).
+priv fn oracle_pad_on_ledc(route: blood_esp32_core.LedcRouteResult) -> bool {
+    match route {
+        .Modeled { owner, enabled, .. } => {
+            if !enabled { return false }
+            owner is .LedcLs0 || owner is .MixedLedcDataManualOen
+        },
+        .Unknown { .. } => false,
+    }
+}
+
+/// Classifies one write as off-write vs output-enabling. `route` is the
+/// CURRENT independently decoded GPIO22 route; an Unknown route fails closed
+/// to UnknownState (suppress route-enabling writes). OutputEnabling means the
+/// write can connect a driver to the pad, enable the pad driver, drive the pad
+/// high, or start/enable a peripheral already routed to the pad. Pure
+/// clock/access writes that leave the pad manual-low are OffWrite with respect
+/// to pad drive (matching the design's A4F treatment).
+priv fn oracle_classify_write(address: u32, value: u32, route: blood_esp32_core.LedcRouteResult) -> OracleWriteClass {
+    if route is .Unknown { return .UnknownState }
+    let pad_on_ledc: bool = oracle_pad_on_ledc(route)
+    if address == ORACLE_FUNC_OUT_SEL22 {
+        let s: u32 = value & 0xffu32
+        let o: u32 = (value >> 9u32) & 1u32
+        if s != 128u32 { return .OutputEnabling }
+        if o == 0u32 { return .OutputEnabling }
+        return .OffWrite
+    }
+    if address == ORACLE_GPIO_OUT || address == ORACLE_GPIO_OUT_W1TS {
+        if (value & ORACLE_GPIO22_BIT) != 0u32 { return .OutputEnabling }
+        return .OffWrite
+    }
+    if address == ORACLE_GPIO_OUT_W1TC { return .OffWrite }
+    if address == ORACLE_GPIO_ENABLE || address == ORACLE_GPIO_ENABLE_W1TS {
+        if (value & ORACLE_GPIO22_BIT) != 0u32 { return .OutputEnabling }
+        return .OffWrite
+    }
+    if address == ORACLE_GPIO_ENABLE_W1TC { return .OffWrite }
+    if address == ORACLE_IO_MUX_GPIO22 {
+        if ((value >> 12u32) & 7u32) != 1u32 { return .OutputEnabling }
+        return .OffWrite
+    }
+    // LEDC peripheral writes drive the pad only when it is routed to a modeled
+    // LEDC source; otherwise they cannot increase pad drive.
+    if address == ORACLE_CH0_CONF0 {
+        if !pad_on_ledc { return .OffWrite }
+        if ((value >> 2u32) & 1u32) == 1u32 { return .OutputEnabling }
+        return .OffWrite
+    }
+    if address == ORACLE_CH0_DUTY {
+        if !pad_on_ledc { return .OffWrite }
+        if value != 0u32 { return .OutputEnabling }
+        return .OffWrite
+    }
+    if address == ORACLE_TIMER0_CONF {
+        if !pad_on_ledc { return .OffWrite }
+        let pause: u32 = (value >> 23u32) & 1u32
+        let rst: u32 = (value >> 24u32) & 1u32
+        if pause == 0u32 && rst == 0u32 { return .OutputEnabling }
+        return .OffWrite
+    }
+    // Clock/access writes (GLOBAL_CONF, PCR) never themselves drive the pad.
+    if address == ORACLE_GLOBAL_CONF || address == ORACLE_PCR_LEDC_CONF || address == ORACLE_PCR_LEDC_SCLK { return .OffWrite }
+    .UnknownState
+}
+
+// --- Oracle tests ---
+
+test "visible oracle literal mask and reset fixtures match the design" {
+    // Spot-check the oracle's hand-written tables against design v4 section 3.1.
+    assert oracle_mask_for_address(ORACLE_TIMER0_CONF) == .Some(0x03ff_ffffu32)
+    assert oracle_mask_for_address(ORACLE_CH0_CONF0) == .Some(0x0000_ffefu32)
+    assert oracle_mask_for_address(ORACLE_CH0_CONF1) == .Some(0x8000_0000u32)
+    assert oracle_mask_for_address(ORACLE_CH0_DUTY) == .Some(0x01ff_ffffu32)
+    assert oracle_mask_for_address(ORACLE_CH0_DUTY_R) == .Some(0x01ff_ffffu32)
+    assert oracle_mask_for_address(ORACLE_GLOBAL_CONF) == .Some(0x8000_00ffu32)
+    assert oracle_mask_for_address(ORACLE_PCR_LEDC_CONF) == .Some(0x0000_0003u32)
+    assert oracle_mask_for_address(ORACLE_PCR_LEDC_SCLK) == .Some(0x0070_0000u32)
+    assert oracle_mask_for_address(ORACLE_CH0_GAMMA_WR) == .Some(0x7fff_ffffu32)
+    assert oracle_mask_for_address(0x6000_7014u32) is .None
+    assert oracle_reset_for_address(ORACLE_TIMER0_CONF) == 0x0100_0000u32
+    assert oracle_reset_for_address(ORACLE_PCR_LEDC_CONF) == 0x1u32
+    assert oracle_reset_for_address(ORACLE_PCR_LEDC_SCLK) == 0x0040_0000u32
+    assert oracle_reset_for_address(ORACLE_GLOBAL_CONF) == 0u32
+    // Reviewed address literals (GPIO base 0x60091000, IO_MUX base 0x60090000).
+    assert ORACLE_FUNC_OUT_SEL22 == 0x6009_1000u32 + 0x554u32 + 22u32 * 4u32
+    assert ORACLE_IO_MUX_GPIO22 == 0x6009_0000u32 + 0x04u32 + 22u32 * 4u32
+    assert ORACLE_GPIO_OUT_W1TC == 0x6009_100cu32
+}
+
+test "visible oracle raw journal replay against independent PAC masks" {
+    let m = blood_esp32_core.LedcModel.new()
+    // Script accesses with the oracle's OWN literal addresses/values.
+    assert m.write(ORACLE_PCR_LEDC_CONF, 0x3u32, 0u64)
+    assert m.write(ORACLE_PCR_LEDC_SCLK, 0x0050_0000u32, 1u64)
+    assert m.write(ORACLE_GLOBAL_CONF, 0x8000_0000u32, 2u64)
+    m.capture_proof_tuple(3u64)
+    assert m.write(ORACLE_TIMER0_CONF, 0x0580_3e8du32, 4u64)
+    let _ = m.read(ORACLE_TIMER0_CONF, 5u64)
+    assert m.write(ORACLE_CH0_DUTY, 0x4000u32, 6u64)
+    let _ = m.read(ORACLE_CH0_DUTY, 7u64)
+    assert m.write(ORACLE_CH0_CONF0, 0x14u32, 8u64)
+    let _ = m.read(ORACLE_CH0_CONF0, 9u64)
+
+    // Replay the raw journal in sequence, maintaining the oracle's OWN
+    // simulated register state and re-deriving every readback from the raw
+    // address via the oracle's mask/reset tables. Journal peripheral/register
+    // labels are NOT used as evidence.
+    let simulated = Map.new<u32, u32>()
+    let n: u64 = m.journal_len()
+    assert n == 12u64
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(e) = m.journal_entry(i) else { assert false }
+        let .Some(mask) = oracle_mask_for_address(e.address) else { assert false }
+        // Independently re-derive the labels from the raw address and check
+        // them (the oracle computes what they should be; it does not trust them).
+        assert e.peripheral == oracle_peripheral_for_address(e.address)
+        assert e.register == oracle_register_offset(e.address)
+        assert e.seq == i
+        if e.is_write {
+            if e.applied { simulated.insert(e.address, e.value) }
+        } else {
+            let stored: u32 = simulated.lookup(e.address) ?? oracle_reset_for_address(e.address)
+            let expected_read: u32 = stored & mask
+            assert e.read_value == expected_read
+        }
+        i = i + 1u64
+    }
+    // Specific independently-computed masked readbacks (writer-only bits cleared).
+    // TIMER0_CONF wrote 0x05803e8d; para_up (bit26) is writer-only -> 0x01803e8d.
+    let .Some(tconf_read) = m.journal_entry(7u64) else { assert false }
+    assert tconf_read.read_value == (0x0580_3e8du32 & 0x03ff_ffffu32)
+    assert tconf_read.read_value == 0x0180_3e8du32
+    // CH0_CONF0 wrote 0x14; para_up (bit4) is writer-only -> 0x04 (seq 11).
+    let .Some(conf0_read) = m.journal_entry(11u64) else { assert false }
+    assert conf0_read.read_value == 0x04u32
+}
+
+test "visible oracle exhaustive route cross-product matches independent rule" {
+    let s_vals = [0u32, 128u32, 1u32, 200u32]
+    let o_vals = [0u32, 1u32]
+    let i_vals = [0u32, 1u32]
+    let q_vals = [0u32, 1u32]
+    let m_vals = [0u32, 1u32, 2u32, 7u32]
+    let bit_vals: [Option<bool>; 3] = [.Some(false), .Some(true), .None]
+    let checked: u64 = 0u64
+    for s in s_vals {
+        for o in o_vals {
+            for iv in i_vals {
+                for qv in q_vals {
+                    for mv in m_vals {
+                        for out in bit_vals {
+                            for en in bit_vals {
+                                for l in bit_vals {
+                                    for nn in bit_vals {
+                                        let f: u32 = s | (iv << 8u32) | (o << 9u32) | (qv << 10u32)
+                                        let mraw: u32 = mv << 12u32
+                                        let core_res = blood_esp32_core.ledc_decode_route(.Some(f), .Some(mraw), out, en, l, nn, false)
+                                        let oracle_res = oracle_route_rule(.Some(f), .Some(mraw), out, en, l, nn, false)
+                                        assert core_res == oracle_res
+                                        checked = checked + 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 4*2*2*2*4*3*3*3*3 = 10368 combinations compared.
+    assert checked == 10_368u64
+    // Unwritten F / M and held/stale fail closed identically in both.
+    let bit_vals2: [Option<bool>; 3] = [.Some(false), .Some(true), .None]
+    for out in bit_vals2 {
+        for en in bit_vals2 {
+            assert blood_esp32_core.ledc_decode_route(.None, .Some(0x1000u32), out, en, .Some(false), .Some(false), false) == oracle_route_rule(.None, .Some(0x1000u32), out, en, .Some(false), .Some(false), false)
+            assert blood_esp32_core.ledc_decode_route(.Some(0x280u32), .None, out, en, .Some(false), .Some(false), false) == oracle_route_rule(.Some(0x280u32), .None, out, en, .Some(false), .Some(false), false)
+            assert blood_esp32_core.ledc_decode_route(.Some(0x280u32), .Some(0x1000u32), out, en, .Some(false), .Some(false), true) == oracle_route_rule(.Some(0x280u32), .Some(0x1000u32), out, en, .Some(false), .Some(false), true)
+        }
+    }
+}
+
+test "visible oracle design section 4.3 literal vectors" {
+    // Hand-written expected decodes transcribed independently from design v4
+    // section 4.3 (all use M=0x1000, no held/stale unless shown).
+    let mm: Option<u32> = .Some(0x1000u32)
+    // Manual driven / data inversion.
+    assert blood_esp32_core.ledc_decode_route(.Some(0x280u32), mm, .Some(false), .Some(true), .Some(false), .Some(false), false) == .Modeled { owner: .ManualGpio, enabled: true, level: .Low }
+    assert blood_esp32_core.ledc_decode_route(.Some(0x380u32), mm, .Some(false), .Some(true), .Some(false), .Some(false), false) == .Modeled { owner: .ManualGpio, enabled: true, level: .High }
+    // Manual disabled / high-Z.
+    assert blood_esp32_core.ledc_decode_route(.Some(0x280u32), mm, .Some(true), .Some(false), .Some(false), .Some(false), false) == .Modeled { owner: .ManualGpio, enabled: false, level: .HighZ }
+    // Manual OEN inversion off / on.
+    assert blood_esp32_core.ledc_decode_route(.Some(0x680u32), mm, .Some(false), .Some(true), .Some(false), .Some(false), false) == .Modeled { owner: .ManualGpio, enabled: false, level: .HighZ }
+    assert blood_esp32_core.ledc_decode_route(.Some(0x680u32), mm, .Some(true), .Some(false), .Some(false), .Some(false), false) == .Modeled { owner: .ManualGpio, enabled: true, level: .High }
+    // LEDC driven / data inversion (O/E ignored).
+    assert blood_esp32_core.ledc_decode_route(.Some(0x000u32), mm, .Some(false), .Some(false), .Some(true), .Some(true), false) == .Modeled { owner: .LedcLs0, enabled: true, level: .High }
+    assert blood_esp32_core.ledc_decode_route(.Some(0x100u32), mm, .Some(false), .Some(false), .Some(false), .Some(true), false) == .Modeled { owner: .LedcLs0, enabled: true, level: .High }
+    // LEDC channel-OEN high-Z.
+    assert blood_esp32_core.ledc_decode_route(.Some(0x000u32), mm, .Some(false), .Some(false), .Some(true), .Some(false), false) == .Modeled { owner: .LedcLs0, enabled: false, level: .HighZ }
+    // LEDC OEN inversion off / on.
+    assert blood_esp32_core.ledc_decode_route(.Some(0x400u32), mm, .Some(false), .Some(false), .Some(false), .Some(true), false) == .Modeled { owner: .LedcLs0, enabled: false, level: .HighZ }
+    assert blood_esp32_core.ledc_decode_route(.Some(0x400u32), mm, .Some(false), .Some(false), .Some(true), .Some(false), false) == .Modeled { owner: .LedcLs0, enabled: true, level: .High }
+    // Mixed driven / manual-OEN high-Z (N ignored).
+    assert blood_esp32_core.ledc_decode_route(.Some(0x200u32), mm, .Some(false), .Some(true), .Some(true), .Some(false), false) == .Modeled { owner: .MixedLedcDataManualOen, enabled: true, level: .High }
+    assert blood_esp32_core.ledc_decode_route(.Some(0x200u32), mm, .Some(false), .Some(false), .Some(true), .Some(true), false) == .Modeled { owner: .MixedLedcDataManualOen, enabled: false, level: .HighZ }
+    // Mixed OEN inversion on / off.
+    assert blood_esp32_core.ledc_decode_route(.Some(0x600u32), mm, .Some(false), .Some(false), .Some(true), .Some(false), false) == .Modeled { owner: .MixedLedcDataManualOen, enabled: true, level: .High }
+    assert blood_esp32_core.ledc_decode_route(.Some(0x600u32), mm, .Some(false), .Some(true), .Some(false), .Some(true), false) == .Modeled { owner: .MixedLedcDataManualOen, enabled: false, level: .HighZ }
+    // Mixed manual-data / unknown OEN (N must not be substituted).
+    assert blood_esp32_core.ledc_decode_route(.Some(0x080u32), mm, .Some(false), .Some(false), .Some(false), .Some(false), false) == .Unknown { owner: .MixedManualDataUnknownOen }
+    // Other out_sel -> Unknown, not high-Z.
+    assert blood_esp32_core.ledc_decode_route(.Some(0x001u32), mm, .Some(false), .Some(false), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    assert blood_esp32_core.ledc_decode_route(.Some(0x201u32), mm, .Some(false), .Some(false), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    // Direct function (mcu_sel=0) -> Unknown, not high-Z.
+    assert blood_esp32_core.ledc_decode_route(.Some(0x280u32), .Some(0x0800u32), .Some(false), .Some(false), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    // Held/stale -> Unknown.
+    assert blood_esp32_core.ledc_decode_route(.Some(0x280u32), mm, .Some(false), .Some(true), .Some(false), .Some(true), true) == .Unknown { owner: .Unknown }
+    // Unwritten F or M -> Unknown, never route zero/off.
+    assert blood_esp32_core.ledc_decode_route(.None, mm, .Some(false), .Some(false), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    assert blood_esp32_core.ledc_decode_route(.Some(0x280u32), .None, .Some(false), .Some(false), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+}
+
+test "visible oracle access predicate and invalidation cases" {
+    // Oracle's independent predicate matches the core model across scenarios.
+    // Good tuple.
+    assert oracle_predicate(0x8000_0000u32, 0x3u32, 0x0050_0000u32, true, true)
+    // Each rejected field, one fixture per condition (design v4 section 4.2).
+    assert !oracle_predicate(0u32, 0x3u32, 0x0050_0000u32, true, true)          // CONF bit31 clear
+    assert !oracle_predicate(0x8000_0000u32, 0x1u32, 0x0050_0000u32, true, true) // PCR rst held
+    assert !oracle_predicate(0x8000_0000u32, 0x2u32, 0x0050_0000u32, true, true) // PCR clk_en clear
+    assert !oracle_predicate(0x8000_0000u32, 0x3u32, 0x0010_0000u32, true, true) // SCLK enable clear
+    assert !oracle_predicate(0x8000_0000u32, 0x3u32, 0x0060_0000u32, true, true) // SCLK sel=2
+    assert !oracle_predicate(0x8000_0000u32, 0x3u32, 0x0040_0000u32, true, true) // SCLK sel=0
+    assert !oracle_predicate(0x8000_0000u32, 0x3u32, 0x0050_0000u32, false, true) // stale tuple
+    assert !oracle_predicate(0x8000_0000u32, 0x3u32, 0x0050_0000u32, true, false) // unknown read
+
+    // Cross-check the core model's predicate against the oracle's, including
+    // invalidation by proof-register writes.
+    let m = blood_esp32_core.LedcModel.new()
+    assert m.access_predicate_holds() == oracle_predicate(0u32, 0x1u32, 0x0040_0000u32, false, false)
+    assert m.write(ORACLE_PCR_LEDC_CONF, 0x3u32, 0u64)
+    assert m.write(ORACLE_PCR_LEDC_SCLK, 0x0050_0000u32, 1u64)
+    assert m.write(ORACLE_GLOBAL_CONF, 0x8000_0000u32, 2u64)
+    // Writes invalidated the tuple; not yet recaptured.
+    assert !m.access_predicate_holds()
+    m.capture_proof_tuple(3u64)
+    assert m.access_predicate_holds() == oracle_predicate(0x8000_0000u32, 0x3u32, 0x0050_0000u32, true, true)
+    assert m.access_predicate_holds()
+    // A proof-register write invalidates the whole tuple.
+    assert m.write(ORACLE_PCR_LEDC_SCLK, 0x0050_0000u32, 4u64)
+    assert !m.access_predicate_holds()
+    // A non-proof write does not invalidate.
+    m.capture_proof_tuple(5u64)
+    assert m.access_predicate_holds()
+    assert m.write(ORACLE_CH0_DUTY, 0x4000u32, 6u64)
+    assert m.access_predicate_holds()
+    // CONF=0 makes LEDC-internal reads Unknown (E3) even after recapture.
+    assert m.write(ORACLE_GLOBAL_CONF, 0u32, 7u64)
+    m.capture_proof_tuple(8u64)
+    assert !m.access_predicate_holds()
+    let .Some(duty_read) = m.read(ORACLE_CH0_DUTY, 9u64) else { assert false }
+    assert duty_read.evidence is .UnknownE3
+}
+
+test "visible oracle off-write versus output-enabling classification" {
+    // Manual-low route (the reviewed safe precondition): ManualGpio, enabled, Low.
+    let manual_low: blood_esp32_core.LedcRouteResult = .Modeled { owner: .ManualGpio, enabled: true, level: .Low }
+    // Off-writes that cannot increase pad drive.
+    assert oracle_classify_write(ORACLE_FUNC_OUT_SEL22, 0x280u32, manual_low) is .OffWrite
+    assert oracle_classify_write(ORACLE_GPIO_OUT_W1TC, ORACLE_GPIO22_BIT, manual_low) is .OffWrite
+    assert oracle_classify_write(ORACLE_GPIO_OUT, 0u32, manual_low) is .OffWrite
+    assert oracle_classify_write(ORACLE_GPIO_ENABLE_W1TC, ORACLE_GPIO22_BIT, manual_low) is .OffWrite
+    assert oracle_classify_write(ORACLE_IO_MUX_GPIO22, 0x1000u32, manual_low) is .OffWrite
+    // LEDC/peripheral writes do not drive a manually-routed pad.
+    assert oracle_classify_write(ORACLE_CH0_CONF0, 0x4u32, manual_low) is .OffWrite
+    assert oracle_classify_write(ORACLE_CH0_DUTY, 0x4000u32, manual_low) is .OffWrite
+    assert oracle_classify_write(ORACLE_TIMER0_CONF, 0x3e8du32, manual_low) is .OffWrite
+    // Clock/access writes never themselves drive the pad (A4F treatment).
+    assert oracle_classify_write(ORACLE_GLOBAL_CONF, 0x8000_0000u32, manual_low) is .OffWrite
+    assert oracle_classify_write(ORACLE_PCR_LEDC_CONF, 0x3u32, manual_low) is .OffWrite
+    assert oracle_classify_write(ORACLE_PCR_LEDC_SCLK, 0x0050_0000u32, manual_low) is .OffWrite
+    // Output-enabling writes on a manual-low pad.
+    assert oracle_classify_write(ORACLE_FUNC_OUT_SEL22, 0x000u32, manual_low) is .OutputEnabling
+    assert oracle_classify_write(ORACLE_FUNC_OUT_SEL22, 0x080u32, manual_low) is .OutputEnabling
+    assert oracle_classify_write(ORACLE_GPIO_OUT_W1TS, ORACLE_GPIO22_BIT, manual_low) is .OutputEnabling
+    assert oracle_classify_write(ORACLE_GPIO_ENABLE_W1TS, ORACLE_GPIO22_BIT, manual_low) is .OutputEnabling
+    assert oracle_classify_write(ORACLE_IO_MUX_GPIO22, 0x0800u32, manual_low) is .OutputEnabling
+
+    // LEDC-routed pad: peripheral writes now can drive it.
+    let ledc_high: blood_esp32_core.LedcRouteResult = .Modeled { owner: .LedcLs0, enabled: true, level: .High }
+    assert oracle_classify_write(ORACLE_CH0_CONF0, 0x4u32, ledc_high) is .OutputEnabling
+    assert oracle_classify_write(ORACLE_CH0_CONF0, 0x0u32, ledc_high) is .OffWrite
+    assert oracle_classify_write(ORACLE_CH0_DUTY, 0x4000u32, ledc_high) is .OutputEnabling
+    assert oracle_classify_write(ORACLE_CH0_DUTY, 0u32, ledc_high) is .OffWrite
+    assert oracle_classify_write(ORACLE_TIMER0_CONF, 0x3e8du32, ledc_high) is .OutputEnabling
+    assert oracle_classify_write(ORACLE_TIMER0_CONF, 0x803e8du32, ledc_high) is .OffWrite
+
+    // Unknown route fails closed: every write is suppressed as UnknownState.
+    let unknown_route: blood_esp32_core.LedcRouteResult = .Unknown { owner: .Unknown }
+    assert oracle_classify_write(ORACLE_FUNC_OUT_SEL22, 0x280u32, unknown_route) is .UnknownState
+    assert oracle_classify_write(ORACLE_GPIO_OUT_W1TC, ORACLE_GPIO22_BIT, unknown_route) is .UnknownState
+    assert oracle_classify_write(ORACLE_GLOBAL_CONF, 0u32, unknown_route) is .UnknownState
+}
+
+test "visible oracle synthetic waveform 13-bit and 12-bit with cap" {
+    // --- 13-bit reference: 8192 ticks/period, 1024 high, cap 4096. ---
+    let m = blood_esp32_core.LedcModel.new()
+    assert m.write(ORACLE_TIMER0_CONF, 0x3e8du32, 0u64)   // raw div 500, res 13, running
+    assert m.write(ORACLE_CH0_CONF0, 0x4u32, 1u64)        // sig_out_en=1
+    assert m.write(ORACLE_CH0_DUTY, 0x4000u32, 2u64)      // logical duty 1024
+    assert m.modeled_period_ticks() == .Some(8192u64)
+    assert m.modeled_high_ticks() == .Some(1024u64)
+    // Independently count high ticks over one full period (8192 ticks).
+    let high_count: u64 = 0u64
+    let t: u64 = 0u64
+    while t < 8192u64 {
+        if m.modeled_ledc_level() == .Some(true) { high_count = high_count + 1u64 }
+        m.advance_ledc_ticks(1u64)
+        t = t + 1u64
+    }
+    assert high_count == 1024u64
+    assert m.tick_count() == 8192u64
+    // Oracle's own cap arithmetic (cross-multiplication, no division):
+    // full_scale=8192, cap=500 per-mille -> max logical duty 4096.
+    assert 4096u64 * 1000u64 <= 8192u64 * 500u64   // 4096 allowed (at cap)
+    assert 4097u64 * 1000u64 > 8192u64 * 500u64    // 4097 rejected (over cap)
+    // Configure at the cap: raw duty 4096<<4 = 0x10000 -> high_ticks 4096.
+    let mcap = blood_esp32_core.LedcModel.new()
+    assert mcap.write(ORACLE_TIMER0_CONF, 0x3e8du32, 0u64)
+    assert mcap.write(ORACLE_CH0_CONF0, 0x4u32, 1u64)
+    assert mcap.write(ORACLE_CH0_DUTY, 0x10000u32, 2u64)
+    assert mcap.modeled_high_ticks() == .Some(4096u64)
+    assert mcap.modeled_period_ticks() == .Some(8192u64)
+
+    // --- 12-bit adopted vectors: 4096 ticks/period, cap 2048. ---
+    let m12 = blood_esp32_core.LedcModel.new()
+    assert m12.write(ORACLE_TIMER0_CONF, 0x7d0cu32, 0u64)  // raw div 1000, res 12, running
+    assert m12.write(ORACLE_CH0_CONF0, 0x4u32, 1u64)
+    assert m12.write(ORACLE_CH0_DUTY, 0x2000u32, 2u64)     // logical duty 512
+    assert m12.modeled_period_ticks() == .Some(4096u64)
+    assert m12.modeled_high_ticks() == .Some(512u64)
+    // 12-bit cap: full_scale=4096, cap=500 -> max logical duty 2048.
+    assert 2048u64 * 1000u64 <= 4096u64 * 500u64
+    assert 2049u64 * 1000u64 > 4096u64 * 500u64
+    let m12cap = blood_esp32_core.LedcModel.new()
+    assert m12cap.write(ORACLE_TIMER0_CONF, 0x7d0cu32, 0u64)
+    assert m12cap.write(ORACLE_CH0_CONF0, 0x4u32, 1u64)
+    assert m12cap.write(ORACLE_CH0_DUTY, 0x8000u32, 2u64)  // logical duty 2048
+    assert m12cap.modeled_high_ticks() == .Some(2048u64)
+}
+
+test "visible oracle journal bound overflow and unwritten versus zero" {
+    // Journal bound and overflow from the oracle's perspective.
+    let m = blood_esp32_core.LedcModel.new()
+    let i: u64 = 0u64
+    while i < blood_esp32_core.LEDC_JOURNAL_CAPACITY {
+        assert m.write(ORACLE_CH0_HPOINT, i.to_u32(), i)
+        i = i + 1u64
+    }
+    assert m.journal_len() == blood_esp32_core.LEDC_JOURNAL_CAPACITY
+    assert !m.journal_overflowed()
+    assert m.write(ORACLE_CH0_HPOINT, 0u32, i)
+    assert m.journal_overflowed()
+    assert m.journal_len() == blood_esp32_core.LEDC_JOURNAL_CAPACITY
+
+    // Unwritten-versus-zero distinction observed through the oracle's masks.
+    let m2 = blood_esp32_core.LedcModel.new()
+    let .Some(before) = m2.read(ORACLE_GLOBAL_CONF, 0u64) else { assert false }
+    assert before.value == (oracle_reset_for_address(ORACLE_GLOBAL_CONF) & 0x8000_00ffu32)
+    assert before.written == false
+    assert m2.write(ORACLE_GLOBAL_CONF, 0u32, 1u64)
+    let .Some(after) = m2.read(ORACLE_GLOBAL_CONF, 2u64) else { assert false }
+    assert after.value == 0u32
+    assert after.written == true
+    assert before.evidence is .ResetObservation
+    assert after.evidence is .WrittenObservation
+}
