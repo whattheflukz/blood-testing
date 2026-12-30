@@ -1,0 +1,1377 @@
+namespace blood_esp32_builder.esp_image_validator
+
+// Tests for the Stage 2B pure-Blood synthetic ESP-image validator.
+//
+// ORACLE DISCIPLINE (binding boundary v1.1 section 6, brief v1 section 6,
+// oracle manifest v1 SHA-256 5fa3781eae8dc8ae8ed0ee6710876c8501ade59654aa2146df45fe9e8b2bee0d):
+// - Every expected digest, length, checksum, and error literal in this file is
+//   embedded VERBATIM from the main-owned oracle manifest v1 and implementation
+//   brief v1. No expected value is generated, derived, recomputed, or altered
+//   with Blood, sha256sum, or any other tool.
+// - std.crypto.sha256 appears only to compute ACTUAL values for comparison
+//   against those main-supplied literals. std.crypto remains unaudited
+//   upstream; matching literals validate the test constants, not the std
+//   implementation's audit status.
+// - Fixture bytes are generated in memory from the main-supplied manifest hex
+//   and definitions. Additional negative inputs are derived in memory from the
+//   supplied fixtures only where rejection and the exact brief variant are the
+//   only expectations; multi-violation fixtures rely on the documented
+//   precedence in esp_image_validator.blood, never on a collateral error.
+//
+// These are synthetic test inputs only: not firmware, not an exact artifact,
+// not bootable-image approval. Required wording remains exactly:
+// "static artifact intended to request off; no physical off-state claim."
+//
+// UNRUN / ADDENDUM-DEPENDENT CASES (reported to main, not silently omitted):
+// 1. The declared all-0xFF tail ACCEPTANCE control now RUNS under oracle
+//    addendum v1 (A1: 16 declared 0xFF bytes, total 368; A2: 1 declared 0xFF
+//    byte, total 353) with addendum-supplied literals embedded verbatim above.
+//    Addendum path/hash confirmed from main's hand-off message
+//    (/tmp/lcd-esp-image-stage2b-oracle-addendum-v1.md, SHA-256
+//    5e912975e84fdf4c373a8cb518c7785a44d39a996329f9a73307ffedf257eada); per
+//    the hand-off rule and brief v1 the implementation does not hash it.
+// 2. Full-path ACCEPTANCE of derived fixtures now RUNS for the load-exclusion
+//    lower boundary (addendum B1: third RAM destination [0x4086ACF8,0x4086AD08),
+//    total 384). Other derived-fixture acceptances remain UNRUN: no
+//    main-supplied digest/length literals exist for them (addendum requested
+//    for any further case). Accept sides not covered by the addendum are
+//    proven only at predicate level (see the source-guard test).
+// 3. Count-16 full-path acceptance remains UNSUPPLIED (addendum §D):
+//    predicate-level evidence only (count_rule_error(16,16) == .None); it is
+//    not represented as full-path proof.
+// 4. ArithmeticOverflow reachability is reserved for independent review
+//    (addendum §D withdrew the app_base proposal; it is NOT implemented).
+//    The variant exists for file-offset/sum checked arithmetic but is
+//    unreachable with memory-bounded in-memory inputs and untested.
+// 5. secure_version semantics are unchanged and no error variants were added
+//    (addendum §D reserves that question for independent code review).
+
+// ---------------------------------------------------------------------------
+// Verbatim main-supplied literals (oracle manifest v1). Do not edit these.
+// ---------------------------------------------------------------------------
+
+priv fn primary_image_hex() -> str {
+    "e902022028010242ee0000000d00006400c800000000000120000042000100003254cdab00000000000000000000000073796e7468657469632d31000000000000000000000000000000000000000000737461676532622d6f7261636c6500000000000000000000000000000000000030303a30303a30300000000000000000323032362d31322d333000000000000073796e7468657469630000000000000000000000000000000000000000000000fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d91511086400c800100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002801024210000000a55a00ff102030405060708090a0b0c0000000000000002931e01f59290e628ced99099f5064a4a904a8746e2f341a133f7e81aab6885018"
+}
+
+priv fn zero_field_image_hex() -> str {
+    "e902022028010242ee0000000d00006400c800000000000120000042000100003254cdab00000000000000000000000073796e7468657469632d31000000000000000000000000000000000000000000737461676532622d6f7261636c6500000000000000000000000000000000000030303a30303a30300000000000000000323032362d31322d333000000000000073796e7468657469630000000000000000000000000000000000000000000000fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d91511086400c800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002801024210000000a55a00ff102030405060708090a0b0c000000000000000399121eeede64ac504ae92b54396381c2dba99f797217854c60aaf4644480fe36f"
+}
+
+priv fn opaque_elf_hex() -> str {
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+}
+
+priv fn manifest_header_hex() -> str {
+    "e902022028010242ee0000000d00006400c8000000000001"
+}
+
+// ---------------------------------------------------------------------------
+// Oracle addendum v1 literals (verbatim; path/hash confirmed from main's
+// hand-off message: /tmp/lcd-esp-image-stage2b-oracle-addendum-v1.md,
+// SHA-256 5e912975e84fdf4c373a8cb518c7785a44d39a996329f9a73307ffedf257eada).
+// Per the addendum hand-off rule and brief v1, the implementation does not
+// hash the addendum and never generates or alters expectations.
+// ---------------------------------------------------------------------------
+
+priv fn a1_image_hex() -> str {
+    "e902022028010242ee0000000d00006400c800000000000120000042000100003254cdab00000000000000000000000073796e7468657469632d31000000000000000000000000000000000000000000737461676532622d6f7261636c6500000000000000000000000000000000000030303a30303a30300000000000000000323032362d31322d333000000000000073796e7468657469630000000000000000000000000000000000000000000000fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d91511086400c800100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002801024210000000a55a00ff102030405060708090a0b0c0000000000000002931e01f59290e628ced99099f5064a4a904a8746e2f341a133f7e81aab6885018ffffffffffffffffffffffffffffffff"
+}
+
+priv fn a2_image_hex() -> str {
+    "e902022028010242ee0000000d00006400c800000000000120000042000100003254cdab00000000000000000000000073796e7468657469632d31000000000000000000000000000000000000000000737461676532622d6f7261636c6500000000000000000000000000000000000030303a30303a30300000000000000000323032362d31322d333000000000000073796e7468657469630000000000000000000000000000000000000000000000fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d91511086400c800100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002801024210000000a55a00ff102030405060708090a0b0c0000000000000002931e01f59290e628ced99099f5064a4a904a8746e2f341a133f7e81aab6885018ff"
+}
+
+priv fn three_segment_header_hex() -> str {
+    "e903022028010242ee0000000d00006400c8000000000001"
+}
+
+priv fn b1_image_hex() -> str {
+    "e903022028010242ee0000000d00006400c800000000000120000042000100003254cdab00000000000000000000000073796e7468657469632d31000000000000000000000000000000000000000000737461676532622d6f7261636c6500000000000000000000000000000000000030303a30303a30300000000000000000323032362d31322d333000000000000073796e7468657469630000000000000000000000000000000000000000000000fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d91511086400c800100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002801024210000000a55a00ff102030405060708090a0b0c0f8ac86401000000000112233445566778899aabbccddeeff00000000000000000000000000000029d99cc9c327b4a51cbadf11db0658bd7c00f23f1fb865db93bf49cf9a3b8ac94d"
+}
+
+priv fn b2_image_hex() -> str {
+    "e903022028010242ee0000000d00006400c800000000000120000042000100003254cdab00000000000000000000000073796e7468657469632d31000000000000000000000000000000000000000000737461676532622d6f7261636c6500000000000000000000000000000000000030303a30303a30300000000000000000323032362d31322d333000000000000073796e7468657469630000000000000000000000000000000000000000000000fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d91511086400c800100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002801024210000000a55a00ff102030405060708090a0b0c008ad86401000000000112233445566778899aabbccddeeff00000000000000000000000000000029f0e61dead7699588685fe3d069b0501ad1b7c81db9f70de99602ee3b18db5160"
+}
+
+// Main-supplied digest literals (verbatim):
+// - opaque ELF SHA-256:        fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108
+// - primary pre-digest/appended: 31e01f59290e628ced99099f5064a4a904a8746e2f341a133f7e81aab6885018
+// - primary full-image id:     394922948a6704abf7e399f9e2ca0353587296a644a02129c1c22072ed636043
+// - zero-field pre-digest/appended: 9121eeede64ac504ae92b54396381c2dba99f797217854c60aaf4644480fe36f
+// - zero-field full-image id:  717303a19c935876874542d193d991fde4158d2b4934f1960df0499c037db100
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn hex_val(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 {
+        (c - 48u8).to_u64()
+    } else if c >= 97u8 && c <= 102u8 {
+        (c - 87u8).to_u64()
+    } else {
+        255u64
+    }
+}
+
+/// Decodes main-supplied manifest hex into in-memory fixture bytes. This only
+/// loads the supplied fixture definition; it never generates expectations.
+priv fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2u64)
+    let i = 0u64
+    while i + 2u64 <= s.len() {
+        let hi = hex_val(s.byte(i))
+        let lo = hex_val(s.byte(i + 1u64))
+        assert hi < 16u64
+        assert lo < 16u64
+        out.push((hi * 16u64 + lo).to_u8())
+        i = i + 2u64
+    }
+    out
+}
+
+priv fn primary_image() -> Vec<u8> {
+    unhex(primary_image_hex())
+}
+
+priv fn zero_field_image() -> Vec<u8> {
+    unhex(zero_field_image_hex())
+}
+
+priv fn opaque_elf() -> Vec<u8> {
+    unhex(opaque_elf_hex())
+}
+
+priv fn manifest_header() -> Vec<u8> {
+    unhex(manifest_header_hex())
+}
+
+priv fn sha256_matches(digest: [u8; 32], expected_hex: str) -> bool {
+    let expected = unhex(expected_hex)
+    bytes_equal(digest, expected.view_of())
+}
+
+/// The common synthetic profile from oracle manifest v1. Modeled build default
+/// is 15/32768 (32 KiB); the primary vector's raw field 0x10 is nonzero so the
+/// modeled default is deliberately NOT consulted.
+priv fn manifest_profile() -> ValidationProfile {
+    ValidationProfile {
+        expected_header: .Some(manifest_header()),
+        expected_segment_count: .Some(2u64),
+        expected_flash_segment_count: .Some(2u64),
+        app_base: .Some(0x10000u64),
+        expected_page_log2: .Some(16u64),
+        expected_page_bytes: .Some(65536u64),
+        modeled_build_default_page_log2: .Some(15u64),
+        modeled_build_default_page_bytes: .Some(32768u64),
+        ram_class_range: .Some((0x40800000u64, 0x40880000u64)),
+        load_exclusion_range: .Some((0x4086AD08u64, 0x40880000u64)),
+        runtime_allowed_range: .Some((0x40800000u64, 0x4086AD08u64)),
+        runtime_stack_range: .Some((0x40800000u64, 0x40801000u64)),
+        runtime_data_range: .Some((0x40801000u64, 0x40802000u64)),
+        runtime_bss_range: .Some((0x40802000u64, 0x40803000u64)),
+        synthetic_mapper_ranges: .Some(Vec.new()),
+        expected_appdesc_magic: .Some(0xABCD5432u64),
+        expected_min_efuse_revision: .Some(100u64),
+        expected_max_efuse_revision: .Some(200u64),
+        expected_elf_sha256: .Some(unhex("fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108")),
+        expected_image_sha256: .Some(unhex("31e01f59290e628ced99099f5064a4a904a8746e2f341a133f7e81aab6885018")),
+        expected_pre_digest_length: .Some(320u64),
+        expected_total_consumed_length: .Some(352u64),
+        max_segment_data_bytes: .Some(0x20000u64),
+        declared_final_padding_len: .Some(0u64),
+        entry_authorization: .Some(.Unresolved),
+    }
+}
+
+/// Manifest profile plus the explicit TEST-ONLY synthetic execute range
+/// [0x42020128, 0x42020138) from the manifest. Not production authorization.
+priv fn test_only_entry_profile() -> ValidationProfile {
+    let base = manifest_profile()
+    ValidationProfile {
+        entry_authorization: .Some(.TestOnlyExecuteRange { start: 0x42020128u64, end: 0x42020138u64 }),
+        ..base
+    }
+}
+
+/// Zero-field vector profile: same as the manifest profile but carrying the
+/// zero-field vector's main-supplied expected appended digest literal
+/// (oracle manifest v1: 9121eeed...fe36f) instead of the primary vector's.
+priv fn zero_field_manifest_profile() -> ValidationProfile {
+    let base = manifest_profile()
+    ValidationProfile {
+        expected_image_sha256: .Some(unhex("9121eeede64ac504ae92b54396381c2dba99f797217854c60aaf4644480fe36f")),
+        ..base
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Oracle addendum v1 helpers (A1/A2/B1/B2/C). All literals verbatim from
+// /tmp/lcd-esp-image-stage2b-oracle-addendum-v1.md.
+// ---------------------------------------------------------------------------
+
+priv fn a1_image() -> Vec<u8> {
+    unhex(a1_image_hex())
+}
+
+priv fn a2_image() -> Vec<u8> {
+    unhex(a2_image_hex())
+}
+
+priv fn b1_image() -> Vec<u8> {
+    unhex(b1_image_hex())
+}
+
+priv fn b2_image() -> Vec<u8> {
+    unhex(b2_image_hex())
+}
+
+priv fn three_segment_header() -> Vec<u8> {
+    unhex(three_segment_header_hex())
+}
+
+/// A1 profile: base primary test-only-entry profile with declared_final_padding_len = 16
+/// and expected_total_consumed_length = 368; appended digest and pre-digest
+/// length remain base primary values (addendum A1).
+priv fn a1_profile() -> ValidationProfile {
+    let base = test_only_entry_profile()
+    ValidationProfile {
+        declared_final_padding_len: .Some(16u64),
+        expected_total_consumed_length: .Some(368u64),
+        ..base
+    }
+}
+
+/// A2 profile: declared_final_padding_len = 1, expected_total_consumed_length = 353 (addendum A2).
+priv fn a2_profile() -> ValidationProfile {
+    let base = test_only_entry_profile()
+    ValidationProfile {
+        declared_final_padding_len: .Some(1u64),
+        expected_total_consumed_length: .Some(353u64),
+        ..base
+    }
+}
+
+/// B1 profile: three-segment header, expected_segment_count = 3, flash count
+/// stays 2, addendum B1 digest/lengths, declared_final_padding_len = 0 (addendum B1).
+priv fn b1_profile() -> ValidationProfile {
+    let base = test_only_entry_profile()
+    ValidationProfile {
+        expected_header: .Some(three_segment_header()),
+        expected_segment_count: .Some(3u64),
+        expected_image_sha256: .Some(unhex("d99cc9c327b4a51cbadf11db0658bd7c00f23f1fb865db93bf49cf9a3b8ac94d")),
+        expected_pre_digest_length: .Some(352u64),
+        expected_total_consumed_length: .Some(384u64),
+        ..base
+    }
+}
+
+/// B2 profile: same deltas as B1 except the addendum B2 expected image digest (addendum B2).
+priv fn b2_profile() -> ValidationProfile {
+    let base = test_only_entry_profile()
+    ValidationProfile {
+        expected_header: .Some(three_segment_header()),
+        expected_segment_count: .Some(3u64),
+        expected_image_sha256: .Some(unhex("f0e61dead7699588685fe3d069b0501ad1b7c81db9f70de99602ee3b18db5160")),
+        expected_pre_digest_length: .Some(352u64),
+        expected_total_consumed_length: .Some(384u64),
+        ..base
+    }
+}
+
+/// C profile: base primary test-only-entry profile with only runtime_stack_range
+/// changed to [0x40869D08, 0x4086AD08) (addendum C). No new digest literal needed.
+priv fn c_profile() -> ValidationProfile {
+    let base = test_only_entry_profile()
+    ValidationProfile {
+        runtime_stack_range: .Some((0x40869D08u64, 0x4086AD08u64)),
+        ..base
+    }
+}
+
+priv fn synthetic_input(image: Vec<u8>, elf: Vec<u8>) -> SyntheticInput {
+    SyntheticInput {
+        image_bytes: image.clone(),
+        opaque_elf_bytes: elf.clone(),
+        metadata_path: "record-only://stage2b-synthetic",
+    }
+}
+
+priv fn with_byte(image: Vec<u8>, at: u64, value: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(image.view_of()[0..at])
+    out.push(value)
+    out.push_bytes(image.view_of()[at + 1u64 .. image.len()])
+    out
+}
+
+priv fn with_u32_le(image: Vec<u8>, at: u64, value: u64) -> Vec<u8> {
+    let out = with_byte(image, at, (value & 0xFFu64).to_u8())
+    let out = with_byte(out, at + 1u64, ((value >> 8u64) & 0xFFu64).to_u8())
+    let out = with_byte(out, at + 2u64, ((value >> 16u64) & 0xFFu64).to_u8())
+    with_byte(out, at + 3u64, ((value >> 24u64) & 0xFFu64).to_u8())
+}
+
+priv fn appended(image: Vec<u8>, bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(image.view_of())
+    out.push_bytes(bytes)
+    out
+}
+
+/// Derived negative fixture: three flash-window segments (header count 3,
+/// segment #2 appended at offset 312 with addr 0x42040000, len 4). Rejection
+/// with FlashSegmentCountMismatch is the only expectation; later checks
+/// (alignment/checksum/digest) are not reached per documented precedence.
+priv fn three_segment_image() -> Vec<u8> {
+    let base = primary_image()
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(base.view_of()[0..1u64])
+    out.push(3u8)
+    out.push_bytes(base.view_of()[2u64..312u64])
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x04u8)
+    out.push(0x42u8)
+    out.push(0x04u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_bytes(base.view_of()[312u64..base.len()])
+    out
+}
+
+/// Derived negative fixture: segment #0 data grown to 65536 bytes (appdesc
+/// intact in the first 256), segment #1 moved to header offset 65568 with
+/// addr 0x42010028 (alignment-preserving) so the aligned mapped ranges
+/// overlap with different start pages. Rejection with MappedRangeOverlap is
+/// the only expectation.
+priv fn grown_seg0_image() -> Vec<u8> {
+    let base = primary_image()
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(base.view_of()[0..28u64])
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x01u8)
+    out.push(0x00u8)
+    out.push_bytes(base.view_of()[32u64..288u64])
+    let z = 0u64
+    while z < 65280u64 {
+        out.push(0u8)
+        z = z + 1u64
+    }
+    out.push(0x28u8)
+    out.push(0x00u8)
+    out.push(0x01u8)
+    out.push(0x42u8)
+    out.push(0x10u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push_bytes(base.view_of()[296u64..312u64])
+    out.push_bytes(base.view_of()[312u64..base.len()])
+    out
+}
+
+/// Derived negative fixture for PhaseConflict that RETAINS two flash-window
+/// segments (binding V2 rule): header count 3, segments #0/#1 unchanged
+/// (both flash-window), plus a third RAM-class segment appended at offset 312
+/// with addr 0x40800000, len 16, whose destination overlaps the runtime stack
+/// range [0x40800000, 0x40801000). Rejection with PhaseConflict is the only
+/// expectation; later checks are not reached per documented precedence.
+priv fn phase_conflict_image() -> Vec<u8> {
+    let base = primary_image()
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(base.view_of()[0..1u64])
+    out.push(3u8)
+    out.push_bytes(base.view_of()[2u64..312u64])
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x80u8)
+    out.push(0x40u8)
+    out.push(0x10u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push_bytes(base.view_of()[296u64..312u64])
+    out.push_bytes(base.view_of()[312u64..base.len()])
+    out
+}
+
+/// Predicate-level probe of the source-aligned segment-length rule (returns
+/// the error or .None when the rule accepts the length).
+priv fn length_rule_error(len: u64, profile_max: u64) -> Option<ValidationError> {
+    try {
+        check_segment_length(len, profile_max)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+/// Predicate-level probe of the source-aligned segment-count rule.
+priv fn count_rule_error(count: u64, expected: u64) -> Option<ValidationError> {
+    try {
+        check_segment_count(count, expected)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+/// Asserts exact rejection variant, no partial acceptance, and unchanged
+/// input bytes (image and opaque ELF).
+priv fn expect_rejected(image: Vec<u8>, elf: Vec<u8>, profile: ValidationProfile, expected: ValidationError) {
+    let before_image = image.clone()
+    let before_elf = elf.clone()
+    let input = synthetic_input(image, elf)
+    let actual: Option<ValidationError> = try {
+        let _ = validate_c6_synthetic(input, profile)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert actual == .Some(expected)
+    assert bytes_equal(input.image_bytes.view_of(), before_image.view_of())
+    assert bytes_equal(input.opaque_elf_bytes.view_of(), before_elf.view_of())
+}
+
+priv fn base_tuple() -> AccessTuple {
+    AccessTuple {
+        path: "synthetic://tuple/0",
+        access: .Read,
+        address: 0x60009000u64,
+        indirect: false,
+        width: 4u64,
+        value: 0x11223344u64,
+        order: 0u64,
+    }
+}
+
+priv fn expect_tuple_rejected(expected: Vec<AccessTuple>, actual: Vec<AccessTuple>, page: u64, err: ValidationError) {
+    let outcome: Option<ValidationError> = try {
+        let _ = verify_access_tuples(expected, actual, page)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert outcome == .Some(err)
+}
+
+// ---------------------------------------------------------------------------
+// Standard vectors and fixture integrity
+// ---------------------------------------------------------------------------
+
+test "std sha256 standard vectors match main-supplied manifest literals" {
+    let empty: Vec<u8> = Vec.new()
+    assert sha256_matches(std.crypto.sha256(empty.view_of()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert sha256_matches(std.crypto.sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let a55 = Vec.filled<u8>(55u64, 0x61u8)
+    assert sha256_matches(std.crypto.sha256(a55.view_of()), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318")
+    let a56 = Vec.filled<u8>(56u64, 0x61u8)
+    assert sha256_matches(std.crypto.sha256(a56.view_of()), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a")
+    let a63 = Vec.filled<u8>(63u64, 0x61u8)
+    assert sha256_matches(std.crypto.sha256(a63.view_of()), "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34")
+    let a64 = Vec.filled<u8>(64u64, 0x61u8)
+    assert sha256_matches(std.crypto.sha256(a64.view_of()), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+    let a128 = Vec.filled<u8>(128u64, 0x61u8)
+    assert sha256_matches(std.crypto.sha256(a128.view_of()), "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e")
+    let a1m = Vec.filled<u8>(1000000u64, 0x61u8)
+    assert sha256_matches(std.crypto.sha256(a1m.view_of()), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+}
+
+test "manifest fixture integrity matches main-supplied literals" {
+    let primary = primary_image()
+    assert primary.len() == 352u64
+    assert primary[319u64] == 0x29u8
+    assert primary[0xD4u64] == 0x10u8
+    assert bytes_equal(primary.view_of()[0..24u64], manifest_header().view_of())
+    assert read_u32_le(primary.view_of(), 24u64) == 0x42000020u64
+    assert read_u32_le(primary.view_of(), 28u64) == 256u64
+    assert read_u32_le(primary.view_of(), 288u64) == 0x42020128u64
+    assert read_u32_le(primary.view_of(), 292u64) == 16u64
+    assert read_u32_le(primary.view_of(), 0x20u64) == 0xABCD5432u64
+    assert read_u16_le(primary.view_of(), 0xD0u64) == 100u64
+    assert read_u16_le(primary.view_of(), 0xD2u64) == 200u64
+    let pre = std.crypto.sha256(primary.view_of()[0..320u64])
+    assert sha256_matches(pre, "31e01f59290e628ced99099f5064a4a904a8746e2f341a133f7e81aab6885018")
+    let full = std.crypto.sha256(primary.view_of())
+    assert sha256_matches(full, "394922948a6704abf7e399f9e2ca0353587296a644a02129c1c22072ed636043")
+    let elf = opaque_elf()
+    assert elf.len() == 64u64
+    let elf_hash = std.crypto.sha256(elf.view_of())
+    assert sha256_matches(elf_hash, "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108")
+    // Appdesc ELF hash field: descriptor-relative +0x90 = image-relative 0xB0
+    // in this layout (the documented numeric coincidence, not descriptor +0xB0).
+    assert bytes_equal(primary.view_of()[0xB0u64..0xD0u64], elf_hash[0..32u64])
+    let zero = zero_field_image()
+    assert zero.len() == 352u64
+    assert zero[319u64] == 0x39u8
+    assert zero[0xD4u64] == 0x00u8
+    let zpre = std.crypto.sha256(zero.view_of()[0..320u64])
+    assert sha256_matches(zpre, "9121eeede64ac504ae92b54396381c2dba99f797217854c60aaf4644480fe36f")
+    let zfull = std.crypto.sha256(zero.view_of())
+    assert sha256_matches(zfull, "717303a19c935876874542d193d991fde4158d2b4934f1960df0499c037db100")
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance controls (positives)
+// ---------------------------------------------------------------------------
+
+test "primary synthetic image accepted only under explicit test-only entry authorization" {
+    let input = synthetic_input(primary_image(), opaque_elf())
+    let report = validate_c6_synthetic(input, test_only_entry_profile())?
+    assert report.consumed_length == 352u64
+    assert report.pre_digest_length == 320u64
+    assert report.decoded_page_bytes == 65536u64
+    assert report.segment_count == 2u64
+    assert report.flash_segment_count == 2u64
+    assert report.checksum_byte == 0x29u8
+    assert report.digest_verified
+    assert report.elf_hash_verified
+}
+
+test "zero-page-field positive control accepted with expected and modeled default both 64 KiB" {
+    let base = zero_field_manifest_profile()
+    let both64 = ValidationProfile {
+        modeled_build_default_page_log2: .Some(16u64),
+        modeled_build_default_page_bytes: .Some(65536u64),
+        ..base
+    }
+    let profile = ValidationProfile {
+        entry_authorization: .Some(.TestOnlyExecuteRange { start: 0x42020128u64, end: 0x42020138u64 }),
+        ..both64
+    }
+    let input = synthetic_input(zero_field_image(), opaque_elf())
+    let report = validate_c6_synthetic(input, profile)?
+    assert report.consumed_length == 352u64
+    assert report.pre_digest_length == 320u64
+    assert report.decoded_page_bytes == 65536u64
+    assert report.checksum_byte == 0x39u8
+    assert report.digest_verified
+}
+
+test "default unresolved entry authorization fails closed with EntryAuthorizationUnresolved" {
+    // The otherwise valid primary image with default unresolved authorization
+    // must produce EntryAuthorizationUnresolved, not a structural/digest error.
+    expect_rejected(primary_image(), opaque_elf(), manifest_profile(), .EntryAuthorizationUnresolved)
+}
+
+test "repeated synthetic validation is deterministic (V8 limit only)" {
+    // Proves only repeated deterministic synthetic validation/report
+    // generation. NOT two firmware builds and NOT deterministic firmware
+    // rebuild evidence.
+    let input = synthetic_input(primary_image(), opaque_elf())
+    let profile = test_only_entry_profile()
+    let first = validate_c6_synthetic(input, profile)?
+    let second = validate_c6_synthetic(input, profile)?
+    assert first == second
+    assert first.consumed_length == 352u64
+    assert first.checksum_byte == 0x29u8
+}
+
+// ---------------------------------------------------------------------------
+// Profile negatives
+// ---------------------------------------------------------------------------
+
+test "missing explicit profile field rejects with MissingProfileField" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { expected_page_bytes: .None, ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .MissingProfileField)
+}
+
+test "inconsistent page log2-bytes pair rejects with InvalidProfile" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { expected_page_bytes: .Some(32768u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .InvalidProfile)
+}
+
+test "inconsistent profile range rejects with InvalidProfile" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { runtime_stack_range: .Some((0x40801000u64, 0x40800000u64)), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .InvalidProfile)
+}
+
+test "profile cannot authorize one flash segment (gate rejects with InvalidProfile)" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { expected_flash_segment_count: .Some(1u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .InvalidProfile)
+}
+
+test "profile cannot authorize three flash segments (gate rejects with InvalidProfile)" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { expected_flash_segment_count: .Some(3u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .InvalidProfile)
+}
+
+test "profile cannot authorize zero or seventeen total segments (gate rejects with InvalidProfile)" {
+    let base = test_only_entry_profile()
+    let zero = ValidationProfile { expected_segment_count: .Some(0u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), zero, .InvalidProfile)
+    let base2 = test_only_entry_profile()
+    let seventeen = ValidationProfile { expected_segment_count: .Some(17u64), ..base2 }
+    expect_rejected(primary_image(), opaque_elf(), seventeen, .InvalidProfile)
+}
+
+test "profile cannot raise the segment data hard cap (gate rejects with InvalidProfile)" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { max_segment_data_bytes: .Some(0x2000000u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .InvalidProfile)
+}
+
+// ---------------------------------------------------------------------------
+// Page decode negatives (PageSizeMismatch precedes alignment/checksum/digest)
+// ---------------------------------------------------------------------------
+
+test "zero page field with expected 64 KiB and modeled default 32 KiB rejects with PageSizeMismatch" {
+    // Required zero-field negative: field 0 decodes to the modeled default
+    // 32 KiB, which differs from the expected 64 KiB.
+    expect_rejected(zero_field_image(), opaque_elf(), test_only_entry_profile(), .PageSizeMismatch)
+}
+
+test "nonzero raw page field decoding to wrong size rejects with PageSizeMismatch" {
+    let image = with_byte(primary_image(), 0xD4u64, 0x0Fu8)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .PageSizeMismatch)
+}
+
+test "unshiftable raw page field rejects with InvalidPageField" {
+    let image = with_byte(primary_image(), 0xD4u64, 0x40u8)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .InvalidPageField)
+}
+
+test "flash window construction overflow rejects with RangeOverflow" {
+    // Derived: raw field 63 decodes to 2^63; W(page) = 0x42000000 + page*256
+    // overflows u64. Profile page pairs remain consistent (1 << 63).
+    let image = with_byte(primary_image(), 0xD4u64, 0x3Fu8)
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile {
+        expected_page_log2: .Some(63u64),
+        expected_page_bytes: .Some(0x8000000000000000u64),
+        modeled_build_default_page_log2: .Some(63u64),
+        modeled_build_default_page_bytes: .Some(0x8000000000000000u64),
+        ..base
+    }
+    expect_rejected(image, opaque_elf(), profile, .RangeOverflow)
+}
+
+test "non-page-aligned app_base rejects with AppBaseNotPageAligned" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { app_base: .Some(0x10001u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .AppBaseNotPageAligned)
+}
+
+// ---------------------------------------------------------------------------
+// Header and segment-structure negatives
+// ---------------------------------------------------------------------------
+
+test "every header-byte mismatch class rejects with HeaderMismatch" {
+    let base = primary_image()
+    let pos = 0u64
+    while pos < 24u64 {
+            let mutated = with_byte(base, pos, base[pos] ^ 0xFFu8)
+            expect_rejected(mutated, opaque_elf(), test_only_entry_profile(), .HeaderMismatch)
+            pos = pos + 1u64
+    }
+}
+
+test "header segment count inconsistent with profile rejects with InvalidSegmentCount" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { expected_segment_count: .Some(3u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .InvalidSegmentCount)
+}
+
+test "input too short for header segment data or digest rejects with TruncatedInput" {
+    let full = primary_image()
+    expect_rejected(full.slice(0u64, 10u64), opaque_elf(), test_only_entry_profile(), .TruncatedInput)
+    expect_rejected(full.slice(0u64, 300u64), opaque_elf(), test_only_entry_profile(), .TruncatedInput)
+    expect_rejected(full.slice(0u64, 325u64), opaque_elf(), test_only_entry_profile(), .TruncatedInput)
+}
+
+test "segment data length not divisible by four rejects with InvalidSegmentLength" {
+    let image = with_u32_le(primary_image(), 292u64, 18u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .InvalidSegmentLength)
+}
+
+test "segment data length above the profile limit rejects with InvalidSegmentLength" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { max_segment_data_bytes: .Some(8u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .InvalidSegmentLength)
+}
+
+test "source-aligned segment-length rule boundaries (predicate level)" {
+    // esp_image_format.c:802-808: reject (data_len & 3) != 0 or
+    // data_len >= 16 MiB; the source does not reject data_len == 0.
+    let cap = 0x1000000u64
+    assert length_rule_error(0u64, cap) == .None
+    assert length_rule_error(4u64, cap) == .None
+    assert length_rule_error(0xFFFFFCu64, cap) == .None
+    assert length_rule_error(6u64, cap) == .Some(.InvalidSegmentLength)
+    assert length_rule_error(0x1000000u64, cap) == .Some(.InvalidSegmentLength)
+    assert length_rule_error(0x1000004u64, cap) == .Some(.InvalidSegmentLength)
+    // A lower profile limit is an additional explicit synthetic restriction.
+    assert length_rule_error(0x1004u64, 0x1000u64) == .Some(.InvalidSegmentLength)
+    assert length_rule_error(0x1000u64, 0x1000u64) == .None
+}
+
+test "segment data length at the 16 MiB hard cap rejects with InvalidSegmentLength" {
+    let image = with_u32_le(primary_image(), 292u64, 0x1000000u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .InvalidSegmentLength)
+}
+
+test "zero-length flash-window segment rejects at the V3 nonempty raw-range check" {
+    // The source-aligned length rule accepts data_len == 0; boundary V3
+    // requires a nonempty raw range R_i for flash-window segments, so the
+    // rejection fires at the V3 construction (InvalidSegmentLength), before
+    // checksum/digest acceptance.
+    let image = with_u32_le(primary_image(), 292u64, 0u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .InvalidSegmentLength)
+}
+
+test "below-cap aligned length passes the length rule and reaches data availability" {
+    // 0xFFFFFC is 4-aligned and below the 16 MiB hard cap, so the length rule
+    // accepts it; the parse then fails data availability (TruncatedInput),
+    // proving the length rule did not reject it (documented precedence:
+    // length rules precede availability). The derived profile raises its
+    // additional limit to the hard cap (allowed: gate is <= cap) so only the
+    // hard rules and availability apply.
+    let image = with_u32_le(primary_image(), 292u64, 0xFFFFFCu64)
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { max_segment_data_bytes: .Some(0x1000000u64), ..base }
+    expect_rejected(image, opaque_elf(), profile, .TruncatedInput)
+}
+
+test "source-aligned segment-count rule boundaries (predicate level)" {
+    // esp_image_format.c:377/:122: count must be nonzero and <= 16.
+    assert count_rule_error(16u64, 16u64) == .None
+    assert count_rule_error(2u64, 2u64) == .None
+    assert count_rule_error(0u64, 2u64) == .Some(.InvalidSegmentCount)
+    assert count_rule_error(17u64, 17u64) == .Some(.InvalidSegmentCount)
+    assert count_rule_error(2u64, 3u64) == .Some(.InvalidSegmentCount)
+}
+
+test "seventeen header segments reject with InvalidSegmentCount regardless of profile" {
+    // The hard count rule binds on the image count itself; the profile keeps
+    // a valid expectation (2) and only the expected header byte is derived so
+    // the V1 byte comparison passes and the count rule is what fires.
+    let image = with_byte(primary_image(), 1u64, 17u8)
+    let base = test_only_entry_profile()
+    let header17 = with_byte(manifest_header(), 1u64, 17u8)
+    let profile = ValidationProfile { expected_header: .Some(header17), ..base }
+    expect_rejected(image, opaque_elf(), profile, .InvalidSegmentCount)
+}
+
+// ---------------------------------------------------------------------------
+// Appdesc negatives (descriptor-relative offsets)
+// ---------------------------------------------------------------------------
+
+test "segment zero not in flash window rejects with AppdescMissing" {
+    let image = with_u32_le(primary_image(), 24u64, 0x40800000u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .AppdescMissing)
+}
+
+test "appdesc shorter than 256 bytes rejects with AppdescTooShort" {
+    let image = with_u32_le(primary_image(), 28u64, 128u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .AppdescTooShort)
+}
+
+test "bad appdesc magic rejects with AppdescMagicMismatch" {
+    let image = with_byte(primary_image(), 0x20u64, 0x33u8)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .AppdescMagicMismatch)
+}
+
+test "wrong appdesc revision fields reject with AppdescRevisionMismatch" {
+    let image = with_byte(primary_image(), 0xD0u64, 0x65u8)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .AppdescRevisionMismatch)
+}
+
+test "wrong opaque ELF bytes reject with ElfHashMismatch" {
+    let elf = with_byte(opaque_elf(), 0u64, 0xFFu8)
+    expect_rejected(primary_image(), elf, test_only_entry_profile(), .ElfHashMismatch)
+}
+
+test "wrong appdesc ELF hash field rejects with ElfHashMismatch" {
+    let image = with_byte(primary_image(), 0xB0u64, 0x00u8)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .ElfHashMismatch)
+}
+
+// ---------------------------------------------------------------------------
+// Flash-window count and alignment negatives
+// ---------------------------------------------------------------------------
+
+test "one flash-window segment rejects with FlashSegmentCountMismatch" {
+    let image = with_u32_le(primary_image(), 288u64, 0x40800000u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .FlashSegmentCountMismatch)
+}
+
+test "three flash-window segments reject with FlashSegmentCountMismatch" {
+    let base = test_only_entry_profile()
+    let header3 = with_byte(manifest_header(), 1u64, 3u8)
+    let profile = ValidationProfile {
+        expected_header: .Some(header3),
+        expected_segment_count: .Some(3u64),
+        ..base
+    }
+    expect_rejected(three_segment_image(), opaque_elf(), profile, .FlashSegmentCountMismatch)
+}
+
+test "absolute data-offset alignment failure rejects with AlignmentMismatch" {
+    let image = with_u32_le(primary_image(), 288u64, 0x42020130u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .AlignmentMismatch)
+}
+
+// ---------------------------------------------------------------------------
+// V3 mapped-range negatives
+// ---------------------------------------------------------------------------
+
+test "same-start-page mapped ranges reject with SameStartPage" {
+    let image = with_u32_le(primary_image(), 288u64, 0x42000128u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .SameStartPage)
+}
+
+test "overlapping mapped ranges with different start pages reject with MappedRangeOverlap" {
+    expect_rejected(grown_seg0_image(), opaque_elf(), test_only_entry_profile(), .MappedRangeOverlap)
+}
+
+test "extra DROM-end page collision rejects with DromEndPageCollision" {
+    let image = with_u32_le(primary_image(), 288u64, 0x42FF0128u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .DromEndPageCollision)
+}
+
+test "DROM-end page collision with mapper-supplied range rejects with DromEndPageCollision" {
+    let base = test_only_entry_profile()
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    ranges.push((0x42FF0000u64, 0x43000000u64))
+    let profile = ValidationProfile { synthetic_mapper_ranges: .Some(ranges), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .DromEndPageCollision)
+}
+
+test "mapper-supplied range overlapping a segment-mapped range rejects with MappedRangeOverlap" {
+    // V3b re-audit (conservative fail-closed extension): supplied ranges must
+    // not collide with any A_i. [0x42008000, 0x42009000) lies inside A_0 =
+    // [0x42000000, 0x42010000) and does not touch the DROM-end page.
+    let base = test_only_entry_profile()
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    ranges.push((0x42008000u64, 0x42009000u64))
+    let profile = ValidationProfile { synthetic_mapper_ranges: .Some(ranges), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .MappedRangeOverlap)
+}
+
+test "pairwise collision among mapper-supplied ranges rejects with MappedRangeOverlap" {
+    // V3b re-audit: supplied ranges must not collide with each other. Neither
+    // range touches the DROM-end page or any A_i, isolating the pairwise rule.
+    let base = test_only_entry_profile()
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    ranges.push((0x42100000u64, 0x42110000u64))
+    ranges.push((0x42108000u64, 0x42109000u64))
+    let profile = ValidationProfile { synthetic_mapper_ranges: .Some(ranges), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .MappedRangeOverlap)
+}
+
+// ---------------------------------------------------------------------------
+// V4 range/class/load negatives
+// ---------------------------------------------------------------------------
+
+test "segment range crossing the flash window boundary rejects with RangeOutsideClass" {
+    let image = with_u32_le(primary_image(), 288u64, 0x42FFFFF8u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .RangeOutsideClass)
+}
+
+test "segment address outside every declared class rejects with RangeOutsideClass" {
+    let image = with_u32_le(primary_image(), 288u64, 0x50000000u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .RangeOutsideClass)
+}
+
+test "should_load threshold violation rejects with InvalidLoadAddress" {
+    let image = with_u32_le(primary_image(), 288u64, 0x00FF0000u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .InvalidLoadAddress)
+}
+
+test "iram_seg documented destination inside load exclusion rejects with LoadExclusionViolation" {
+    // Documented design v6 §6/D-7 example: small destination strictly inside
+    // iram_seg, [0x4086B910, 0x4086B920).
+    let image = with_u32_le(primary_image(), 288u64, 0x4086B910u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .LoadExclusionViolation)
+}
+
+test "iram_loader_seg documented destination inside load exclusion rejects with LoadExclusionViolation" {
+    // Documented design v6 §6/D-7 example: small destination strictly inside
+    // iram_loader_seg, [0x4086E610, 0x4086E620).
+    let image = with_u32_le(primary_image(), 288u64, 0x4086E610u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .LoadExclusionViolation)
+}
+
+test "load exclusion start boundary destination rejects with LoadExclusionViolation" {
+    let image = with_u32_le(primary_image(), 288u64, 0x4086AD08u64)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .LoadExclusionViolation)
+}
+
+// ---------------------------------------------------------------------------
+// V6 runtime and phase negatives
+// ---------------------------------------------------------------------------
+
+test "runtime stack outside the allowed region rejects with RuntimeRangeOutside" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { runtime_stack_range: .Some((0x4086AD08u64, 0x4086BD08u64)), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .RuntimeRangeOutside)
+}
+
+test "overlapping runtime ranges reject with RuntimeRangeOverlap" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { runtime_data_range: .Some((0x40800800u64, 0x40802000u64)), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .RuntimeRangeOverlap)
+}
+
+test "load destination overlapping runtime placement rejects with PhaseConflict" {
+    // Retains two flash-window segments (binding V2 rule): the derived image
+    // adds a third RAM-class segment whose destination overlaps the runtime
+    // stack range; the profile keeps expected_flash_segment_count == 2.
+    let base = test_only_entry_profile()
+    let header3 = with_byte(manifest_header(), 1u64, 3u8)
+    let profile = ValidationProfile {
+        expected_header: .Some(header3),
+        expected_segment_count: .Some(3u64),
+        ..base
+    }
+    expect_rejected(phase_conflict_image(), opaque_elf(), profile, .PhaseConflict)
+}
+
+// ---------------------------------------------------------------------------
+// Entry negatives
+// ---------------------------------------------------------------------------
+
+test "entry outside every segment rejects with EntryOutsideSegment" {
+    let image = with_u32_le(primary_image(), 4u64, 0x42050000u64)
+    let base = test_only_entry_profile()
+    let header = with_u32_le(manifest_header(), 4u64, 0x42050000u64)
+    let profile = ValidationProfile { expected_header: .Some(header), ..base }
+    expect_rejected(image, opaque_elf(), profile, .EntryOutsideSegment)
+}
+
+test "entry outside the test-only execute range rejects with EntryNotExecutable" {
+    let base = manifest_profile()
+    let profile = ValidationProfile {
+        entry_authorization: .Some(.TestOnlyExecuteRange { start: 0x42020200u64, end: 0x42020210u64 }),
+        ..base
+    }
+    expect_rejected(primary_image(), opaque_elf(), profile, .EntryNotExecutable)
+}
+
+// ---------------------------------------------------------------------------
+// V5 checksum/digest/trailing negatives
+// ---------------------------------------------------------------------------
+
+test "bad checksum rejects with ChecksumMismatch" {
+    let image = with_byte(primary_image(), 319u64, 0x28u8)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .ChecksumMismatch)
+}
+
+test "bad appended digest rejects with DigestMismatch" {
+    let image = with_byte(primary_image(), 320u64, 0x00u8)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .DigestMismatch)
+}
+
+test "undeclared non-0xFF trailing bytes reject with TrailingBytes" {
+    let image = appended(primary_image(), [0x00u8])
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .TrailingBytes)
+}
+
+test "undeclared 0xFF trailing bytes reject with TrailingBytes" {
+    let image = appended(primary_image(), [0xFFu8])
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .TrailingBytes)
+}
+
+test "declared final padding with non-0xFF byte rejects with InvalidFinalPadding" {
+    let image = appended(primary_image(), [0x00u8])
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { declared_final_padding_len: .Some(1u64), ..base }
+    expect_rejected(image, opaque_elf(), profile, .InvalidFinalPadding)
+}
+
+test "declared final padding absent rejects with InvalidFinalPadding" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { declared_final_padding_len: .Some(1u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .InvalidFinalPadding)
+}
+
+test "declared final padding incomplete rejects with InvalidFinalPadding" {
+    let image = appended(primary_image(), [0xFFu8])
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { declared_final_padding_len: .Some(2u64), ..base }
+    expect_rejected(image, opaque_elf(), profile, .InvalidFinalPadding)
+}
+
+test "trailing bytes beyond the declared padding reject with TrailingBytes" {
+    let image = appended(primary_image(), [0xFFu8, 0xFFu8])
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { declared_final_padding_len: .Some(1u64), ..base }
+    expect_rejected(image, opaque_elf(), profile, .TrailingBytes)
+}
+
+test "wrong total consumed length rejects with ConsumedLengthMismatch" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { expected_total_consumed_length: .Some(353u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .ConsumedLengthMismatch)
+}
+
+test "wrong pre-digest consumed length rejects with ConsumedLengthMismatch" {
+    let base = test_only_entry_profile()
+    let profile = ValidationProfile { expected_pre_digest_length: .Some(319u64), ..base }
+    expect_rejected(primary_image(), opaque_elf(), profile, .ConsumedLengthMismatch)
+}
+
+test "nonzero checksum-block padding rejects with ConsumedLengthMismatch" {
+    let image = with_byte(primary_image(), 312u64, 0x01u8)
+    expect_rejected(image, opaque_elf(), test_only_entry_profile(), .ConsumedLengthMismatch)
+}
+
+// ---------------------------------------------------------------------------
+// Oracle addendum v1 acceptance controls and boundary control (A1/A2/B1/B2/C).
+// All expected values are addendum-supplied literals embedded verbatim; the
+// integrity asserts compute ACTUAL digests for comparison only.
+// ---------------------------------------------------------------------------
+
+test "A1 declared 16-byte all-0xFF tail accepted with exact addendum report" {
+    let image = a1_image()
+    // Fixture integrity against addendum-supplied literals (actuals computed
+    // for comparison only): full length 368, tail [352,368) all 0xFF and
+    // outside digest coverage, appended digest unchanged from base primary.
+    assert image.len() == 368u64
+    assert image[319u64] == 0x29u8
+    let pre = std.crypto.sha256(image.view_of()[0..320u64])
+    assert sha256_matches(pre, "31e01f59290e628ced99099f5064a4a904a8746e2f341a133f7e81aab6885018")
+    let full = std.crypto.sha256(image.view_of())
+    assert sha256_matches(full, "5376a11ab36b56eeeca2f17608baeacc749219d618268bbb6661793e8de683ea")
+    let t = 352u64
+    while t < 368u64 {
+        assert image[t] == 0xFFu8
+        t = t + 1u64
+    }
+    let input = synthetic_input(image, opaque_elf())
+    let report = validate_c6_synthetic(input, a1_profile())?
+    assert report.consumed_length == 368u64
+    assert report.pre_digest_length == 320u64
+    assert report.decoded_page_bytes == 65536u64
+    assert report.segment_count == 2u64
+    assert report.flash_segment_count == 2u64
+    assert report.checksum_byte == 0x29u8
+    assert report.digest_verified
+    assert report.elf_hash_verified
+}
+
+test "A2 declared 1-byte all-0xFF tail accepted with exact addendum report" {
+    let image = a2_image()
+    assert image.len() == 353u64
+    assert image[352u64] == 0xFFu8
+    let pre = std.crypto.sha256(image.view_of()[0..320u64])
+    assert sha256_matches(pre, "31e01f59290e628ced99099f5064a4a904a8746e2f341a133f7e81aab6885018")
+    let full = std.crypto.sha256(image.view_of())
+    assert sha256_matches(full, "25217917538cf4136dfb6d87b24260241551974c09aed26d0a6dd39784a9aed3")
+    let input = synthetic_input(image, opaque_elf())
+    let report = validate_c6_synthetic(input, a2_profile())?
+    assert report.consumed_length == 353u64
+    assert report.pre_digest_length == 320u64
+    assert report.decoded_page_bytes == 65536u64
+    assert report.segment_count == 2u64
+    assert report.flash_segment_count == 2u64
+    assert report.checksum_byte == 0x29u8
+    assert report.digest_verified
+    assert report.elf_hash_verified
+}
+
+test "B1 full-path load-exclusion lower-boundary acceptance with exact addendum report" {
+    let image = b1_image()
+    // Fixture integrity against addendum B1 literals: 384 bytes, third RAM
+    // destination [0x4086ACF8, 0x4086AD08) ends exactly at (does not overlap)
+    // the half-open exclusion, checksum 0x29 at offset 351, pre-digest 352.
+    assert image.len() == 384u64
+    assert image[351u64] == 0x29u8
+    assert read_u32_le(image.view_of(), 312u64) == 0x4086ACF8u64
+    assert read_u32_le(image.view_of(), 316u64) == 16u64
+    let pre = std.crypto.sha256(image.view_of()[0..352u64])
+    assert sha256_matches(pre, "d99cc9c327b4a51cbadf11db0658bd7c00f23f1fb865db93bf49cf9a3b8ac94d")
+    let full = std.crypto.sha256(image.view_of())
+    assert sha256_matches(full, "5eaeced591fc62bb65c0ce6b6675641397f1a25432e5c84d402e1d1eace79e84")
+    let input = synthetic_input(image, opaque_elf())
+    let report = validate_c6_synthetic(input, b1_profile())?
+    assert report.consumed_length == 384u64
+    assert report.pre_digest_length == 352u64
+    assert report.decoded_page_bytes == 65536u64
+    assert report.segment_count == 3u64
+    assert report.flash_segment_count == 2u64
+    assert report.checksum_byte == 0x29u8
+    assert report.digest_verified
+    assert report.elf_hash_verified
+}
+
+test "B2 full-path load-exclusion boundary rejection control isolates the exclusion rule" {
+    let image = b2_image()
+    // The supplied B2 digest is independently valid (addendum): prove it
+    // before rejection so the LoadExclusionViolation below isolates the
+    // exclusion rule rather than relying on a collateral digest failure.
+    assert image.len() == 384u64
+    assert image[351u64] == 0x29u8
+    assert read_u32_le(image.view_of(), 312u64) == 0x4086AD08u64
+    let pre = std.crypto.sha256(image.view_of()[0..352u64])
+    assert sha256_matches(pre, "f0e61dead7699588685fe3d069b0501ad1b7c81db9f70de99602ee3b18db5160")
+    let stored = image.view_of()[352u64..384u64]
+    assert bytes_equal(pre[0..32u64], stored)
+    let full = std.crypto.sha256(image.view_of())
+    assert sha256_matches(full, "492f5ee1aadb8dbc85dce18480f08a5af0146e3ac414c261520a50dc8f03d64a")
+    // Exact error, no partial report, unchanged input (asserted in helper).
+    expect_rejected(image, opaque_elf(), b2_profile(), .LoadExclusionViolation)
+}
+
+test "C runtime allowed-region upper-boundary acceptance is profile-only" {
+    // Unchanged base primary image/literals; only runtime_stack_range moves to
+    // [0x40869D08, 0x4086AD08), whose end equals the allowed-region upper bound.
+    let base_input = synthetic_input(primary_image(), opaque_elf())
+    let base_report = validate_c6_synthetic(base_input, test_only_entry_profile())?
+    let c_input = synthetic_input(primary_image(), opaque_elf())
+    let c_report = validate_c6_synthetic(c_input, c_profile())?
+    assert c_report == base_report
+    assert c_report.consumed_length == 352u64
+    assert c_report.pre_digest_length == 320u64
+    assert c_report.decoded_page_bytes == 65536u64
+    assert c_report.segment_count == 2u64
+    assert c_report.flash_segment_count == 2u64
+    assert c_report.checksum_byte == 0x29u8
+    assert c_report.digest_verified
+    assert c_report.elf_hash_verified
+}
+
+// ---------------------------------------------------------------------------
+// Source-guard model versus direct V4 (fixture-only, not an official-SP claim)
+// ---------------------------------------------------------------------------
+
+test "source-guard model (D-7) accepts documented iram destinations under synthetic SP while direct V4 rejects for every SP" {
+    // Design v6 §6 M-6/M-7 fixture oracle + decision record v2 D-7. Synthetic
+    // SP 0x4087E610 only (the pinned stack top, NOT an official handoff SP
+    // claim; exact official handoff SP remains OPEN). Model: half-open stack
+    // interval [sp - 0x8000, SOC_ROM_STACK_START = 0x4087E610) and dram_seg
+    // [0x40875610, 0x4087A610); sp - 0x8000 = 0x40876610.
+    assert 0x4087E610u64 - 0x8000u64 == 0x40876610u64
+    let exclusion = (0x4086AD08u64, 0x40880000u64)
+    // Documented example destinations (design v6 §6): strictly inside iram_seg
+    // and iram_loader_seg respectively.
+    let iram_seg = (0x4086B910u64, 0x4086B920u64)
+    let iram_loader_seg = (0x4086E610u64, 0x4086E620u64)
+    // The isolated source-guard model accepts both under the declared
+    // synthetic SP: they overlap neither [0x40876610, 0x4087E610) nor dram_seg.
+    assert source_guard_compare_c6(iram_seg, 0x4087E610u64)
+    assert source_guard_compare_c6(iram_loader_seg, 0x4087E610u64)
+    // Direct V4 exclusion is SP-independent (SP is not an input): both
+    // destinations are rejected for every SP, including alternates.
+    assert ranges_overlap(iram_seg, exclusion)
+    assert ranges_overlap(iram_loader_seg, exclusion)
+    // Alternate SP values make the SP-dependent model reject the same
+    // destinations (stack interval widens downward from the fixed
+    // SOC_ROM_STACK_START upper bound).
+    assert !source_guard_compare_c6(iram_seg, 0x4086B000u64)
+    assert !source_guard_compare_c6(iram_seg, 0x40870000u64)
+    assert !source_guard_compare_c6(iram_loader_seg, 0x4086B000u64)
+    // dram_seg overlap is rejected by the model; dram_seg
+    // [0x40875610, 0x4087A610) lies inside the load-phase exclusion set, so
+    // direct V4 rejects it too (defense in depth, consistent rejections).
+    let dram_overlap = (0x40875610u64, 0x40875620u64)
+    assert !source_guard_compare_c6(dram_overlap, 0x4087E610u64)
+    assert ranges_overlap(dram_overlap, exclusion)
+    // Malformed inputs fail closed: inverted range, sp below the headroom,
+    // and an inverted stack interval (sp - 0x8000 >= SOC_ROM_STACK_START,
+    // i.e. sp >= 0x4087E610 + 0x8000 = 0x4088E610).
+    assert !source_guard_compare_c6((0x4086B920u64, 0x4086B910u64), 0x4087E610u64)
+    assert !source_guard_compare_c6(iram_seg, 0x1000u64)
+    assert !source_guard_compare_c6(iram_seg, 0x4088E610u64)
+    // Documented half-open threshold arithmetic (design v6 §6): for a
+    // destination ending at 0x4086E610 the no-overlap threshold is
+    // SP >= 0x4086E610 + 0x8000 = 0x40876610.
+    let ending_at_loader_start = (0x4086E600u64, 0x4086E610u64)
+    assert source_guard_compare_c6(ending_at_loader_start, 0x40876610u64)
+    assert !source_guard_compare_c6(ending_at_loader_start, 0x4087660Fu64)
+    // The full validator path rejects both documented destinations with
+    // LoadExclusionViolation (see the iram_seg/iram_loader_seg tests), and the
+    // addendum B1 case now RUNS the full-path lower-boundary acceptance
+    // ([0x4086ACF8, 0x4086AD08) ends exactly at the half-open exclusion).
+    // Accept sides not covered by the addendum remain predicate-level only:
+    // half-open [0x4086ACF8, 0x4086AD08) does not intersect the exclusion
+    // while [0x4086AD08, 0x4086AD18) does.
+    assert !ranges_overlap((0x4086ACF8u64, 0x4086AD08u64), exclusion)
+    assert ranges_overlap((0x4086AD08u64, 0x4086AD18u64), exclusion)
+}
+
+// ---------------------------------------------------------------------------
+// V9 synthetic access-tuple registry (exact matching only)
+// ---------------------------------------------------------------------------
+
+test "V9 exact synthetic tuple-registry match succeeds" {
+    // Proves only exact synthetic tuple-registry matching. NOT static
+    // disassembly, NOT a complete MMIO/ROM inventory, NOT exact-artifact V9
+    // acceptance.
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(base_tuple())
+    assert verify_access_tuples(expected, actual, 65536u64)? == 1u64
+}
+
+test "V9 unresolved indirect tuple rejects with UnresolvedIndirect" {
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let base = base_tuple()
+    let mutated = AccessTuple { indirect: true, ..base }
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(mutated)
+    expect_tuple_rejected(expected, actual, 65536u64, .UnresolvedIndirect)
+}
+
+test "V9 page-wide allowlist rejects with PageWideAllowlist" {
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let base = base_tuple()
+    let mutated = AccessTuple { width: 65536u64, ..base }
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(mutated)
+    expect_tuple_rejected(expected, actual, 65536u64, .PageWideAllowlist)
+}
+
+test "V9 malformed tuple width rejects with InvalidTuple" {
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let base = base_tuple()
+    let mutated = AccessTuple { width: 3u64, ..base }
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(mutated)
+    expect_tuple_rejected(expected, actual, 65536u64, .InvalidTuple)
+}
+
+test "V9 misaligned tuple address rejects with InvalidTuple" {
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let base = base_tuple()
+    let mutated = AccessTuple { address: 0x60009002u64, ..base }
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(mutated)
+    expect_tuple_rejected(expected, actual, 65536u64, .InvalidTuple)
+}
+
+test "V9 tuple path mismatch rejects with TupleMismatch" {
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let base = base_tuple()
+    let mutated = AccessTuple { path: "synthetic://tuple/other", ..base }
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(mutated)
+    expect_tuple_rejected(expected, actual, 65536u64, .TupleMismatch)
+}
+
+test "V9 tuple access mismatch rejects with TupleMismatch" {
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let base = base_tuple()
+    let mutated = AccessTuple { access: .Write, ..base }
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(mutated)
+    expect_tuple_rejected(expected, actual, 65536u64, .TupleMismatch)
+}
+
+test "V9 tuple width mismatch rejects with TupleMismatch" {
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let base = base_tuple()
+    let mutated = AccessTuple { width: 8u64, ..base }
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(mutated)
+    expect_tuple_rejected(expected, actual, 65536u64, .TupleMismatch)
+}
+
+test "V9 tuple value mismatch rejects with TupleMismatch" {
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let base = base_tuple()
+    let mutated = AccessTuple { value: 0x55667788u64, ..base }
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(mutated)
+    expect_tuple_rejected(expected, actual, 65536u64, .TupleMismatch)
+}
+
+test "V9 tuple order mismatch rejects with TupleMismatch" {
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let base = base_tuple()
+    let mutated = AccessTuple { order: 1u64, ..base }
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(mutated)
+    expect_tuple_rejected(expected, actual, 65536u64, .TupleMismatch)
+}
+
+test "V9 tuple count mismatch rejects with TupleMismatch" {
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(base_tuple())
+    actual.push(base_tuple())
+    expect_tuple_rejected(expected, actual, 65536u64, .TupleMismatch)
+}
+
+test "V9 expected-side indirect tuple rejects with UnresolvedIndirect" {
+    // Side validation applies to BOTH sides; an indirect flag on either side
+    // fails closed before field comparison (documented precedence).
+    let base = base_tuple()
+    let mutated = AccessTuple { indirect: true, ..base }
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(mutated)
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(base_tuple())
+    expect_tuple_rejected(expected, actual, 65536u64, .UnresolvedIndirect)
+}
+
+test "V9 expected-side page-wide allowlist rejects with PageWideAllowlist" {
+    let base = base_tuple()
+    let mutated = AccessTuple { width: 65536u64, ..base }
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(mutated)
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(base_tuple())
+    expect_tuple_rejected(expected, actual, 65536u64, .PageWideAllowlist)
+}
+
+test "V9 expected-side malformed tuple rejects with InvalidTuple" {
+    let base = base_tuple()
+    let mutated = AccessTuple { width: 3u64, ..base }
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(mutated)
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(base_tuple())
+    expect_tuple_rejected(expected, actual, 65536u64, .InvalidTuple)
+}
+
+test "V9 indirect mismatch surfaces as UnresolvedIndirect (side validation precedence)" {
+    // The indirect flag is compared during exact matching, but side validation
+    // runs first, so a one-sided indirect flag rejects as UnresolvedIndirect
+    // on whichever side carries it (documented precedence).
+    let expected: Vec<AccessTuple> = Vec.new()
+    expected.push(base_tuple())
+    let base = base_tuple()
+    let mutated = AccessTuple { indirect: true, ..base }
+    let actual: Vec<AccessTuple> = Vec.new()
+    actual.push(mutated)
+    expect_tuple_rejected(expected, actual, 65536u64, .UnresolvedIndirect)
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-scope refusal
+// ---------------------------------------------------------------------------
+
+test "out-of-scope operations are refused with UnsupportedFeature" {
+    let outcome: Option<ValidationError> = try {
+        refuse_out_of_scope_operation("elf-parse")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert outcome == .Some(.UnsupportedFeature)
+}

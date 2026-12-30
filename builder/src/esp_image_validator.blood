@@ -1,0 +1,774 @@
+namespace blood_esp32_builder.esp_image_validator
+
+// Stage 2B pure-Blood synthetic ESP-image validator (offline, in-memory only).
+//
+// Binding scope (boundary v1.1, implementation brief v1, oracle manifest v1):
+// - Synthetic test inputs only. These are not firmware, not an exact artifact,
+//   and not boot/hardware approval. Required wording remains exactly:
+//   "static artifact intended to request off; no physical off-state claim."
+// - Pure in-memory Blood. No Fs/Process/Env/Stdio/Tty/FFI/Unsafe/MMIO/ROM/
+//   network/emulator/target-runtime use. No ELF parsing, no normalized
+//   adapter, no disassembly, no firmware generation, no physical MMU/target
+//   action. The separate opaque ELF stand-in bytes are hashed only.
+// - No project writer/parser/validator code is imported or called
+//   (no esp_image_writer, no core/src/esp_image.blood). The only shared
+//   primitive is the ordinary std.crypto.sha256 (boundary mB-4), used solely
+//   to compute ACTUAL values for comparison against main-supplied literals.
+// - Every expected value is a main-supplied literal embedded verbatim in the
+//   companion test file; this module never generates expectations.
+// - Fail-closed: checked arithmetic throughout, no traps, no saturation, no
+//   implicit defaults, no partial acceptance/report on failure, inputs are
+//   only borrowed and never mutated.
+
+/// Verbatim ValidationError catalog (implementation brief v1 section 5).
+/// Unit variants only; names are binding, especially PageSizeMismatch and
+/// EntryAuthorizationUnresolved.
+@derive(Copy, Eq, Show)
+pub enum ValidationError {
+    InvalidProfile,
+    MissingProfileField,
+    TruncatedInput,
+    HeaderMismatch,
+    InvalidSegmentCount,
+    InvalidSegmentLength,
+    AppBaseNotPageAligned,
+    AlignmentMismatch,
+    InvalidPageField,
+    PageSizeMismatch,
+    FlashSegmentCountMismatch,
+    AppdescMissing,
+    AppdescTooShort,
+    AppdescMagicMismatch,
+    AppdescRevisionMismatch,
+    SameStartPage,
+    MappedRangeOverlap,
+    DromEndPageCollision,
+    RangeOverflow,
+    RangeOutsideClass,
+    InvalidLoadAddress,
+    LoadExclusionViolation,
+    ChecksumMismatch,
+    ConsumedLengthMismatch,
+    DigestMismatch,
+    ElfHashMismatch,
+    TrailingBytes,
+    InvalidFinalPadding,
+    EntryOutsideSegment,
+    EntryAuthorizationUnresolved,
+    EntryNotExecutable,
+    RuntimeRangeOutside,
+    RuntimeRangeOverlap,
+    PhaseConflict,
+    InvalidTuple,
+    UnresolvedIndirect,
+    PageWideAllowlist,
+    TupleMismatch,
+    ArithmeticOverflow,
+    UnsupportedFeature,
+}
+
+/// Entry-authorization state carried explicitly by the profile.
+/// The default is Unresolved and fails closed.
+@derive(Copy, Eq, Show)
+pub enum EntryAuthorization {
+    /// Default state: no entry approval. Any validation requiring entry
+    /// approval fails closed with EntryAuthorizationUnresolved.
+    Unresolved,
+    /// Clearly labeled TEST-ONLY synthetic execute range. It exercises bounds
+    /// logic only; it is not production authorization and not evidence for
+    /// either entry candidate.
+    TestOnlyExecuteRange { start: u64, end: u64 },
+}
+
+/// In-memory synthetic input. The metadata path is RECORD-ONLY metadata: it is
+/// never read, opened, resolved, or dereferenced (boundary mB-8).
+pub struct SyntheticInput {
+    /// Synthetic image bytes (test input only, not firmware).
+    image_bytes: Vec<u8>,
+    /// Separate opaque exact-ELF stand-in bytes. Hashed only; never parsed.
+    opaque_elf_bytes: Vec<u8>,
+    /// Record-only metadata path string. Never read or dereferenced.
+    metadata_path: str,
+}
+
+/// Explicit validation profile. Every expectation is supplied explicitly as an
+/// Option; a missing field fails closed with MissingProfileField and an
+/// inconsistent profile with InvalidProfile. No official default is inferred.
+///
+/// Page parameters (boundary mB-2): expected_page_log2/bytes are the expected
+/// page; modeled_build_default_page_log2/bytes are a separate synthetic
+/// PROJECT CHOICE modeling the build default (not R8 evidence). Each
+/// log2/bytes pair is checked for consistency (bytes == 1 << log2) with
+/// checked arithmetic. A nonzero raw appdesc page field decodes as 1 << field
+/// and the modeled default is NOT consulted; a zero field decodes as only the
+/// explicit modeled default.
+pub struct ValidationProfile {
+    /// All 24 expected image-header bytes (V1: byte-exact, no hidden
+    /// QIO/1-MiB/40-MHz or other defaults). Must be exactly 24 bytes; byte 23
+    /// (hash_appended) must be 0 or 1.
+    expected_header: Option<Vec<u8>>,
+    /// Expected total segment count (header byte 1 must agree).
+    expected_segment_count: Option<u64>,
+    /// Expected number of segments whose segment_addr lies in the flash
+    /// window W(page) (V2: the synthetic layout requires exactly two).
+    expected_flash_segment_count: Option<u64>,
+    /// Synthetic app_base (PROJECT CHOICE, e.g. 0x10000; not partition-table
+    /// or official-configuration approval). Must satisfy app_base % page == 0.
+    app_base: Option<u64>,
+    expected_page_log2: Option<u64>,
+    expected_page_bytes: Option<u64>,
+    modeled_build_default_page_log2: Option<u64>,
+    modeled_build_default_page_bytes: Option<u64>,
+    /// Declared RAM class range for loadable destinations (synthetic C6
+    /// choice, e.g. [0x40800000, 0x40880000)).
+    ram_class_range: Option<(u64, u64)>,
+    /// Load-phase exclusion set (e.g. [0x4086AD08, 0x40880000)). Every
+    /// loadable RAM destination must directly avoid it (V4).
+    load_exclusion_range: Option<(u64, u64)>,
+    /// Runtime placement allowed region (V6 default [0x40800000, 0x4086AD08)).
+    runtime_allowed_range: Option<(u64, u64)>,
+    runtime_stack_range: Option<(u64, u64)>,
+    runtime_data_range: Option<(u64, u64)>,
+    runtime_bss_range: Option<(u64, u64)>,
+    /// Additional mapped ranges supplied to the synthetic mapper (V3b); the
+    /// extra DROM-end page must not overlap them. Empty for the manifest
+    /// profile.
+    synthetic_mapper_ranges: Option<Vec<(u64, u64)>>,
+    /// Expected appdesc magic (u32 value 0xABCD5432), descriptor-relative
+    /// +0x00.
+    expected_appdesc_magic: Option<u64>,
+    /// Expected minimum eFuse revision (u16 value), descriptor-relative +0xB0.
+    expected_min_efuse_revision: Option<u64>,
+    /// Expected maximum eFuse revision (u16 value), descriptor-relative +0xB2.
+    expected_max_efuse_revision: Option<u64>,
+    /// Main-supplied SHA-256 of the separate opaque ELF bytes (32 bytes).
+    expected_elf_sha256: Option<Vec<u8>>,
+    /// Main-supplied expected appended image SHA-256 over exactly [0, U+B)
+    /// (32 bytes).
+    expected_image_sha256: Option<Vec<u8>>,
+    /// Expected pre-digest consumed length U+B.
+    expected_pre_digest_length: Option<u64>,
+    /// Expected total consumed length including digest and any explicitly
+    /// declared accepted tail.
+    expected_total_consumed_length: Option<u64>,
+    /// Applicable segment data size limit (synthetic PROJECT CHOICE).
+    max_segment_data_bytes: Option<u64>,
+    /// Explicitly declared final padding/tail length (0 for the manifest
+    /// vectors). A declared tail must be present, exactly this long, all
+    /// 0xFF, and lies after the digest outside digest coverage.
+    declared_final_padding_len: Option<u64>,
+    /// Entry-authorization state. Default Unresolved fails closed.
+    entry_authorization: Option<EntryAuthorization>,
+}
+
+/// Validation outcome record. Failure returns no partial report.
+@derive(Copy, Eq, Show)
+pub struct ValidationReport {
+    /// Total consumed length including digest and any declared accepted tail.
+    consumed_length: u64,
+    /// Pre-digest consumed length U+B (checksum block included).
+    pre_digest_length: u64,
+    /// Decoded appdesc page size in bytes.
+    decoded_page_bytes: u64,
+    /// Total segment count from the header.
+    segment_count: u64,
+    /// Segments whose address lies in the flash window.
+    flash_segment_count: u64,
+    /// Calculated segment-data-only XOR checksum byte.
+    checksum_byte: u8,
+    /// Whether an appended image SHA-256 was present and verified.
+    digest_verified: bool,
+    /// Whether the appdesc ELF hash matched the opaque ELF bytes' SHA-256.
+    elf_hash_verified: bool,
+    /// Entry-authorization state that was applied.
+    entry_authorization: EntryAuthorization,
+}
+
+/// Synthetic access-tuple registry entry (V9 limit: exact synthetic
+/// tuple-registry matching only; not a disassembler, not a complete
+/// MMIO/ROM inventory, not exact-artifact V9 acceptance).
+@derive(Eq, Show)
+pub enum AccessKind {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+@derive(Eq, Show)
+pub struct AccessTuple {
+    /// Synthetic source path label.
+    path: str,
+    access: AccessKind,
+    /// Direct synthetic address. indirect marks an unresolved indirect
+    /// address, which must be rejected.
+    address: u64,
+    indirect: bool,
+    /// Access width in bytes; only 1, 2, 4, 8 are well-formed.
+    width: u64,
+    value: u64,
+    /// Sequence order.
+    order: u64,
+}
+
+priv enum SegmentClass { Flash, Ram }
+
+priv struct SegmentInfo {
+    h: u64,
+    addr: u64,
+    len: u64,
+    data: u64,
+    end: u64,
+    class: SegmentClass,
+}
+
+/// Unwraps a required explicit profile field; missing fails closed.
+priv fn req<T: std.Clone>(o: Option<T>) -> T fails { ValidationError } {
+    match o {
+        .Some(v) => v.clone(),
+        .None => fail .MissingProfileField,
+    }
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Half-open interval overlap: max(starts) < min(ends). Comparisons only, so
+/// no arithmetic overflow is possible here.
+priv fn ranges_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+    let start = if a.0 > b.0 { a.0 } else { b.0 }
+    let end = if a.1 < b.1 { a.1 } else { b.1 }
+    start < end
+}
+
+priv fn read_u16_le(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1u64].to_u64() << 8u64)
+}
+
+priv fn read_u32_le(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1u64].to_u64() << 8u64) | (d[at + 2u64].to_u64() << 16u64) | (d[at + 3u64].to_u64() << 24u64)
+}
+
+/// Hard source-aligned limits (design v6 §4.2; esp_image_format.c:377/:122
+/// segment count <= 16; :802-808 rejects (data_len & 3) != 0 or
+/// data_len >= 16 MiB, 16 MiB holding for C6 per :53-55). These bind
+/// regardless of profile; a profile can only add stricter explicit
+/// restrictions, never weaken them.
+priv const SEGMENT_COUNT_HARD_MAX: u64 = 16u64
+priv const SEGMENT_DATA_HARD_CAP: u64 = 0x1000000u64
+
+/// Binding V2 rule (boundary v1.1 §5; source asserts bootloader_utility.c:836
+/// `<2` and :843 `==2`): exactly two segments whose segment_addr lies in
+/// W(page). The profile records the expectation explicitly but is gated to
+/// this value, so a profile cannot authorize one or three flash segments.
+priv const FLASH_SEGMENT_COUNT_RULE: u64 = 2u64
+
+/// V5/brief section 3.2 segment-length rules, source-aligned
+/// (esp_image_format.c:802-808): reject (data_len & 3) != 0 or
+/// data_len >= 16 MiB regardless of profile. The source does NOT reject
+/// data_len == 0, so this helper does not either; the boundary's nonempty
+/// requirements are enforced separately exactly where V3 (nonempty raw range
+/// R_i for flash-window segments) and entry containment (nonempty container)
+/// require them. A lower profile limit is an additional explicit synthetic
+/// restriction.
+priv fn check_segment_length(len: u64, profile_max: u64) fails { ValidationError } {
+    if len % 4u64 != 0u64 { fail .InvalidSegmentLength }
+    if len >= SEGMENT_DATA_HARD_CAP { fail .InvalidSegmentLength }
+    if len > profile_max { fail .InvalidSegmentLength }
+}
+
+/// Header segment-count rules, source-aligned (esp_image_format.c:377/:122):
+/// count must be nonzero, at most 16, and equal the explicit profile
+/// expectation. The hard rules bind regardless of profile.
+priv fn check_segment_count(count: u64, expected: u64) fails { ValidationError } {
+    if count == 0u64 { fail .InvalidSegmentCount }
+    if count > SEGMENT_COUNT_HARD_MAX { fail .InvalidSegmentCount }
+    if count != expected { fail .InvalidSegmentCount }
+}
+
+priv fn checked_range_end(start: u64, len: u64) -> u64 fails { ValidationError } {
+    if len > std.u64.MAX - start { fail .RangeOverflow }
+    start + len
+}
+
+/// Source-guard model constants (design v6 §6 M-6/M-7 fixture oracle;
+/// decision record v2 D-7; soc.h:207-209 SOC_ROM_STACK_START;
+/// esp_image_format.c:61 STACK_LOAD_HEADROOM = 32768 = 0x8000;
+/// bootloader.ld:30-33 dram_seg start/end).
+priv const SOURCE_GUARD_STACK_HEADROOM: u64 = 0x8000u64
+priv const SOURCE_GUARD_SOC_ROM_STACK_START: u64 = 0x4087E610u64
+priv const SOURCE_GUARD_DRAM_SEG_START: u64 = 0x40875610u64
+priv const SOURCE_GUARD_DRAM_SEG_END: u64 = 0x4087A610u64
+
+/// Test-only isolated C6 source-guard comparison model (design v6 §6,
+/// decision record v2 D-7, boundary v1.1 §5 fixture). NEVER called by the
+/// acceptance path validate_c6_synthetic. Direct V4 exclusion is
+/// SP-independent and has no SP input at all.
+///
+/// Model (fixture-only, not an official-SP claim): fail closed (return false)
+/// when the destination range is malformed (empty/inverted), when
+/// synthetic_sp < 0x8000 (checked subtraction), when the half-open stack
+/// interval [sp - 0x8000, SOC_ROM_STACK_START) is malformed (inverted), when
+/// the range overlaps that stack interval, or when the range overlaps the
+/// synthetic dram_seg [0x40875610, 0x4087A610). Otherwise accept. Fixture use
+/// declares synthetic SP 0x4087E610 only (sp - 0x8000 = 0x40876610); the exact
+/// official handoff SP remains OPEN.
+pub fn source_guard_compare_c6(range: (u64, u64), synthetic_sp: u64) -> bool {
+    if range.0 >= range.1 { return false }
+    if synthetic_sp < SOURCE_GUARD_STACK_HEADROOM { return false }
+    let stack_start = synthetic_sp - SOURCE_GUARD_STACK_HEADROOM
+    if stack_start >= SOURCE_GUARD_SOC_ROM_STACK_START { return false }
+    let stack = (stack_start, SOURCE_GUARD_SOC_ROM_STACK_START)
+    if ranges_overlap(range, stack) { return false }
+    let dram_seg = (SOURCE_GUARD_DRAM_SEG_START, SOURCE_GUARD_DRAM_SEG_END)
+    if ranges_overlap(range, dram_seg) { return false }
+    true
+}
+
+/// Out-of-scope requests (ELF parsing, normalized adapter, disassembly,
+/// target/emulator execution, hardware action) are refused fail-closed with
+/// UnsupportedFeature (brief section 5 mapping). The acceptance path never
+/// calls this; it exists so the refusal boundary is explicit and testable.
+pub fn refuse_out_of_scope_operation(operation: str) fails { ValidationError } {
+    fail .UnsupportedFeature
+}
+
+/// Per-tuple well-formedness, applied to BOTH the expected and the actual
+/// side (boundary §4/§5 V9; design v6 §5 binding tuple format: no page-wide
+/// allowlists, unresolved indirect addresses fail closed). Precedence:
+/// UnresolvedIndirect, then PageWideAllowlist, then InvalidTuple.
+priv fn check_tuple_wellformed(t: AccessTuple, page_bytes: u64) fails { ValidationError } {
+    if t.indirect { fail .UnresolvedIndirect }
+    if t.width >= page_bytes { fail .PageWideAllowlist }
+    if t.width != 1u64 && t.width != 2u64 && t.width != 4u64 && t.width != 8u64 { fail .InvalidTuple }
+    if t.address % t.width != 0u64 { fail .InvalidTuple }
+}
+
+/// V9 limit: exact synthetic access-tuple registry matching only. Validates
+/// BOTH sides (unresolved indirect addresses, page-wide allowlists, and
+/// malformed tuples are rejected on either side), then requires an exact
+/// field-by-field match including the indirect flag, path, access, address,
+/// width, value, and order. Precedence: count mismatch (TupleMismatch),
+/// then per-tuple side validation on expected then actual, then exact field
+/// comparison; an indirect mismatch therefore surfaces as
+/// UnresolvedIndirect from side validation. Returns the number of matched
+/// tuples on success. Not a disassembler, not a complete MMIO/ROM inventory,
+/// not exact-artifact V9 acceptance.
+pub fn verify_access_tuples(expected: Vec<AccessTuple>, actual: Vec<AccessTuple>, page_bytes: u64) -> u64 fails { ValidationError } {
+    if expected.len() != actual.len() { fail .TupleMismatch }
+    let i = 0u64
+    while i < actual.len() {
+        check_tuple_wellformed(expected[i], page_bytes)?
+        check_tuple_wellformed(actual[i], page_bytes)?
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < actual.len() {
+        let a = actual[j]
+        let e = expected[j]
+        if a.path != e.path { fail .TupleMismatch }
+        if a.access != e.access { fail .TupleMismatch }
+        if a.address != e.address { fail .TupleMismatch }
+        if a.indirect != e.indirect { fail .TupleMismatch }
+        if a.width != e.width { fail .TupleMismatch }
+        if a.value != e.value { fail .TupleMismatch }
+        if a.order != e.order { fail .TupleMismatch }
+        j = j + 1u64
+    }
+    actual.len()
+}
+
+/// Stage 2B synthetic validator entry point (boundary section 4 interface).
+///
+/// validate_c6_synthetic(input: SyntheticInput, profile: ValidationProfile)
+///     -> ValidationReport fails { ValidationError }
+///
+/// Pure, deterministic, fail-closed. Precedence is documented at each step;
+/// page decoding and the PageSizeMismatch check occur before alignment,
+/// checksum, or digest acceptance (brief section 5).
+pub fn validate_c6_synthetic(input: SyntheticInput, profile: ValidationProfile) -> ValidationReport fails { ValidationError } {
+    // ---- Profile: every field explicit; consistency checked (InvalidProfile
+    // / MissingProfileField). ----
+    let expected_header = req(profile.expected_header)?
+    if expected_header.len() != 24u64 { fail .InvalidProfile }
+    if expected_header[23u64] != 0u8 && expected_header[23u64] != 1u8 { fail .InvalidProfile }
+    let expected_segment_count = req(profile.expected_segment_count)?
+    let expected_flash_segment_count = req(profile.expected_flash_segment_count)?
+    let app_base = req(profile.app_base)?
+    let expected_page_log2 = req(profile.expected_page_log2)?
+    let expected_page_bytes = req(profile.expected_page_bytes)?
+    let modeled_log2 = req(profile.modeled_build_default_page_log2)?
+    let modeled_bytes = req(profile.modeled_build_default_page_bytes)?
+    if expected_page_log2 >= 64u64 { fail .InvalidProfile }
+    if (1u64 << expected_page_log2) != expected_page_bytes { fail .InvalidProfile }
+    if modeled_log2 >= 64u64 { fail .InvalidProfile }
+    if (1u64 << modeled_log2) != modeled_bytes { fail .InvalidProfile }
+    let ram_class_range = req(profile.ram_class_range)?
+    let load_exclusion_range = req(profile.load_exclusion_range)?
+    let runtime_allowed_range = req(profile.runtime_allowed_range)?
+    let runtime_stack_range = req(profile.runtime_stack_range)?
+    let runtime_data_range = req(profile.runtime_data_range)?
+    let runtime_bss_range = req(profile.runtime_bss_range)?
+    let synthetic_mapper_ranges = req(profile.synthetic_mapper_ranges)?
+    let expected_appdesc_magic = req(profile.expected_appdesc_magic)?
+    let expected_min_efuse_revision = req(profile.expected_min_efuse_revision)?
+    let expected_max_efuse_revision = req(profile.expected_max_efuse_revision)?
+    let expected_elf_sha256 = req(profile.expected_elf_sha256)?
+    let expected_image_sha256 = req(profile.expected_image_sha256)?
+    let expected_pre_digest_length = req(profile.expected_pre_digest_length)?
+    let expected_total_consumed_length = req(profile.expected_total_consumed_length)?
+    let max_segment_data_bytes = req(profile.max_segment_data_bytes)?
+    let declared_final_padding_len = req(profile.declared_final_padding_len)?
+    let entry_authorization = req(profile.entry_authorization)?
+    if expected_elf_sha256.len() != 32u64 { fail .InvalidProfile }
+    if expected_image_sha256.len() != 32u64 { fail .InvalidProfile }
+    if max_segment_data_bytes == 0u64 { fail .InvalidProfile }
+    // Fail-closed profile gates: a profile can only add stricter explicit
+    // restrictions, never weaken the binding hard rules (design v6 §4.2;
+    // boundary v1.1 §5 V2 two-flash-segment rule).
+    if max_segment_data_bytes > SEGMENT_DATA_HARD_CAP { fail .InvalidProfile }
+    if expected_segment_count == 0u64 || expected_segment_count > SEGMENT_COUNT_HARD_MAX { fail .InvalidProfile }
+    if expected_flash_segment_count != FLASH_SEGMENT_COUNT_RULE { fail .InvalidProfile }
+    // Profile ranges must be well-formed (nonempty, ordered).
+    if ram_class_range.0 >= ram_class_range.1 { fail .InvalidProfile }
+    if load_exclusion_range.0 >= load_exclusion_range.1 { fail .InvalidProfile }
+    if runtime_allowed_range.0 >= runtime_allowed_range.1 { fail .InvalidProfile }
+    if runtime_stack_range.0 >= runtime_stack_range.1 { fail .InvalidProfile }
+    if runtime_data_range.0 >= runtime_data_range.1 { fail .InvalidProfile }
+    if runtime_bss_range.0 >= runtime_bss_range.1 { fail .InvalidProfile }
+    for r in synthetic_mapper_ranges.view_of() {
+        if r.0 >= r.1 { fail .InvalidProfile }
+    }
+    match entry_authorization {
+        .Unresolved => {},
+        .TestOnlyExecuteRange { start, end } => {
+            if start >= end { fail .InvalidProfile }
+        },
+    }
+
+    let image = input.image_bytes.view_of()
+
+    // ---- V1: all 24 header bytes against the explicit profile. ----
+    if image.len() < 24u64 { fail .TruncatedInput }
+    let h = 0u64
+    while h < 24u64 {
+        if image[h] != expected_header[h] { fail .HeaderMismatch }
+        h = h + 1u64
+    }
+    let header_segment_count = image[1u64].to_u64()
+    check_segment_count(header_segment_count, expected_segment_count)?
+    let entry = read_u32_le(image, 4u64)
+    let hash_appended = image[23u64] == 1u8
+
+    // ---- Segment #0 (file order) header and data. ----
+    if image.len() < 32u64 { fail .TruncatedInput }
+    let seg0_h = 24u64
+    let seg0_addr = read_u32_le(image, seg0_h)
+    let seg0_len = read_u32_le(image, seg0_h + 4u64)
+    check_segment_length(seg0_len, max_segment_data_bytes)?
+    let seg0_data = seg0_h + 8u64
+    if seg0_len > image.len() - seg0_data { fail .TruncatedInput }
+
+    // ---- V7 appdesc. All offsets here are DESCRIPTOR-RELATIVE from appdesc
+    // byte 0 (the start of segment #0 data). In the synthetic layout segment
+    // #0 data starts at image offset 0x20, so descriptor-relative +0x90 (ELF
+    // hash) lands on image-relative 0xB0; that numeric coincidence must not be
+    // confused with descriptor-relative +0xB0 (minimum eFuse revision), which
+    // is image-relative 0xD0 in this layout. ----
+    let desc = seg0_data
+    if seg0_len < 256u64 { fail .AppdescTooShort }
+    let magic = read_u32_le(image, desc)
+    if magic != expected_appdesc_magic { fail .AppdescMagicMismatch }
+
+    // ---- V2 page decode. Raw field f > 0 decodes as 1 << f (checked shift);
+    // f == 0 decodes as ONLY the profile's explicit modeled build default.
+    // PageSizeMismatch is checked here, before alignment, checksum, or digest
+    // acceptance (brief section 5). ----
+    let page_field = image[desc + 180u64].to_u64()
+    let decoded_page = if page_field > 0u64 {
+        if page_field >= 64u64 { fail .InvalidPageField }
+        1u64 << page_field
+    } else {
+        modeled_bytes
+    }
+    if decoded_page != expected_page_bytes { fail .PageSizeMismatch }
+
+    // ---- V2b flash window W(page) = [0x42000000, 0x42000000 + page*256)
+    // and V3b extra DROM-end page E(page) = W_end - page, checked. ----
+    let flash_base = 0x42000000u64
+    if decoded_page > (std.u64.MAX - flash_base) / 256u64 { fail .RangeOverflow }
+    let flash_window_end = flash_base + decoded_page * 256u64
+    let flash_window = (flash_base, flash_window_end)
+    if flash_window_end < decoded_page { fail .RangeOverflow }
+    let drom_end_range = (flash_window_end - decoded_page, flash_window_end)
+
+    // Segment #0 must lie in the flash window and its full raw range must be
+    // contained in it (V2/V4 class containment).
+    if seg0_addr < flash_window.0 || seg0_addr >= flash_window.1 { fail .AppdescMissing }
+    let seg0_end = checked_range_end(seg0_addr, seg0_len)?
+    if seg0_end > flash_window.1 { fail .RangeOutsideClass }
+
+    // app_base must be page-aligned (V2 writer-equivalence precondition).
+    if app_base % decoded_page != 0u64 { fail .AppBaseNotPageAligned }
+
+    // Appdesc revision fields, descriptor-relative +0xB0 / +0xB2.
+    let min_rev = read_u16_le(image, desc + 176u64)
+    let max_rev = read_u16_le(image, desc + 178u64)
+    if min_rev != expected_min_efuse_revision { fail .AppdescRevisionMismatch }
+    if max_rev != expected_max_efuse_revision { fail .AppdescRevisionMismatch }
+
+    // Appdesc ELF hash, descriptor-relative +0x90 (144), 32 bytes: must equal
+    // the SHA-256 of the separate opaque ELF bytes (hashed only, never
+    // parsed) and the main-supplied profile literal.
+    let computed_elf_hash = std.crypto.sha256(input.opaque_elf_bytes.view_of())
+    let appdesc_elf_hash = image[desc + 144u64 .. desc + 176u64]
+    if !bytes_equal(appdesc_elf_hash, computed_elf_hash[0..32u64]) { fail .ElfHashMismatch }
+    if !bytes_equal(computed_elf_hash[0..32u64], expected_elf_sha256.view_of()) { fail .ElfHashMismatch }
+
+    // ---- Remaining segments (file order). Per-segment V4 checks here:
+    // should_load threshold, declared-class full-range containment, and the
+    // load-phase exclusion for loadable RAM destinations. Precedence:
+    // should_load (InvalidLoadAddress) before class containment
+    // (RangeOutsideClass) before load exclusion (LoadExclusionViolation). ----
+    let segments: Vec<SegmentInfo> = Vec.new()
+    segments.push(SegmentInfo { h: seg0_h, addr: seg0_addr, len: seg0_len, data: seg0_data, end: seg0_end, class: .Flash })
+    let offset = seg0_data + seg0_len
+    let index = 1u64
+    while index < header_segment_count {
+        if image.len() - offset < 8u64 { fail .TruncatedInput }
+        let seg_h = offset
+        let addr = read_u32_le(image, seg_h)
+        let len = read_u32_le(image, seg_h + 4u64)
+        check_segment_length(len, max_segment_data_bytes)?
+        let data = seg_h + 8u64
+        if len > image.len() - data { fail .TruncatedInput }
+        if addr < 0x10000000u64 { fail .InvalidLoadAddress }
+        let end = checked_range_end(addr, len)?
+        let class = if addr >= flash_window.0 && addr < flash_window.1 {
+            if end > flash_window.1 { fail .RangeOutsideClass }
+            SegmentClass.Flash
+        } else if addr >= ram_class_range.0 && addr < ram_class_range.1 {
+            if end > ram_class_range.1 { fail .RangeOutsideClass }
+            if ranges_overlap((addr, end), load_exclusion_range) { fail .LoadExclusionViolation }
+            SegmentClass.Ram
+        } else {
+            fail .RangeOutsideClass
+        }
+        segments.push(SegmentInfo { h: seg_h, addr, len, data, end, class })
+        offset = data + len
+        index = index + 1u64
+    }
+    let u = offset
+
+    // ---- V2: exactly two segments whose segment_addr lies in W(page)
+    // (binding rule; source asserts bootloader_utility.c:836/:843). The
+    // profile field is gated to exactly 2 above, so this comparison is
+    // exactly the binding == 2 rule and a profile cannot weaken it. ----
+    let flash_count = 0u64
+    for s in segments.view_of() {
+        if s.addr >= flash_window.0 && s.addr < flash_window.1 {
+            flash_count = flash_count + 1u64
+        }
+    }
+    if flash_count != expected_flash_segment_count { fail .FlashSegmentCountMismatch }
+
+    // ---- V2/V2b absolute data-offset alignment, flash-window segments only:
+    // (app_base + H + 8) mod page == segment_addr mod page. ----
+    for s in segments.view_of() {
+        if s.addr >= flash_window.0 && s.addr < flash_window.1 {
+            if s.h > std.u64.MAX - 8u64 { fail .ArithmeticOverflow }
+            let t = s.h + 8u64
+            if app_base > std.u64.MAX - t { fail .ArithmeticOverflow }
+            let absolute = app_base + t
+            if absolute % decoded_page != s.addr % decoded_page { fail .AlignmentMismatch }
+        }
+    }
+
+    // ---- V3 mapped ranges for flash-window segments:
+    // R_i = [addr, addr + size), A_i = [align_down(addr, page),
+    // align_up(addr + size, page)), checked half-open arithmetic. This
+    // align-down/align-up construction is the explicit conservative
+    // synthetic PROJECT CHOICE for making V3 testable; it is not a claim of
+    // byte-parity with mmu_hal_map_region. ----
+    let mapped: Vec<(u64, u64)> = Vec.new()
+    for s in segments.view_of() {
+        if s.addr >= flash_window.0 && s.addr < flash_window.1 {
+            // Boundary V3 requires a checked, NONEMPTY raw range R_i for each
+            // flash-window segment; a zero-length flash-window segment fails
+            // here (the source-aligned length rule itself does not reject
+            // data_len == 0).
+            if s.len == 0u64 { fail .InvalidSegmentLength }
+            let a_start = s.addr - (s.addr % decoded_page)
+            let rem = s.end % decoded_page
+            let a_end = if rem == 0u64 {
+                s.end
+            } else {
+                if s.end > std.u64.MAX - (decoded_page - rem) { fail .RangeOverflow }
+                s.end + (decoded_page - rem)
+            }
+            mapped.push((a_start, a_end))
+        }
+    }
+    // V3a: same-start-page diagnostic case first, then the general half-open
+    // overlap rule; the special case must not replace or weaken the general
+    // check.
+    let i = 0u64
+    while i < mapped.len() {
+        let j = i + 1u64
+        while j < mapped.len() {
+            if mapped[i].0 == mapped[j].0 { fail .SameStartPage }
+            if ranges_overlap(mapped[i], mapped[j]) { fail .MappedRangeOverlap }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    // V3b: extra DROM-end page collision (stricter synthetic PROJECT CHOICE,
+    // not esptool parity) against every mapped range and any other mapped
+    // range supplied to the synthetic mapper. No physical MMU programming.
+    for m in mapped.view_of() {
+        if ranges_overlap(m, drom_end_range) { fail .DromEndPageCollision }
+    }
+    for m in synthetic_mapper_ranges.view_of() {
+        if ranges_overlap(m, drom_end_range) { fail .DromEndPageCollision }
+    }
+    // V3b re-audit (conservative fail-closed extension, documented synthetic
+    // PROJECT CHOICE): supplied mapper ranges must also not collide with any
+    // segment-mapped range A_i or with each other. Precedence: DROM-end
+    // collisions above fire first; these range-range collisions map to
+    // MappedRangeOverlap.
+    let mi = 0u64
+    while mi < synthetic_mapper_ranges.len() {
+        for m in mapped.view_of() {
+            if ranges_overlap(synthetic_mapper_ranges[mi], m) { fail .MappedRangeOverlap }
+        }
+        let mj = mi + 1u64
+        while mj < synthetic_mapper_ranges.len() {
+            if ranges_overlap(synthetic_mapper_ranges[mi], synthetic_mapper_ranges[mj]) { fail .MappedRangeOverlap }
+            mj = mj + 1u64
+        }
+        mi = mi + 1u64
+    }
+
+    // ---- V6 runtime stack/data/BSS: inside the allowed runtime region,
+    // mutually non-overlapping, and distinct from load-time destinations. ----
+    if runtime_stack_range.0 < runtime_allowed_range.0 || runtime_stack_range.1 > runtime_allowed_range.1 { fail .RuntimeRangeOutside }
+    if runtime_data_range.0 < runtime_allowed_range.0 || runtime_data_range.1 > runtime_allowed_range.1 { fail .RuntimeRangeOutside }
+    if runtime_bss_range.0 < runtime_allowed_range.0 || runtime_bss_range.1 > runtime_allowed_range.1 { fail .RuntimeRangeOutside }
+    if ranges_overlap(runtime_stack_range, runtime_data_range) { fail .RuntimeRangeOverlap }
+    if ranges_overlap(runtime_stack_range, runtime_bss_range) { fail .RuntimeRangeOverlap }
+    if ranges_overlap(runtime_data_range, runtime_bss_range) { fail .RuntimeRangeOverlap }
+    // Phase separation: load-time RAM destinations must not overlap runtime
+    // placements (load-vs-runtime phase confusion). Flash-class (DROM)
+    // destinations are not RAM loads and are exempt.
+    for s in segments.view_of() {
+        if s.class is .Ram {
+            let destination = (s.addr, s.end)
+            if ranges_overlap(destination, runtime_stack_range) { fail .PhaseConflict }
+            if ranges_overlap(destination, runtime_data_range) { fail .PhaseConflict }
+            if ranges_overlap(destination, runtime_bss_range) { fail .PhaseConflict }
+        }
+    }
+
+    // ---- Entry containment and authorization. Default authorization is
+    // Unresolved and fails closed with EntryAuthorizationUnresolved. The
+    // test-only execute range is not production approval. ----
+    let contained = false
+    for s in segments.view_of() {
+        if entry >= s.addr && entry < s.end { contained = true }
+    }
+    if !contained { fail .EntryOutsideSegment }
+    match entry_authorization {
+        .Unresolved => fail .EntryAuthorizationUnresolved,
+        .TestOnlyExecuteRange { start, end } => {
+            if entry < start || entry >= end { fail .EntryNotExecutable }
+        },
+    }
+
+    // ---- V5/brief section 3.4 checksum block: B = align_up(U + 1, 16) - U
+    // with checked file-offset arithmetic; bytes before the last byte are
+    // zero; the checksum byte sits at U + B - 1. ----
+    if u >= std.u64.MAX { fail .ArithmeticOverflow }
+    let u_plus_1 = u + 1u64
+    let rem16 = u_plus_1 % 16u64
+    let pad = if rem16 == 0u64 { 0u64 } else { 16u64 - rem16 }
+    if u_plus_1 > std.u64.MAX - pad { fail .ArithmeticOverflow }
+    let block_end = u_plus_1 + pad
+    let b = block_end - u
+    if b > image.len() - u { fail .TruncatedInput }
+    let p = u
+    while p < block_end - 1u64 {
+        if image[p] != 0u8 { fail .ConsumedLengthMismatch }
+        p = p + 1u64
+    }
+
+    // ---- V5/brief section 3.1-3.3 checksum: segment-data-only XOR
+    // initialized to 0xEF. Byte-wise XOR over exactly the segment-data bytes
+    // is equivalent to the pinned word-XOR-plus-fold because every data
+    // length is a multiple of four (enforced above). Image header, segment
+    // headers, checksum-block padding, the checksum byte itself, the appended
+    // digest, and final padding are all excluded; any declared padding
+    // segment's DATA would be included (none exist in the manifest vectors).
+    let checksum = 0xEFu8
+    for s in segments.view_of() {
+        let d = s.data
+        while d < s.data + s.len {
+            checksum = checksum ^ image[d]
+            d = d + 1u64
+        }
+    }
+    if checksum != image[block_end - 1u64] { fail .ChecksumMismatch }
+
+    // ---- V5/brief section 3.5 appended SHA-256 over exactly [0, U+B),
+    // including zero checksum-block padding and the checksum byte. ----
+    let pre_digest_length = block_end
+    let consumed = block_end
+    if hash_appended {
+        if 32u64 > image.len() - block_end { fail .TruncatedInput }
+        let computed_digest = std.crypto.sha256(image[0..block_end])
+        let stored_digest = image[block_end .. block_end + 32u64]
+        if !bytes_equal(computed_digest[0..32u64], stored_digest) { fail .DigestMismatch }
+        if !bytes_equal(computed_digest[0..32u64], expected_image_sha256.view_of()) { fail .DigestMismatch }
+        consumed = block_end + 32u64
+    }
+
+    // ---- V5 trailing policy. Undeclared trailing bytes reject (TrailingBytes),
+    // including undeclared 0xFF bytes. A declared final tail must be present,
+    // exactly the declared length, all 0xFF, and lies after the digest outside
+    // digest coverage [0, U+B). ----
+    let extra = image.len() - consumed
+    if extra > 0u64 {
+        if declared_final_padding_len == 0u64 { fail .TrailingBytes }
+        if extra > declared_final_padding_len { fail .TrailingBytes }
+        if extra < declared_final_padding_len { fail .InvalidFinalPadding }
+        let t = consumed
+        while t < image.len() {
+            if image[t] != 0xFFu8 { fail .InvalidFinalPadding }
+            t = t + 1u64
+        }
+    } else if declared_final_padding_len > 0u64 {
+        fail .InvalidFinalPadding
+    }
+
+    // ---- Consumed-length consistency with the explicit profile. ----
+    if pre_digest_length != expected_pre_digest_length { fail .ConsumedLengthMismatch }
+    let total_consumed = consumed + extra
+    if total_consumed != expected_total_consumed_length { fail .ConsumedLengthMismatch }
+
+    ValidationReport {
+        consumed_length: total_consumed,
+        pre_digest_length,
+        decoded_page_bytes: decoded_page,
+        segment_count: header_segment_count,
+        flash_segment_count: flash_count,
+        checksum_byte: checksum,
+        digest_verified: hash_appended,
+        elf_hash_verified: true,
+        entry_authorization,
+    }
+}
