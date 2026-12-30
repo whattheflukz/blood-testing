@@ -1,0 +1,126 @@
+namespace blood_esp32_flasher_plan
+
+// Pure ceiling timeout scaler (isolated offline increment S5A).
+//
+// This module is generic checked integer arithmetic only. It reads no clock
+// and uses no Fs/Env/Stdio/Tty/Clock/Process/FFI/Unsafe/network/hardware or
+// runtime service; the package stays caps [] with its sole existing
+// blood_esp32_core dependency unchanged. It is NOT wired to
+// flasher_transport's tty_timeout_per_mb and changes no existing transport
+// behavior; replacing or wiring that timeout is a separate later review.
+//
+// Explicitly out of scope here (all remain unresolved): monotonic clock
+// reads, absolute deadlines, slow-drip handling, the 100 ms first-SYNC
+// response exception, any outer T_outer, supervisor behavior, and human
+// power-removal handling.
+//
+// The rate/clamp constants below are candidate reference values for
+// independent test vectors, not measured hardware behavior and not an
+// approved timeout policy.
+//
+// Normative arithmetic (DECIMAL_MB = 1_000_000; continuous decimal MB, no
+// whole-MiB rounding):
+//   q = size_bytes / DECIMAL_MB, r = size_bytes % DECIMAL_MB
+//   part1 = rate_per_mb_ns * q   (checked; skipped when q == 0)
+//   product = rate_per_mb_ns * r (checked; skipped when r == 0)
+//   part2 = ceil_div(product, DECIMAL_MB)
+//   raw = part1 + part2          (checked)
+//   scaled = min(max(raw, min_ns), max_ns)
+// ceil_div(a, b) = a / b + (a % b == 0 ? 0 : 1) for b > 0; the
+// overflow-prone (a + b - 1) / b form is never used. Every multiply/add is
+// checked, a large rate with r == 0 never fails a remainder-product check,
+// min_ns > max_ns is rejected BEFORE any scaling, and the clamp is applied
+// only after the checked raw computation, so any exact raw overflow fails
+// closed even when a clamp could have hidden it. There is no silent
+// saturation. Failure returns no success value.
+
+// Candidate default lower clamp (3 s). Reference value only.
+pub const DEFAULT_TIMEOUT_NS: u64 = 3_000_000_000u64
+// Candidate upper clamp (240 s). Reference value only.
+pub const MAX_TIMEOUT_NS: u64 = 240_000_000_000u64
+// Candidate erase rate (40e9 ns/MB). Reference value only.
+pub const ERASE_RATE_NS_PER_MB: u64 = 40_000_000_000u64
+// Candidate MD5 rate (8e9 ns/MB). Reference value only.
+pub const MD5_RATE_NS_PER_MB: u64 = 8_000_000_000u64
+// Decimal bytes per MB used by the scaler (continuous, not MiB).
+pub const DECIMAL_MB: u64 = 1_000_000u64
+
+/// Precise pure-scaling failures.
+@derive(Show)
+pub enum TimeoutScaleError {
+    /// min_ns > max_ns; rejected before any scaling arithmetic.
+    InvalidClamp { min_ns: u64, max_ns: u64 },
+    /// A checked multiply/add overflowed. `detail` names the exact step:
+    /// "quotient product" (rate_per_mb_ns * q), "remainder product"
+    /// (rate_per_mb_ns * r), or "final sum" (part1 + part2).
+    ArithmeticOverflow { detail: str },
+}
+
+/// Ceiling division for b > 0: a / b plus one exactly when a % b != 0.
+/// Deliberately NOT (a + b - 1) / b, which can overflow near the u64 max.
+priv fn ceil_div(a: u64, b: u64) -> u64 {
+    let round_up: u64 = if a % b == 0u64 { 0u64 } else { 1u64 }
+    a / b + round_up
+}
+
+/// Checked multiplication that reports the named step on overflow.
+priv fn timeout_checked_mul(a: u64, b: u64, detail: str) -> u64 fails { TimeoutScaleError } {
+    if a != 0u64 && b > 0xFFFF_FFFF_FFFF_FFFFu64 / a {
+        fail .ArithmeticOverflow { detail: detail.clone() }
+    }
+    a * b
+}
+
+/// Checked addition that reports the named step on overflow.
+priv fn timeout_checked_add(a: u64, b: u64, detail: str) -> u64 fails { TimeoutScaleError } {
+    if a > 0xFFFF_FFFF_FFFF_FFFFu64 - b {
+        fail .ArithmeticOverflow { detail: detail.clone() }
+    }
+    a + b
+}
+
+/// Exact unclamped ceiling timeout in ns for `size_bytes` at `rate_per_mb_ns`
+/// ns per decimal MB. Every multiply/add is checked; any exact overflow
+/// fails closed with the precise step named in the error.
+pub fn timeout_raw_ceiling(rate_per_mb_ns: u64, size_bytes: u64) -> u64 fails { TimeoutScaleError } {
+    let q: u64 = size_bytes / DECIMAL_MB
+    let r: u64 = size_bytes % DECIMAL_MB
+    // The quotient product exists only when q != 0, so a large rate with
+    // q == 0 never fails a check for a product that is never needed.
+    let part1: u64 = if q == 0u64 {
+        0u64
+    } else {
+        timeout_checked_mul(rate_per_mb_ns, q, "quotient product")?
+    }
+    // Likewise the remainder product exists only when r != 0, so a large
+    // rate with r == 0 (for example size 1_000_000) is never spuriously
+    // rejected by a remainder-product check.
+    let part2: u64 = if r == 0u64 {
+        0u64
+    } else {
+        let product: u64 = timeout_checked_mul(rate_per_mb_ns, r, "remainder product")?
+        ceil_div(product, DECIMAL_MB)
+    }
+    timeout_checked_add(part1, part2, "final sum")?
+}
+
+/// Clamped ceiling timeout: min(max(raw, min_ns), max_ns).
+///
+/// min_ns > max_ns fails with InvalidClamp BEFORE any scaling arithmetic.
+/// The clamp is applied only after the checked raw computation, so an exact
+/// raw overflow fails even when the clamp could have hidden it (min_ns ==
+/// max_ns included). Zero rate or zero size yields raw 0 and therefore
+/// min_ns after clamping.
+pub fn timeout_scaled_ceiling(
+    rate_per_mb_ns: u64,
+    size_bytes: u64,
+    min_ns: u64,
+    max_ns: u64,
+) -> u64 fails { TimeoutScaleError } {
+    if min_ns > max_ns {
+        fail .InvalidClamp { min_ns: min_ns, max_ns: max_ns }
+    }
+    let raw: u64 = timeout_raw_ceiling(rate_per_mb_ns, size_bytes)?
+    let raised: u64 = if raw < min_ns { min_ns } else { raw }
+    if raised > max_ns { max_ns } else { raised }
+}

@@ -1,0 +1,355 @@
+namespace blood_esp32_flasher_plan
+
+// Pure in-memory tests for the isolated offline S5A ceiling timeout scaler.
+//
+// Every expected value below is an independent literal taken from the S5A
+// design tables or from direct integer arithmetic; no expectation is computed
+// with the production functions. Inputs are plain in-memory u64 literals.
+// These tests use no filesystem, env, clock, stdio, tty, process, FFI,
+// unsafe, network, or hardware service.
+//
+// U abbreviates 2^64 - 1, the largest u64, for the large-rate vectors.
+priv const U: u64 = 18_446_744_073_709_551_615u64
+
+// --- Reference constants pinned against independent literals ---
+
+test "timeout reference constants equal design literals" {
+    assert DEFAULT_TIMEOUT_NS == 3_000_000_000u64
+    assert MAX_TIMEOUT_NS == 240_000_000_000u64
+    assert ERASE_RATE_NS_PER_MB == 40_000_000_000u64
+    assert MD5_RATE_NS_PER_MB == 8_000_000_000u64
+    assert DECIMAL_MB == 1_000_000u64
+}
+
+// --- Erase rate 40e9 ns/MB, clamps 3 s / 240 s: every design-table row ---
+
+test "timeout erase rate 40e9 raw and scaled vectors match design table" {
+    let r0: u64 = timeout_raw_ceiling(40_000_000_000u64, 0u64)?
+    let s0: u64 = timeout_scaled_ceiling(40_000_000_000u64, 0u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r0 == 0u64
+    assert s0 == 3_000_000_000u64
+
+    let r1: u64 = timeout_raw_ceiling(40_000_000_000u64, 1u64)?
+    let s1: u64 = timeout_scaled_ceiling(40_000_000_000u64, 1u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r1 == 40_000u64
+    assert s1 == 3_000_000_000u64
+
+    let r2: u64 = timeout_raw_ceiling(40_000_000_000u64, 74_999u64)?
+    let s2: u64 = timeout_scaled_ceiling(40_000_000_000u64, 74_999u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r2 == 2_999_960_000u64
+    assert s2 == 3_000_000_000u64
+
+    let r3: u64 = timeout_raw_ceiling(40_000_000_000u64, 75_000u64)?
+    let s3: u64 = timeout_scaled_ceiling(40_000_000_000u64, 75_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r3 == 3_000_000_000u64
+    assert s3 == 3_000_000_000u64
+
+    let r4: u64 = timeout_raw_ceiling(40_000_000_000u64, 75_001u64)?
+    let s4: u64 = timeout_scaled_ceiling(40_000_000_000u64, 75_001u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r4 == 3_000_040_000u64
+    assert s4 == 3_000_040_000u64
+
+    let r5: u64 = timeout_raw_ceiling(40_000_000_000u64, 500_000u64)?
+    let s5: u64 = timeout_scaled_ceiling(40_000_000_000u64, 500_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r5 == 20_000_000_000u64
+    assert s5 == 20_000_000_000u64
+
+    let r6: u64 = timeout_raw_ceiling(40_000_000_000u64, 1_000_000u64)?
+    let s6: u64 = timeout_scaled_ceiling(40_000_000_000u64, 1_000_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r6 == 40_000_000_000u64
+    assert s6 == 40_000_000_000u64
+
+    let r7: u64 = timeout_raw_ceiling(40_000_000_000u64, 2_000_000u64)?
+    let s7: u64 = timeout_scaled_ceiling(40_000_000_000u64, 2_000_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r7 == 80_000_000_000u64
+    assert s7 == 80_000_000_000u64
+
+    let r8: u64 = timeout_raw_ceiling(40_000_000_000u64, 6_000_000u64)?
+    let s8: u64 = timeout_scaled_ceiling(40_000_000_000u64, 6_000_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r8 == 240_000_000_000u64
+    assert s8 == 240_000_000_000u64
+
+    let r9: u64 = timeout_raw_ceiling(40_000_000_000u64, 6_000_001u64)?
+    let s9: u64 = timeout_scaled_ceiling(40_000_000_000u64, 6_000_001u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r9 == 240_000_040_000u64
+    assert s9 == 240_000_000_000u64
+
+    let r10: u64 = timeout_raw_ceiling(40_000_000_000u64, 16_777_216u64)?
+    let s10: u64 = timeout_scaled_ceiling(40_000_000_000u64, 16_777_216u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r10 == 671_088_640_000u64
+    assert s10 == 240_000_000_000u64
+}
+
+// --- MD5 rate 8e9 ns/MB, clamps 3 s / 240 s: every design-table row ---
+
+test "timeout MD5 rate 8e9 raw and scaled vectors match design table" {
+    let r0: u64 = timeout_raw_ceiling(8_000_000_000u64, 1u64)?
+    let s0: u64 = timeout_scaled_ceiling(8_000_000_000u64, 1u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r0 == 8_000u64
+    assert s0 == 3_000_000_000u64
+
+    let r1: u64 = timeout_raw_ceiling(8_000_000_000u64, 374_999u64)?
+    let s1: u64 = timeout_scaled_ceiling(8_000_000_000u64, 374_999u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r1 == 2_999_992_000u64
+    assert s1 == 3_000_000_000u64
+
+    let r2: u64 = timeout_raw_ceiling(8_000_000_000u64, 375_000u64)?
+    let s2: u64 = timeout_scaled_ceiling(8_000_000_000u64, 375_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r2 == 3_000_000_000u64
+    assert s2 == 3_000_000_000u64
+
+    let r3: u64 = timeout_raw_ceiling(8_000_000_000u64, 375_001u64)?
+    let s3: u64 = timeout_scaled_ceiling(8_000_000_000u64, 375_001u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r3 == 3_000_008_000u64
+    assert s3 == 3_000_008_000u64
+
+    let r4: u64 = timeout_raw_ceiling(8_000_000_000u64, 1_000_000u64)?
+    let s4: u64 = timeout_scaled_ceiling(8_000_000_000u64, 1_000_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r4 == 8_000_000_000u64
+    assert s4 == 8_000_000_000u64
+
+    let r5: u64 = timeout_raw_ceiling(8_000_000_000u64, 30_000_000u64)?
+    let s5: u64 = timeout_scaled_ceiling(8_000_000_000u64, 30_000_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r5 == 240_000_000_000u64
+    assert s5 == 240_000_000_000u64
+
+    let r6: u64 = timeout_raw_ceiling(8_000_000_000u64, 30_000_001u64)?
+    let s6: u64 = timeout_scaled_ceiling(8_000_000_000u64, 30_000_001u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert r6 == 240_000_008_000u64
+    assert s6 == 240_000_000_000u64
+}
+
+// --- Ceiling semantics: never shorter than the ideal rational value ---
+
+test "timeout raw ceiling never truncates" {
+    // rate 3, size 333_334: ideal 1.000002 ns, ceiling 2 (truncation gives 1).
+    let a: u64 = timeout_raw_ceiling(3u64, 333_334u64)?
+    assert a == 2u64
+    // rate 3, size 333_333: ideal 0.999999 ns, ceiling 1 (truncation gives 0).
+    let b: u64 = timeout_raw_ceiling(3u64, 333_333u64)?
+    assert b == 1u64
+    // rate 1, size 1: ideal 0.000001 ns, ceiling 1 (truncation gives 0).
+    let c: u64 = timeout_raw_ceiling(1u64, 1u64)?
+    assert c == 1u64
+    let d: u64 = timeout_raw_ceiling(1u64, 999_999u64)?
+    assert d == 1u64
+    let e: u64 = timeout_raw_ceiling(1u64, 1_000_000u64)?
+    assert e == 1u64
+    // rate 7, size 1_000_001: part1 7 + ceiling remainder 1 = 8.
+    let f: u64 = timeout_raw_ceiling(7u64, 1_000_001u64)?
+    assert f == 8u64
+    // Rates divisible by 1e6 coincide with truncation FOR THOSE RATES ONLY.
+    let g: u64 = timeout_raw_ceiling(40_000_000_000u64, 1u64)?
+    assert g == 40_000u64
+    let h: u64 = timeout_raw_ceiling(8_000_000_000u64, 1u64)?
+    assert h == 8_000u64
+}
+
+// --- Zero rate or zero size: raw 0, then the min clamp ---
+
+test "timeout zero rate or zero size gives raw zero then min clamp" {
+    let a: u64 = timeout_raw_ceiling(0u64, 0u64)?
+    assert a == 0u64
+    let b: u64 = timeout_raw_ceiling(0u64, 123_456u64)?
+    assert b == 0u64
+    let c: u64 = timeout_raw_ceiling(123_456u64, 0u64)?
+    assert c == 0u64
+    let d: u64 = timeout_raw_ceiling(U, 0u64)?
+    assert d == 0u64
+    let e: u64 = timeout_scaled_ceiling(0u64, 0u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert e == 3_000_000_000u64
+    let f: u64 = timeout_scaled_ceiling(0u64, 1u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert f == 3_000_000_000u64
+    let g: u64 = timeout_scaled_ceiling(0u64, 5u64, 7u64, 9u64)?
+    assert g == 7u64
+    let h: u64 = timeout_scaled_ceiling(5u64, 0u64, 7u64, 9u64)?
+    assert h == 7u64
+    let i: u64 = timeout_scaled_ceiling(0u64, 0u64, 0u64, 0u64)?
+    assert i == 0u64
+}
+
+// --- min == max accepted; min > max rejected before scaling ---
+
+test "timeout min equals max accepted and min greater than max is InvalidClamp" {
+    let a: u64 = timeout_scaled_ceiling(40_000_000_000u64, 1_000_000u64, 7u64, 7u64)?
+    assert a == 7u64
+    let b: u64 = timeout_scaled_ceiling(0u64, 0u64, 7u64, 7u64)?
+    assert b == 7u64
+    let c: u64 = timeout_scaled_ceiling(8_000_000_000u64, 30_000_000u64, 240_000_000_000u64, 240_000_000_000u64)?
+    assert c == 240_000_000_000u64
+    let d: u64 = timeout_scaled_ceiling(3u64, 333_334u64, 2u64, 2u64)?
+    assert d == 2u64
+
+    let e: bool = try {
+        let _ = timeout_scaled_ceiling(1u64, 1u64, 5u64, 4u64)?
+        false
+    } catch {
+        TimeoutScaleError.InvalidClamp { min_ns, max_ns } => min_ns == 5u64 && max_ns == 4u64,
+        _ => ?,
+    }
+    assert e
+
+    let f: bool = try {
+        let _ = timeout_scaled_ceiling(0u64, 0u64, 10u64, 3u64)?
+        false
+    } catch {
+        TimeoutScaleError.InvalidClamp { min_ns, max_ns } => min_ns == 10u64 && max_ns == 3u64,
+        _ => ?,
+    }
+    assert f
+
+    // InvalidClamp precedence: this input would also overflow the quotient
+    // product, but the clamp check runs before any scaling arithmetic.
+    let g: bool = try {
+        let _ = timeout_scaled_ceiling(U, 2_000_000u64, 2u64, 1u64)?
+        false
+    } catch {
+        TimeoutScaleError.InvalidClamp { min_ns, max_ns } => min_ns == 2u64 && max_ns == 1u64,
+        _ => ?,
+    }
+    assert g
+}
+
+// --- raw exactly equal to min or max preserves the boundary value ---
+
+test "timeout raw equal to min or max preserves the boundary value" {
+    // raw == min == 3_000_000_000.
+    let a: u64 = timeout_scaled_ceiling(40_000_000_000u64, 75_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert a == 3_000_000_000u64
+    // raw == max == 240_000_000_000 (cap boundary).
+    let b: u64 = timeout_scaled_ceiling(40_000_000_000u64, 6_000_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert b == 240_000_000_000u64
+    let c: u64 = timeout_scaled_ceiling(1u64, 1u64, 1u64, 100u64)?
+    assert c == 1u64
+    let d: u64 = timeout_scaled_ceiling(1u64, 1u64, 0u64, 1u64)?
+    assert d == 1u64
+    let e: u64 = timeout_scaled_ceiling(3u64, 333_334u64, 0u64, 2u64)?
+    assert e == 2u64
+    let f: u64 = timeout_scaled_ceiling(3u64, 333_334u64, 2u64, 100u64)?
+    assert f == 2u64
+}
+
+// --- Large rate with r == 0 must not spuriously fail a remainder check ---
+
+test "timeout large rate with zero remainder keeps exact raw and clamps" {
+    // q = 1, r = 0: no remainder product exists; raw is exactly U.
+    let a: u64 = timeout_raw_ceiling(U, 1_000_000u64)?
+    assert a == 18_446_744_073_709_551_615u64
+    // Default clamps 3 s / 240 s applied to that raw value.
+    let b: u64 = timeout_scaled_ceiling(U, 1_000_000u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert b == 240_000_000_000u64
+    // q = 0, r = 1: only the remainder product exists;
+    // ceil_div(U, 1_000_000) = 18_446_744_073_709 + 1.
+    let c: u64 = timeout_raw_ceiling(U, 1u64)?
+    assert c == 18_446_744_073_710u64
+    let d: u64 = timeout_scaled_ceiling(U, 1u64, 3_000_000_000u64, 240_000_000_000u64)?
+    assert d == 240_000_000_000u64
+}
+
+// --- Quotient-product overflow (part1 = rate * q) fails precisely ---
+
+test "timeout quotient product overflow fails precisely without trap" {
+    let a: bool = try {
+        let _ = timeout_raw_ceiling(U, 2_000_000u64)?
+        false
+    } catch {
+        TimeoutScaleError.ArithmeticOverflow { detail } => detail == "quotient product",
+        _ => ?,
+    }
+    assert a
+
+    let b: bool = try {
+        let _ = timeout_raw_ceiling(9_223_372_036_854_775_808u64, 2_000_000u64)?
+        false
+    } catch {
+        TimeoutScaleError.ArithmeticOverflow { detail } => detail == "quotient product",
+        _ => ?,
+    }
+    assert b
+
+    // A clamp cannot hide an exact raw overflow (max_ns = U here).
+    let c: bool = try {
+        let _ = timeout_scaled_ceiling(U, 2_000_000u64, 0u64, U)?
+        false
+    } catch {
+        TimeoutScaleError.ArithmeticOverflow { detail } => detail == "quotient product",
+        _ => ?,
+    }
+    assert c
+}
+
+// --- Remainder-product overflow (product = rate * r) fails precisely ---
+
+test "timeout remainder product overflow fails precisely without trap" {
+    let a: bool = try {
+        let _ = timeout_raw_ceiling(U, 2u64)?
+        false
+    } catch {
+        TimeoutScaleError.ArithmeticOverflow { detail } => detail == "remainder product",
+        _ => ?,
+    }
+    assert a
+
+    let b: bool = try {
+        let _ = timeout_raw_ceiling(U, 999_999u64)?
+        false
+    } catch {
+        TimeoutScaleError.ArithmeticOverflow { detail } => detail == "remainder product",
+        _ => ?,
+    }
+    assert b
+
+    let c: bool = try {
+        let _ = timeout_scaled_ceiling(U, 2u64, 0u64, U)?
+        false
+    } catch {
+        TimeoutScaleError.ArithmeticOverflow { detail } => detail == "remainder product",
+        _ => ?,
+    }
+    assert c
+}
+
+// --- Final-sum overflow (raw = part1 + part2) fails precisely ---
+
+test "timeout final sum overflow fails precisely without trap" {
+    // q = 1, r = 1: part1 = U and part2 = 18_446_744_073_710; only the
+    // final sum overflows.
+    let a: bool = try {
+        let _ = timeout_raw_ceiling(U, 1_000_001u64)?
+        false
+    } catch {
+        TimeoutScaleError.ArithmeticOverflow { detail } => detail == "final sum",
+        _ => ?,
+    }
+    assert a
+
+    // Independent second final-sum vector: part1 = part2 product =
+    // 18_446_744_073_709_551_614 and part2 = 18_446_744_073_710.
+    let b: bool = try {
+        let _ = timeout_raw_ceiling(9_223_372_036_854_775_807u64, 2_000_002u64)?
+        false
+    } catch {
+        TimeoutScaleError.ArithmeticOverflow { detail } => detail == "final sum",
+        _ => ?,
+    }
+    assert b
+
+    // min_ns == max_ns cannot hide an exact raw overflow.
+    let c: bool = try {
+        let _ = timeout_scaled_ceiling(U, 1_000_001u64, 7u64, 7u64)?
+        false
+    } catch {
+        TimeoutScaleError.ArithmeticOverflow { detail } => detail == "final sum",
+        _ => ?,
+    }
+    assert c
+
+    let d: bool = try {
+        let _ = timeout_scaled_ceiling(U, 1_000_001u64, 0u64, U)?
+        false
+    } catch {
+        TimeoutScaleError.ArithmeticOverflow { detail } => detail == "final sum",
+        _ => ?,
+    }
+    assert d
+}
