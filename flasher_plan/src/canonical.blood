@@ -1,0 +1,321 @@
+namespace blood_esp32_flasher_plan
+
+// Isolated offline S1: generic pure canonical direct-boot transformer.
+//
+// This file adds a SEPARATE canonical transformation API next to the v1
+// planner (plan.blood). It does not reinterpret any v1 prepared/wire/MD5
+// field and does not change existing planner behavior or tests.
+//
+// What it does, purely in memory, with no host capabilities:
+//   1. validate a raw ESP32-C6 direct-boot image (minimum 10 bytes: two
+//      magic words 0xaedb041d plus the first 16-bit entry parcel at [8,10),
+//      matching core/src/direct_boot.blood);
+//   2. verify the whole-original SHA-256 against a caller-supplied 32-byte
+//      expectation before any success result;
+//   3. append 0xFF padding at offset 0 up to a 0x1000-byte multiple;
+//   4. report P=W=E=C, num_blocks=C/0x400, wire_padding=0, and both the
+//      supplied and effective offline what-if flash bounds.
+//
+// `expected_flash_bound` is an OFFLINE WHAT-IF upper bound, capped
+// internally at the C6 16 MiB ROM window. It is not physical flash
+// detection, and no hardware, file, network, or environment access occurs
+// anywhere in this file.
+//
+// Success output only: every error fails closed and no partial canonical
+// vector is exposed. Nothing here authorizes a write, an erase, an MD5
+// session, an application boot, a backlight operation, or any other
+// hardware action.
+//
+// Loader-valid 10/11-byte images are accepted: bytes at and after L are
+// appended padding, so this API never claims an original 32-bit entry word
+// exists at [8,12). Only the actual first 16-bit entry parcel at [8,10) is
+// preserved and checked.
+//
+// std.crypto.sha256 remains EARLY PRE-ALPHA/UNAUDITED upstream. The
+// independent test constants in canonical_tests.blood pin its behavior for
+// these vectors; that is not a security audit.
+
+/// Version tag emitted in the canonical success report.
+pub const CANONICAL_FORMAT_VERSION: str = "blood-c6-canonical-transform-v1"
+
+/// Precise canonical transformation failures. No variant represents a
+/// hardware state; every input is an offline caller-supplied value.
+@derive(Show)
+pub enum CanonicalError {
+    /// Fewer than 10 bytes: two magic words plus the first 16-bit entry
+    /// parcel at [8,10) are required (core DIRECT_BOOT_MIN_SIZE).
+    TooSmall { found: u64 },
+    /// First magic word at [0,4) is not 0xaedb041d.
+    BadMagic0 { found: u32 },
+    /// Second magic word at [4,8) is not 0xaedb041d.
+    BadMagic1 { found: u32 },
+    /// Whole-original SHA-256 differs from the supplied 32-byte expectation.
+    ExpectedSha256Mismatch { expected: str, actual: str },
+    /// The offline what-if bound was zero.
+    ZeroFlashBound,
+    /// Checked u64 arithmetic overflowed.
+    ArithmeticOverflow { detail: str },
+    /// L + pad produced a zero canonical size.
+    CanonicalSizeZero,
+    /// Canonical size exceeds the effective offline what-if bound.
+    ExceedsFlashBound { canonical_size: u64, effective_bound: u64, supplied_bound: u64 },
+    /// Canonical size is not a multiple of both 0x1000 and 0x400. Fail-closed
+    /// recheck; the pad formula already guarantees this.
+    MisalignedCanonicalSize { canonical_size: u64 },
+    /// num_blocks does not fit the later u32 plan domain.
+    NumBlocksDoesNotFitU32 { num_blocks: u64 },
+    /// Post-construction structural verification failed (fail-closed).
+    IntegrityMismatch { detail: str },
+}
+
+/// Allocation-free canonical layout/arithmetic result.
+///
+/// `supplied_bound` is the offline what-if bound exactly as the caller
+/// supplied it; `effective_bound` is min(supplied_bound, 16 MiB ROM window).
+/// Both are reported so a reviewer can see the cap being applied.
+@derive(Copy, Show)
+pub struct CanonicalLayout {
+    pub original_size: u64,
+    pub pad: u64,
+    pub canonical_size: u64,
+    pub num_blocks: u64,
+    pub supplied_bound: u64,
+    pub effective_bound: u64,
+}
+
+/// Successful canonical transformation output.
+///
+/// This is an offline success output only. The flash bounds are what-if
+/// values, not detected hardware facts, and nothing in this struct
+/// authorizes any hardware action.
+pub struct CanonicalTransform {
+    /// Newly owned `original || 0xFF * pad`.
+    pub canonical: Vec<u8>,
+    /// Always 0: padding is appended at offset 0.
+    pub offset: u64,
+    /// L: whole original size.
+    pub original_size: u64,
+    /// C: whole canonical size, a 0x1000 multiple.
+    pub canonical_size: u64,
+    /// C - L: number of appended 0xFF bytes (0 for exact-sector input).
+    pub pad: u64,
+    /// P: prepared size, exactly canonical_size.
+    pub prepared_size: u64,
+    /// W: wire size, exactly canonical_size (no wire-only tail padding).
+    pub wire_size: u64,
+    /// E: erase size, exactly canonical_size.
+    pub erase_size: u64,
+    /// N = canonical_size / 0x400.
+    pub num_blocks: u64,
+    /// Always 0: the canonical image is already wire-aligned.
+    pub wire_padding: u64,
+    /// Whole-original SHA-256 as lowercase hex.
+    pub original_sha256: str,
+    /// Whole-canonical SHA-256 as lowercase hex, computed only after all
+    /// structural checks pass.
+    pub canonical_sha256: str,
+    /// Offline what-if bound exactly as supplied by the caller.
+    pub supplied_flash_bound: u64,
+    /// min(supplied_flash_bound, 16 MiB ROM window).
+    pub effective_flash_bound: u64,
+    /// Always true: the bound is an offline what-if, not detection.
+    pub expected_flash_bound_is_offline_what_if: bool,
+}
+
+/// Checked addition helper for canonical layout arithmetic.
+priv fn canonical_checked_add(a: u64, b: u64, detail: str) -> u64 fails { CanonicalError } {
+    if a > 0xFFFF_FFFF_FFFF_FFFFu64 - b {
+        fail .ArithmeticOverflow { detail: detail.clone() }
+    }
+    a + b
+}
+
+/// Byte-for-byte comparison of two 32-byte digests.
+priv fn canonical_hash_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Computes the canonical layout with checked u64 arithmetic only.
+///
+/// This helper is deliberately allocation-free and format-agnostic: synthetic
+/// huge sizes (overflow, bound, and window vectors) can be passed here
+/// without allocating huge buffers. The direct-boot byte-format rules
+/// (minimum size, magic words, expected hash) are enforced by
+/// `canonical_transform`, which calls this after them.
+///
+/// `expected_flash_bound` is an offline what-if bound, not detection; it is
+/// capped at the C6 16 MiB ROM window and both values are reported.
+pub fn canonical_layout(original_size: u64, expected_flash_bound: u64) -> CanonicalLayout fails { CanonicalError } {
+    let remainder: u64 = original_size % FLASH_SECTOR_SIZE
+    let pad: u64 = (FLASH_SECTOR_SIZE - remainder) % FLASH_SECTOR_SIZE
+    let canonical_size: u64 = canonical_checked_add(original_size, pad, "canonical size")?
+    let effective_bound: u64 = if expected_flash_bound < C6_ROM_FLASH_WINDOW_SIZE {
+        expected_flash_bound
+    } else {
+        C6_ROM_FLASH_WINDOW_SIZE
+    }
+    if expected_flash_bound == 0u64 { fail .ZeroFlashBound }
+    if canonical_size == 0u64 { fail .CanonicalSizeZero }
+    if canonical_size > effective_bound {
+        fail .ExceedsFlashBound {
+            canonical_size: canonical_size,
+            effective_bound: effective_bound,
+            supplied_bound: expected_flash_bound,
+        }
+    }
+    if canonical_size % FLASH_SECTOR_SIZE != 0u64 || canonical_size % FLASH_WRITE_SIZE != 0u64 {
+        fail .MisalignedCanonicalSize { canonical_size: canonical_size }
+    }
+    let num_blocks: u64 = canonical_size / FLASH_WRITE_SIZE
+    if num_blocks > 0xFFFF_FFFFu64 {
+        fail .NumBlocksDoesNotFitU32 { num_blocks: num_blocks }
+    }
+    CanonicalLayout {
+        original_size: original_size,
+        pad: pad,
+        canonical_size: canonical_size,
+        num_blocks: num_blocks,
+        supplied_bound: expected_flash_bound,
+        effective_bound: effective_bound,
+    }
+}
+
+/// Transforms one raw direct-boot image into its canonical padded form.
+///
+/// Validation order (fail closed, no success output on any error):
+///   1. L >= 10 (core direct-boot minimum);
+///   2. both little-endian magic words at [0,4) and [4,8) equal 0xaedb041d;
+///   3. whole-original SHA-256 equals the supplied 32-byte expectation;
+///   4. checked layout arithmetic and offline what-if bound checks;
+///   5. construction, then structural re-verification of the full prefix,
+///      both magic words, the actual entry parcel [8,10), and the all-0xFF
+///      appended suffix;
+///   6. whole-canonical SHA-256, computed only after step 5 passes.
+///
+/// Exact-sector input validly has pad=0; no extra sector is added. The
+/// supplied bound is an offline what-if capped at 16 MiB; both the supplied
+/// and effective values are reported. This is not physical detection and
+/// authorizes no hardware action.
+pub fn canonical_transform(
+    original: [u8],
+    expected_original_sha256: [u8; 32],
+    expected_flash_bound: u64,
+) -> CanonicalTransform fails { CanonicalError } {
+    let original_size: u64 = original.len()
+    if original_size < blood_esp32_core.DIRECT_BOOT_MIN_SIZE {
+        fail .TooSmall { found: original_size }
+    }
+    let magic0: u32 = std.bytes.load_u32_le(original, 0u64)
+    if magic0 != blood_esp32_core.DIRECT_BOOT_MAGIC {
+        fail .BadMagic0 { found: magic0 }
+    }
+    let magic1: u32 = std.bytes.load_u32_le(original, 4u64)
+    if magic1 != blood_esp32_core.DIRECT_BOOT_MAGIC {
+        fail .BadMagic1 { found: magic1 }
+    }
+    let original_hash: [u8; 32] = std.crypto.sha256(original)
+    if !canonical_hash_eq(original_hash, expected_original_sha256) {
+        fail .ExpectedSha256Mismatch {
+            expected: std.enc.hex_32(expected_original_sha256),
+            actual: std.enc.hex_32(original_hash),
+        }
+    }
+    let layout: CanonicalLayout = canonical_layout(original_size, expected_flash_bound)?
+
+    let canonical: Vec<u8> = Vec.with_capacity<u8>(layout.canonical_size)
+    canonical.push_bytes(original)
+    for _ in 0..layout.pad {
+        canonical.push(0xFFu8)
+    }
+
+    // Fail-closed structural verification before any success output.
+    if canonical.len() != layout.canonical_size {
+        fail .IntegrityMismatch { detail: "canonical length differs from computed canonical size" }
+    }
+    for i in 0..original_size {
+        if canonical[i] != original[i] {
+            fail .IntegrityMismatch { detail: "canonical prefix differs from the original bytes" }
+        }
+    }
+    if std.bytes.load_u32_le(canonical.view_of(), 0u64) != blood_esp32_core.DIRECT_BOOT_MAGIC {
+        fail .IntegrityMismatch { detail: "first magic word not preserved" }
+    }
+    if std.bytes.load_u32_le(canonical.view_of(), 4u64) != blood_esp32_core.DIRECT_BOOT_MAGIC {
+        fail .IntegrityMismatch { detail: "second magic word not preserved" }
+    }
+    // The actual first 16-bit entry parcel at [8,10). For L=10 or L=11 the
+    // bytes after L are appended padding; no original u32 at [8,12) is
+    // claimed or required.
+    if canonical[8u64] != original[8u64] || canonical[9u64] != original[9u64] {
+        fail .IntegrityMismatch { detail: "entry parcel [8,10) not preserved" }
+    }
+    for i in original_size..layout.canonical_size {
+        if canonical[i] != 0xFFu8 {
+            fail .IntegrityMismatch { detail: "appended suffix contains a non-0xFF byte" }
+        }
+    }
+
+    let canonical_hash: [u8; 32] = std.crypto.sha256(canonical.view_of())
+    CanonicalTransform {
+        canonical: canonical,
+        offset: 0u64,
+        original_size: original_size,
+        canonical_size: layout.canonical_size,
+        pad: layout.pad,
+        prepared_size: layout.canonical_size,
+        wire_size: layout.canonical_size,
+        erase_size: layout.canonical_size,
+        num_blocks: layout.num_blocks,
+        wire_padding: 0u64,
+        original_sha256: std.enc.hex_32(original_hash),
+        canonical_sha256: std.enc.hex_32(canonical_hash),
+        supplied_flash_bound: layout.supplied_bound,
+        effective_flash_bound: layout.effective_bound,
+        expected_flash_bound_is_offline_what_if: true,
+    }
+}
+
+/// Appends one decimal canonical report field.
+priv fn canonical_push_u64_field(mut out: str, name: str, value: u64) {
+    out.push(name)
+    out.push("=")
+    out.push_u64(value)
+    out.push("\n")
+}
+
+/// Appends one string canonical report field. All emitted strings are fixed
+/// labels, lowercase hex, or fixed booleans, so embedded newlines cannot
+/// ambiguously change the report form.
+priv fn canonical_push_str_field(mut out: str, name: str, value: str) {
+    out.push(name)
+    out.push("=")
+    out.push(value)
+    out.push("\n")
+}
+
+/// Versioned text report for a success output. Explicitly states offset=0,
+/// P=W=E=C, num_blocks=C/0x400, wire_padding=0, both the supplied and the
+/// effective offline what-if bounds, and
+/// expected_flash_bound_is_offline_what_if=true.
+pub fn canonical_report(result: CanonicalTransform) -> str {
+    let out: str = ""
+    canonical_push_str_field(mut out, "version", CANONICAL_FORMAT_VERSION)
+    canonical_push_u64_field(mut out, "offset", result.offset)
+    canonical_push_u64_field(mut out, "original_size", result.original_size)
+    canonical_push_u64_field(mut out, "canonical_size", result.canonical_size)
+    canonical_push_u64_field(mut out, "pad", result.pad)
+    canonical_push_u64_field(mut out, "P", result.prepared_size)
+    canonical_push_u64_field(mut out, "W", result.wire_size)
+    canonical_push_u64_field(mut out, "E", result.erase_size)
+    canonical_push_u64_field(mut out, "num_blocks", result.num_blocks)
+    canonical_push_u64_field(mut out, "wire_padding", result.wire_padding)
+    canonical_push_str_field(mut out, "original_sha256", result.original_sha256)
+    canonical_push_str_field(mut out, "canonical_sha256", result.canonical_sha256)
+    canonical_push_u64_field(mut out, "supplied_flash_bound", result.supplied_flash_bound)
+    canonical_push_u64_field(mut out, "effective_flash_bound", result.effective_flash_bound)
+    canonical_push_str_field(mut out, "expected_flash_bound_is_offline_what_if", if result.expected_flash_bound_is_offline_what_if { "true" } else { "false" })
+    out
+}

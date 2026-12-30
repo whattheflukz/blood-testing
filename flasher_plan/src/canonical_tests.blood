@@ -1,0 +1,530 @@
+namespace blood_esp32_flasher_plan
+
+// Offline acceptance tests for the isolated S1 canonical direct-boot
+// transformer (canonical.blood).
+//
+// All fixture bytes are generated deterministically IN MEMORY: magic
+// 1d04dbae twice, entry parcel 0100, then byte i%256 at each offset i>=10.
+// No filesystem, network, environment, or hardware access occurs, and no
+// review-only oracle file is read by these tests.
+//
+// The SHA-256 constants below are the independent oracles from the S1
+// design (generated outside Blood with xxd/dd/tr/cmp/sha256sum) and were
+// re-derived independently during implementation with local shell tools.
+// std.crypto remains EARLY PRE-ALPHA/UNAUDITED upstream; these constants
+// pin behavior but are not an audit.
+//
+// `expected_flash_bound` is always an offline what-if value, never physical
+// detection. Success outputs authorize no hardware action.
+
+priv const CANON_SHA_ORIG_10: str = "ad6a9c5c84187b15c5ce85a9ab72142e77da4a7166006ece906811f3b0365061"
+priv const CANON_SHA_CANON_10: str = "7b6b3010f67d881aeb1488eba5baf48550ba9447da83d6514136bc82d3e90a7f"
+priv const CANON_SHA_ORIG_11: str = "4e935a30c8ccbbdfd0eab8d2c22181ee7977a77f750c3e8786634c2994dc53ed"
+priv const CANON_SHA_CANON_11: str = "1bb76b6103e823eef36cc044675aa3f40da13a78548d31b694cac7fb34a540cc"
+priv const CANON_SHA_ORIG_12: str = "9f1a4ec93c51cca2c706e0d06f1ae01d0a670a851332285599ccff8869604ec2"
+priv const CANON_SHA_CANON_12: str = "82fdfa394348399c10d15c849715b9ed776409d51211b70bba5ce0b619c7fc54"
+priv const CANON_SHA_ORIG_4095: str = "8d93ec48359ed944fc5a0ab605f1e7019538a35cc2b517e68df474ab986c0f04"
+priv const CANON_SHA_CANON_4095: str = "f7a02d48eae3586c16f47f12564748c037f9dd7cb4e8b2d22d0cee57e479a25f"
+priv const CANON_SHA_ORIG_4096: str = "f7a02d48eae3586c16f47f12564748c037f9dd7cb4e8b2d22d0cee57e479a25f"
+priv const CANON_SHA_CANON_4096: str = "f7a02d48eae3586c16f47f12564748c037f9dd7cb4e8b2d22d0cee57e479a25f"
+priv const CANON_SHA_ORIG_4097: str = "3d6ee715dd2c4f417d530516b79bf3252bf878a8dc490b9ebc695f8c310bfdeb"
+priv const CANON_SHA_CANON_4097: str = "606935f9d99dcfd2134a8540544878c78cfa4e42f5e14964c26d6ebe299eb3f6"
+
+/// Test-only failure for malformed embedded hex constants.
+@derive(Show)
+priv enum CanonicalTestError {
+    BadHexConstant { at: u64 },
+}
+
+/// Decodes exactly 64 hex characters into 32 bytes. Test-only helper for
+/// embedding the design's independent SHA-256 constants as [u8; 32] inputs;
+/// the round-trip test below pins it against std.enc.hex_32 so a decoder
+/// bug cannot silently alter a vector.
+priv fn canonical_hex_32(s: str) -> [u8; 32] fails { CanonicalTestError } {
+    if s.len() != 64u64 { fail .BadHexConstant { at: s.len() } }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let hi: u8 = match std.enc.hex_nibble(s.byte(i * 2u64)) {
+            .Some(v) => v,
+            .None => fail .BadHexConstant { at: i * 2u64 },
+        }
+        let lo: u8 = match std.enc.hex_nibble(s.byte(i * 2u64 + 1u64)) {
+            .Some(v) => v,
+            .None => fail .BadHexConstant { at: i * 2u64 + 1u64 },
+        }
+        out[i] = (hi << 4u8) | lo
+    }
+    out
+}
+
+/// Deterministic in-memory fixture from the S1 design: magic 1d04dbae
+/// twice, entry parcel 0100, then byte i%256 at each offset i>=10. For
+/// n<10 the first n header bytes are used (TooSmall vectors).
+priv fn canonical_fixture(n: u64) -> Vec<u8> {
+    let header: Vec<u8> = Vec.with_capacity<u8>(10u64)
+    header.push_u32_le(blood_esp32_core.DIRECT_BOOT_MAGIC)
+    header.push_u32_le(blood_esp32_core.DIRECT_BOOT_MAGIC)
+    header.push(0x01u8)
+    header.push(0x00u8)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        if i < 10u64 {
+            out.push(header[i])
+        } else {
+            out.push((i % 256u64).to_u8())
+        }
+    }
+    out
+}
+
+/// Asserts every success-vector invariant required by the S1 design:
+/// C%0x1000==0, N=C/0x400, P=W=E=C, wire_padding=0, offset=0, complete
+/// original-prefix equality, both magic words preserved, entry parcel
+/// [8,10) equality, all-0xFF appended suffix, and both offline what-if
+/// bounds (supplied and effective) reported.
+priv fn canonical_assert_success_invariants(result: CanonicalTransform, original: [u8], supplied_bound: u64) {
+    let l: u64 = original.len()
+    let c: u64 = result.canonical_size
+    assert result.original_size == l
+    assert result.canonical.len() == c
+    assert result.pad == c - l
+    assert c % FLASH_SECTOR_SIZE == 0u64
+    assert c % FLASH_WRITE_SIZE == 0u64
+    assert result.num_blocks == c / FLASH_WRITE_SIZE
+    assert result.offset == 0u64
+    assert result.prepared_size == c
+    assert result.wire_size == c
+    assert result.erase_size == c
+    assert result.wire_padding == 0u64
+    assert result.expected_flash_bound_is_offline_what_if
+    assert result.supplied_flash_bound == supplied_bound
+    let expected_effective: u64 = if supplied_bound < C6_ROM_FLASH_WINDOW_SIZE { supplied_bound } else { C6_ROM_FLASH_WINDOW_SIZE }
+    assert result.effective_flash_bound == expected_effective
+    for i in 0..l {
+        assert result.canonical[i] == original[i]
+    }
+    assert std.bytes.load_u32_le(result.canonical.view_of(), 0u64) == blood_esp32_core.DIRECT_BOOT_MAGIC
+    assert std.bytes.load_u32_le(result.canonical.view_of(), 4u64) == blood_esp32_core.DIRECT_BOOT_MAGIC
+    assert result.canonical[8u64] == original[8u64]
+    assert result.canonical[9u64] == original[9u64]
+    for i in l..c {
+        assert result.canonical[i] == 0xFFu8
+    }
+}
+
+// --- Independent constant pinning ---
+
+test "canonical hex helper round-trips every embedded independent constant" {
+    let constants: [str; 12] = [
+        CANON_SHA_ORIG_10, CANON_SHA_CANON_10,
+        CANON_SHA_ORIG_11, CANON_SHA_CANON_11,
+        CANON_SHA_ORIG_12, CANON_SHA_CANON_12,
+        CANON_SHA_ORIG_4095, CANON_SHA_CANON_4095,
+        CANON_SHA_ORIG_4096, CANON_SHA_CANON_4096,
+        CANON_SHA_ORIG_4097, CANON_SHA_CANON_4097,
+    ]
+    for c in constants {
+        let decoded: [u8; 32] = canonical_hex_32(c)?
+        assert std.enc.hex_32(decoded) == c
+    }
+}
+
+// --- Boundary/rejection vectors ---
+
+test "canonical transform rejects L=0 and L=9 with precise TooSmall" {
+    let empty: Vec<u8> = canonical_fixture(0u64)
+    let zero: bool = try {
+        let _ = canonical_transform(empty.view_of(), std.crypto.sha256(empty.view_of()), 0x1000000u64)?
+        false
+    } catch {
+        CanonicalError.TooSmall { found } => found == 0u64,
+        _ => ?,
+    }
+    assert zero
+
+    let nine: Vec<u8> = canonical_fixture(9u64)
+    let small: bool = try {
+        let _ = canonical_transform(nine.view_of(), std.crypto.sha256(nine.view_of()), 0x1000000u64)?
+        false
+    } catch {
+        CanonicalError.TooSmall { found } => found == 9u64,
+        _ => ?,
+    }
+    assert small
+}
+
+test "canonical transform rejects bad magic0 and bad magic1 precisely" {
+    // The supplied expected hash is each mutated image's own digest, so the
+    // hash check would pass if reached: rejection comes from the magic check.
+    let bad0: Vec<u8> = canonical_fixture(16u64)
+    bad0[0u64] = 0x1Eu8
+    let magic0_rejected: bool = try {
+        let _ = canonical_transform(bad0.view_of(), std.crypto.sha256(bad0.view_of()), 0x1000000u64)?
+        false
+    } catch {
+        CanonicalError.BadMagic0 { found } => found == 0xaedb041eu32,
+        _ => ?,
+    }
+    assert magic0_rejected
+
+    let bad1: Vec<u8> = canonical_fixture(16u64)
+    bad1[4u64] = 0x1Eu8
+    let magic1_rejected: bool = try {
+        let _ = canonical_transform(bad1.view_of(), std.crypto.sha256(bad1.view_of()), 0x1000000u64)?
+        false
+    } catch {
+        CanonicalError.BadMagic1 { found } => found == 0xaedb041eu32,
+        _ => ?,
+    }
+    assert magic1_rejected
+}
+
+test "canonical transform rejects a wrong expected whole-original SHA-256 with no success output" {
+    let image: Vec<u8> = canonical_fixture(10u64)
+    let wrong: [u8; 32] = [0u8; 32]
+    let rejected: bool = try {
+        let _ = canonical_transform(image.view_of(), wrong, 0x1000000u64)?
+        false
+    } catch {
+        CanonicalError.ExpectedSha256Mismatch { expected, actual } =>
+            (expected == "0000000000000000000000000000000000000000000000000000000000000000"
+                && actual == CANON_SHA_ORIG_10),
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "canonical transform rejects a zero offline what-if bound after hash verification" {
+    let image: Vec<u8> = canonical_fixture(10u64)
+    let expected: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_10)?
+    let rejected: bool = try {
+        let _ = canonical_transform(image.view_of(), expected, 0u64)?
+        false
+    } catch {
+        CanonicalError.ZeroFlashBound => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "canonical transform verifies the expected hash before the offline what-if bound" {
+    // Conflicting inputs: wrong expected hash AND zero bound. The hash
+    // mismatch must win, proving hash verification precedes bound validation.
+    let image: Vec<u8> = canonical_fixture(10u64)
+    let wrong: [u8; 32] = [0u8; 32]
+    let rejected: bool = try {
+        let _ = canonical_transform(image.view_of(), wrong, 0u64)?
+        false
+    } catch {
+        CanonicalError.ExpectedSha256Mismatch { expected, actual } =>
+            (expected == "0000000000000000000000000000000000000000000000000000000000000000"
+                && actual == CANON_SHA_ORIG_10),
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "canonical transform checks magic words before the expected hash" {
+    // Conflicting inputs: bad magic0 AND wrong expected hash. The magic
+    // error must win, proving magic validation precedes hash verification.
+    let image: Vec<u8> = canonical_fixture(16u64)
+    image[0u64] = 0x1Eu8
+    let wrong: [u8; 32] = [0u8; 32]
+    let rejected: bool = try {
+        let _ = canonical_transform(image.view_of(), wrong, 0x1000000u64)?
+        false
+    } catch {
+        CanonicalError.BadMagic0 { found } => found == 0xaedb041eu32,
+        _ => ?,
+    }
+    assert rejected
+}
+
+// --- Success vectors with independent SHA-256 oracles ---
+
+test "canonical transform L=10 accepts the minimum image and matches independent constants" {
+    let image: Vec<u8> = canonical_fixture(10u64)
+    let expected: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_10)?
+    let result: CanonicalTransform = canonical_transform(image.view_of(), expected, 0x1000000u64)?
+    canonical_assert_success_invariants(result, image.view_of(), 0x1000000u64)
+    assert result.original_size == 10u64
+    assert result.pad == 4086u64
+    assert result.canonical_size == 4096u64
+    assert result.num_blocks == 4u64
+    assert result.original_sha256 == CANON_SHA_ORIG_10
+    assert result.canonical_sha256 == CANON_SHA_CANON_10
+    // Bytes at and after L are appended padding: no original u32 at [8,12)
+    // exists or is claimed for a 10-byte image.
+    assert result.canonical[10u64] == 0xFFu8
+    assert result.canonical[11u64] == 0xFFu8
+    // Exact versioned report: offset=0, P=W=E=C, N=C/0x400, wire_padding=0,
+    // both offline what-if bounds, and the what-if flag.
+    let expected_report: str = r#"version=blood-c6-canonical-transform-v1
+offset=0
+original_size=10
+canonical_size=4096
+pad=4086
+P=4096
+W=4096
+E=4096
+num_blocks=4
+wire_padding=0
+original_sha256=ad6a9c5c84187b15c5ce85a9ab72142e77da4a7166006ece906811f3b0365061
+canonical_sha256=7b6b3010f67d881aeb1488eba5baf48550ba9447da83d6514136bc82d3e90a7f
+supplied_flash_bound=16777216
+effective_flash_bound=16777216
+expected_flash_bound_is_offline_what_if=true
+"#
+    assert canonical_report(result) == expected_report
+}
+
+test "canonical transform L=11 accepts and treats offset 11 as appended padding" {
+    let image: Vec<u8> = canonical_fixture(11u64)
+    let expected: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_11)?
+    let result: CanonicalTransform = canonical_transform(image.view_of(), expected, 0x1000000u64)?
+    canonical_assert_success_invariants(result, image.view_of(), 0x1000000u64)
+    assert result.pad == 4085u64
+    assert result.canonical_size == 4096u64
+    assert result.num_blocks == 4u64
+    assert result.original_sha256 == CANON_SHA_ORIG_11
+    assert result.canonical_sha256 == CANON_SHA_CANON_11
+    assert result.canonical[11u64] == 0xFFu8
+}
+
+test "canonical transform L=12 accepts and preserves the full [8,12) prefix" {
+    let image: Vec<u8> = canonical_fixture(12u64)
+    let expected: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_12)?
+    let result: CanonicalTransform = canonical_transform(image.view_of(), expected, 0x1000000u64)?
+    canonical_assert_success_invariants(result, image.view_of(), 0x1000000u64)
+    assert result.pad == 4084u64
+    assert result.canonical_size == 4096u64
+    assert result.original_sha256 == CANON_SHA_ORIG_12
+    assert result.canonical_sha256 == CANON_SHA_CANON_12
+    assert result.canonical[8u64] == image[8u64]
+    assert result.canonical[9u64] == image[9u64]
+    assert result.canonical[10u64] == image[10u64]
+    assert result.canonical[11u64] == image[11u64]
+}
+
+test "canonical transform L=4095 pads by 1 and matches independent constants" {
+    let image: Vec<u8> = canonical_fixture(4095u64)
+    let expected: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_4095)?
+    let result: CanonicalTransform = canonical_transform(image.view_of(), expected, 0x1000000u64)?
+    canonical_assert_success_invariants(result, image.view_of(), 0x1000000u64)
+    assert result.pad == 1u64
+    assert result.canonical_size == 4096u64
+    assert result.num_blocks == 4u64
+    assert result.original_sha256 == CANON_SHA_ORIG_4095
+    assert result.canonical_sha256 == CANON_SHA_CANON_4095
+    assert result.canonical[4095u64] == 0xFFu8
+}
+
+test "canonical transform L=4096 exact sector has pad 0 and identical bytes" {
+    let image: Vec<u8> = canonical_fixture(4096u64)
+    let expected: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_4096)?
+    let result: CanonicalTransform = canonical_transform(image.view_of(), expected, 0x1000000u64)?
+    canonical_assert_success_invariants(result, image.view_of(), 0x1000000u64)
+    assert result.pad == 0u64
+    assert result.canonical_size == 4096u64
+    assert result.original_sha256 == CANON_SHA_ORIG_4096
+    assert result.canonical_sha256 == CANON_SHA_CANON_4096
+    assert result.original_sha256 == result.canonical_sha256
+    // No extra sector is added: canonical bytes are identical to the original.
+    for i in 0..4096u64 {
+        assert result.canonical[i] == image[i]
+    }
+}
+
+test "canonical transform L=4097 pads by 4095 to 8192 and matches independent constants" {
+    let image: Vec<u8> = canonical_fixture(4097u64)
+    let expected: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_4097)?
+    let result: CanonicalTransform = canonical_transform(image.view_of(), expected, 0x1000000u64)?
+    canonical_assert_success_invariants(result, image.view_of(), 0x1000000u64)
+    assert result.pad == 4095u64
+    assert result.canonical_size == 8192u64
+    assert result.num_blocks == 8u64
+    assert result.original_sha256 == CANON_SHA_ORIG_4097
+    assert result.canonical_sha256 == CANON_SHA_CANON_4097
+}
+
+test "canonical transform bound exactly C accepts and C-1 rejects" {
+    let image: Vec<u8> = canonical_fixture(4096u64)
+    let expected: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_4096)?
+    let ok: CanonicalTransform = canonical_transform(image.view_of(), expected, 4096u64)?
+    canonical_assert_success_invariants(ok, image.view_of(), 4096u64)
+    assert ok.canonical_size == 4096u64
+    assert ok.supplied_flash_bound == 4096u64
+    assert ok.effective_flash_bound == 4096u64
+
+    let rejected: bool = try {
+        let _ = canonical_transform(image.view_of(), expected, 4095u64)?
+        false
+    } catch {
+        CanonicalError.ExceedsFlashBound { canonical_size, effective_bound, supplied_bound } =>
+            (canonical_size == 4096u64 && effective_bound == 4095u64 && supplied_bound == 4095u64),
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "canonical transform caps an oversized supplied bound and reports both bounds" {
+    let image: Vec<u8> = canonical_fixture(10u64)
+    let expected: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_10)?
+    let result: CanonicalTransform = canonical_transform(image.view_of(), expected, 0xFFFF_FFFF_FFFF_FFFFu64)?
+    canonical_assert_success_invariants(result, image.view_of(), 0xFFFF_FFFF_FFFF_FFFFu64)
+    assert result.supplied_flash_bound == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert result.effective_flash_bound == 0x1000000u64
+    let expected_report: str = r#"version=blood-c6-canonical-transform-v1
+offset=0
+original_size=10
+canonical_size=4096
+pad=4086
+P=4096
+W=4096
+E=4096
+num_blocks=4
+wire_padding=0
+original_sha256=ad6a9c5c84187b15c5ce85a9ab72142e77da4a7166006ece906811f3b0365061
+canonical_sha256=7b6b3010f67d881aeb1488eba5baf48550ba9447da83d6514136bc82d3e90a7f
+supplied_flash_bound=18446744073709551615
+effective_flash_bound=16777216
+expected_flash_bound_is_offline_what_if=true
+"#
+    assert canonical_report(result) == expected_report
+}
+
+test "canonical L=4095 canonical hash cross-checks the L=4096 original hash" {
+    // Independent cross-check from the design: the deterministic byte at
+    // offset 4095 is 0xFF, so the L=4095 canonical image equals the L=4096
+    // original image byte-for-byte. A useful cross-check, not a collision
+    // claim.
+    let image_4095: Vec<u8> = canonical_fixture(4095u64)
+    let expected_4095: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_4095)?
+    let result_4095: CanonicalTransform = canonical_transform(image_4095.view_of(), expected_4095, 0x1000000u64)?
+    let image_4096: Vec<u8> = canonical_fixture(4096u64)
+    let expected_4096: [u8; 32] = canonical_hex_32(CANON_SHA_ORIG_4096)?
+    let result_4096: CanonicalTransform = canonical_transform(image_4096.view_of(), expected_4096, 0x1000000u64)?
+    assert result_4095.canonical_sha256 == CANON_SHA_CANON_4095
+    assert result_4096.original_sha256 == CANON_SHA_ORIG_4096
+    assert result_4095.canonical_sha256 == result_4096.original_sha256
+    for i in 0..4096u64 {
+        assert result_4095.canonical[i] == result_4096.canonical[i]
+    }
+}
+
+// --- Allocation-free synthetic layout/arithmetic vectors ---
+
+test "canonical layout rejects u64 addition overflow without allocation" {
+    // L = 2^64-1: pad 1, so C = L + 1 overflows checked u64 arithmetic.
+    let overflow: bool = try {
+        let _ = canonical_layout(0xFFFF_FFFF_FFFF_FFFFu64, 0x1000000u64)?
+        false
+    } catch {
+        CanonicalError.ArithmeticOverflow { .. } => true,
+        _ => ?,
+    }
+    assert overflow
+}
+
+test "canonical layout rejects a huge sector-aligned size by bound without overflow" {
+    // L = 0xFFFFFFFFFFFFF000: pad 0, so C = L with no addition overflow;
+    // matching ExceedsFlashBound (not ArithmeticOverflow) proves the
+    // rejection is purely the offline what-if bound / 16 MiB window.
+    let rejected: bool = try {
+        let _ = canonical_layout(0xFFFF_FFFF_FFFF_F000u64, 0xFFFF_FFFF_FFFF_FFFFu64)?
+        false
+    } catch {
+        CanonicalError.ExceedsFlashBound { canonical_size, effective_bound, supplied_bound } =>
+            (canonical_size == 0xFFFF_FFFF_FFFF_F000u64
+                && effective_bound == 0x1000000u64
+                && supplied_bound == 0xFFFF_FFFF_FFFF_FFFFu64),
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "canonical layout synthetic L=0xFFFFFF accepts only with sufficient offline bound" {
+    let ok: CanonicalLayout = canonical_layout(0xFFFFFFu64, 0x1000000u64)?
+    assert ok.original_size == 0xFFFFFFu64
+    assert ok.pad == 1u64
+    assert ok.canonical_size == 0x1000000u64
+    assert ok.num_blocks == 0x4000u64
+    assert ok.supplied_bound == 0x1000000u64
+    assert ok.effective_bound == 0x1000000u64
+
+    let too_small: bool = try {
+        let _ = canonical_layout(0xFFFFFFu64, 0xFFFFFFu64)?
+        false
+    } catch {
+        CanonicalError.ExceedsFlashBound { canonical_size, effective_bound, .. } =>
+            (canonical_size == 0x1000000u64 && effective_bound == 0xFFFFFFu64),
+        _ => ?,
+    }
+    assert too_small
+}
+
+test "canonical layout synthetic L=0x1000000 accepts and L=0x1000001 rejects by window" {
+    let exact: CanonicalLayout = canonical_layout(0x1000000u64, 0x1000000u64)?
+    assert exact.pad == 0u64
+    assert exact.canonical_size == 0x1000000u64
+    assert exact.num_blocks == 0x4000u64
+
+    // C = 0x1001000 exceeds the 16 MiB window even with a larger supplied
+    // bound; the supplied value is still reported as given.
+    let over: bool = try {
+        let _ = canonical_layout(0x1000001u64, 0xFFFF_FFFF_FFFF_FFFFu64)?
+        false
+    } catch {
+        CanonicalError.ExceedsFlashBound { canonical_size, effective_bound, supplied_bound } =>
+            (canonical_size == 0x1001000u64
+                && effective_bound == 0x1000000u64
+                && supplied_bound == 0xFFFF_FFFF_FFFF_FFFFu64),
+        _ => ?,
+    }
+    assert over
+}
+
+test "canonical layout bound exactly C accepts and C-1 rejects" {
+    let ok: CanonicalLayout = canonical_layout(4096u64, 4096u64)?
+    assert ok.canonical_size == 4096u64
+    assert ok.effective_bound == 4096u64
+
+    let rejected: bool = try {
+        let _ = canonical_layout(4096u64, 4095u64)?
+        false
+    } catch {
+        CanonicalError.ExceedsFlashBound { canonical_size, effective_bound, supplied_bound } =>
+            (canonical_size == 4096u64 && effective_bound == 4095u64 && supplied_bound == 4095u64),
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "canonical layout rejects zero bound and zero canonical size" {
+    let zero_bound: bool = try {
+        let _ = canonical_layout(4096u64, 0u64)?
+        false
+    } catch {
+        CanonicalError.ZeroFlashBound => true,
+        _ => ?,
+    }
+    assert zero_bound
+
+    let zero_size: bool = try {
+        let _ = canonical_layout(0u64, 4096u64)?
+        false
+    } catch {
+        CanonicalError.CanonicalSizeZero => true,
+        _ => ?,
+    }
+    assert zero_size
+}
+
+test "canonical layout caps an oversized supplied bound at the 16 MiB window" {
+    let layout: CanonicalLayout = canonical_layout(4096u64, 0xFFFF_FFFF_FFFF_FFFFu64)?
+    assert layout.supplied_bound == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert layout.effective_bound == 0x1000000u64
+    assert layout.canonical_size == 4096u64
+    assert layout.pad == 0u64
+    assert layout.num_blocks == 4u64
+}
