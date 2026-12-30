@@ -1,0 +1,818 @@
+namespace blood_esp32_builder.esp_image_writer
+
+// Stage-1A independent known-answer and negative vectors.
+//
+// Every expected byte stream below is transcribed from the Stage-1A boundary,
+// its independent code review, or explicitly recorded arithmetic. The K7 digest
+// and multi-block standard hashes are review-owned literals. No expectation is
+// produced by write_c6_save_core, the existing
+// Blood parser, esptool, or factory material. The run constructors are
+// test-only independent transcriptions and materialization checks that runs
+// are contiguous, non-overlapping, and match a caller-supplied total length.
+
+priv const K1_HEX: str = "e901022000008040ee0000000d00000000ffff00000000000000804004000000010203040000000000000000000000eb"
+priv const K2_PREFIX_HEX: str = "e901022000008040ee0000000d00000000ffff00000000010000804004000000010203040000000000000000000000eb"
+priv const K2_SHA256: str = "1b428dc53cdeceab57d09f56d2070b2e28aabfb834052e903354c69ecd576929"
+priv const K2_HEX: str = "e901022000008040ee0000000d00000000ffff00000000010000804004000000010203040000000000000000000000eb1b428dc53cdeceab57d09f56d2070b2e28aabfb834052e903354c69ecd576929"
+priv const K3_HEX: str = "e901022000008040ee0000000d00000000ffff0000000000000080401000000000000000000000000000000000000000000000000000000000000000000000ef"
+priv const K6_HEX: str = "e901022020000042ee0000000d00000000ffff000000000020000042000100003254cdab0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffff000010000000000000000000000000000000000000ff"
+priv const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+priv const ABC_SHA256: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+priv const MULTI_BLOCK_SHA256: str = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+priv const MILLION_A_SHA256: str = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+priv const K7_PREFIX_SHA256: str = "5c7e55e4a26d5d338e33f0af92167470ebc8490e611bf96fd43220a47cc3a8a4"
+
+priv fn hex_nibble(byte: u8) -> u8 fails { std.Malformed } {
+    if byte >= 48u8 && byte <= 57u8 { return byte - 48u8 }
+    if byte >= 65u8 && byte <= 70u8 { return byte - 65u8 + 10u8 }
+    if byte >= 97u8 && byte <= 102u8 { return byte - 97u8 + 10u8 }
+    fail std.Malformed { at: 0u64 }
+}
+
+priv fn hex_bytes(text: str) -> Vec<u8> fails { std.Malformed } {
+    if text.len() % 2u64 != 0u64 { fail std.Malformed { at: 0u64 } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(text.len() / 2u64)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let high = hex_nibble(text.byte(i))?
+        let low = hex_nibble(text.byte(i + 1u64))?
+        out.push((high * 16u8) | low)
+        i = i + 2u64
+    }
+    out
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn pattern_bytes(length: u64, start: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(length)
+    for i in 0..length {
+        out.push(((start + i) % 256u64).to_u8())
+    }
+    out
+}
+
+priv fn zero_bytes(length: u64) -> Vec<u8> {
+    Vec.filled<u8>(length, 0u8)
+}
+
+priv fn one_byte(value: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(value)
+    out
+}
+
+priv fn digest_at(data: [u8], offset: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = data[offset + i] }
+    out
+}
+
+/// Arbitrary K1 header encodings, not a target-profile recommendation.
+/// All non-derived fields are repeated explicitly; count/digest are derived.
+priv fn test_options() -> SaveOptions {
+    SaveOptions {
+        magic: 0xE9u8,
+        flash_mode: 0x02u8,
+        flash_size_freq: 0x20u8,
+        wp_pin: 0xEEu8,
+        drive: [0u8, 0u8, 0u8],
+        chip_id: 13u16,
+        min_rev: 0u8,
+        min_rev_full: 0u16,
+        max_rev_full: 0xFFFFu16,
+        reserved: [0u8, 0u8, 0u8, 0u8],
+        page_size: 65536u64,
+        digest: DigestOption.Disabled,
+        appdesc_patch: AppdescPatch.None,
+        final_padding: FinalPadding.None,
+        pad_to_size: 0u64,
+    }
+}
+
+priv fn seg(id: u64, class: SegmentClass, addr: u32, data: [u8]) -> NormalizedSegment {
+    NormalizedSegment {
+        id: id,
+        class: class,
+        addr: addr,
+        data: data.to_vec(),
+        declared_range: .None,
+    }
+}
+
+priv fn image(entry: u32, move segments: Vec<NormalizedSegment>, ordering: SaveOrdering) -> NormalizedImage {
+    NormalizedImage {
+        entry: entry,
+        segments: segments,
+        ordering: ordering,
+        appdesc_segment_id: .None,
+    }
+}
+
+priv fn k1_input() -> NormalizedImage {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(1u64, SegmentClass.Ram, 0x40800000u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    image(0x40800000u32, move segments, SaveOrdering.ExplicitInputOrder)
+}
+
+priv fn k3_input() -> NormalizedImage {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(1u64, SegmentClass.Ram, 0x40800000u32, zero_bytes(16u64)))
+    image(0x40800000u32, move segments, SaveOrdering.ExplicitInputOrder)
+}
+
+priv fn write_preserving_input(input: NormalizedImage, options: SaveOptions) -> (Vec<u8>, bool) fails { EspImageWriteError } {
+    let before = input.clone()
+    let output = write_c6_save_core(input, options)?
+    (output, input == before)
+}
+
+priv struct WriteAttempt {
+    output: Option<Vec<u8>>,
+    failure: Option<EspImageWriteError>,
+}
+
+priv fn attempt_write(input: NormalizedImage, options: SaveOptions) -> WriteAttempt {
+    try {
+        WriteAttempt {
+            output: .Some(write_c6_save_core(input, options)?),
+            failure: .None,
+        }
+    } catch {
+        failure => WriteAttempt { output: .None, failure: .Some(failure) },
+    }
+}
+
+priv fn rejected_with_error(input: NormalizedImage, options: SaveOptions, expected: EspImageWriteError) -> bool {
+    let before = input.clone()
+    let attempt = attempt_write(input, options)
+    if attempt.output is .Some(_) { return false }
+    if attempt.failure != .Some(expected) { return false }
+    input == before
+}
+
+/// Independent test-only header transcription for run vectors.
+priv fn expected_header(count: u8, entry: u32, append_digest: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(24u64)
+    out.push(0xE9u8)
+    out.push(count)
+    out.push(0x02u8)
+    out.push(0x20u8)
+    out.push_u32_le(entry)
+    out.push(0xEEu8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u16_le(13u16)
+    out.push(0u8)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0xFFFFu16)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(append_digest)
+    out
+}
+
+priv struct ByteRun {
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+priv fn add_segment_runs(mut runs: Vec<ByteRun>, header_offset: u64, addr: u32, data: [u8]) {
+    let header: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    header.push_u32_le(addr)
+    header.push_u32_le(data.len().to_u32())
+    runs.push(ByteRun { offset: header_offset, bytes: header })
+    runs.push(ByteRun { offset: header_offset + 8u64, bytes: data.to_vec() })
+}
+
+priv fn add_checksum_runs(mut runs: Vec<ByteRun>, pos: u64, checksum: u8, digest: Option<[u8; 32]>) {
+    let checksum_offset: u64 = pos | 0x0Fu64
+    if checksum_offset > pos {
+        runs.push(ByteRun {
+            offset: pos,
+            bytes: zero_bytes(checksum_offset - pos),
+        })
+    }
+    runs.push(ByteRun { offset: checksum_offset, bytes: one_byte(checksum) })
+    if digest is .Some(value) {
+        runs.push(ByteRun {
+            offset: checksum_offset + 1u64,
+            bytes: value.to_vec(),
+        })
+    }
+}
+
+/// Materialization rejects gaps/overlaps between recorded runs and any
+/// shortfall or trailing unrecorded bytes relative to expected_length.
+priv fn materialize_runs(runs: Vec<ByteRun>, expected_length: u64) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = Vec.new<u8>()
+    for run in runs.view_of() {
+        if run.offset != out.len() { fail std.Malformed { at: run.offset } }
+        out.push_bytes(run.bytes.view_of())
+    }
+    if out.len() != expected_length { fail std.Malformed { at: out.len() } }
+    out
+}
+
+priv fn append_modulo_ff(prefix: Vec<u8>, modulus: u64) -> Vec<u8> {
+    let out = prefix.clone()
+    let remainder = out.len() % modulus
+    if remainder != 0u64 {
+        for _ in 0..(modulus - remainder) { out.push(0xFFu8) }
+    }
+    out
+}
+
+priv fn k4_input() -> NormalizedImage {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(0x10u64, SegmentClass.Flash, 0x42000020u32, zero_bytes(0xFFD0u64)))
+    segments.push(seg(0x11u64, SegmentClass.Ram, 0x40800000u32, pattern_bytes(40u64, 0u64)))
+    segments.push(seg(0x12u64, SegmentClass.Flash, 0x42010020u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    image(0x42000020u32, move segments, SaveOrdering.ExplicitInputOrder)
+}
+
+priv fn k5_input() -> NormalizedImage {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(0x10u64, SegmentClass.Flash, 0x42000020u32, zero_bytes(0xFFD0u64)))
+    segments.push(seg(0x12u64, SegmentClass.Flash, 0x42010020u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    image(0x42000020u32, move segments, SaveOrdering.ExplicitInputOrder)
+}
+
+priv fn k4_permuted_input() -> NormalizedImage {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    // Deliberately non-adjacent and reverse flash order: R0, F1, F0.
+    segments.push(seg(0x11u64, SegmentClass.Ram, 0x40800000u32, pattern_bytes(40u64, 0u64)))
+    segments.push(seg(0x12u64, SegmentClass.Flash, 0x42010020u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    segments.push(seg(0x10u64, SegmentClass.Flash, 0x42000020u32, zero_bytes(0xFFD0u64)))
+    image(0x42000020u32, move segments, SaveOrdering.EsptoolSaveOrder)
+}
+
+priv fn multi_flash_input() -> NormalizedImage {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(0x10u64, SegmentClass.Flash, 0x42000020u32, zero_bytes(0xFFD0u64)))
+    segments.push(seg(0x11u64, SegmentClass.Ram, 0x40800000u32, pattern_bytes(0x28u64, 0u64)))
+    segments.push(seg(0x12u64, SegmentClass.Flash, 0x42010020u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    segments.push(seg(0x13u64, SegmentClass.Flash, 0x42020038u32, [0x05u8, 0x06u8, 0x07u8, 0x08u8]))
+    image(0x42000020u32, move segments, SaveOrdering.EsptoolSaveOrder)
+}
+
+priv fn short_ram_input() -> NormalizedImage {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(0x10u64, SegmentClass.Flash, 0x42000020u32, zero_bytes(0xFFD0u64)))
+    segments.push(seg(0x11u64, SegmentClass.Ram, 0x40800000u32, [0x00u8, 0x01u8, 0x02u8, 0x03u8]))
+    segments.push(seg(0x12u64, SegmentClass.Flash, 0x42010020u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8]))
+    image(0x42000020u32, move segments, SaveOrdering.EsptoolSaveOrder)
+}
+
+priv fn expected_k4() -> Vec<u8> fails { std.Malformed } {
+    let runs: Vec<ByteRun> = Vec.new<ByteRun>()
+    runs.push(ByteRun { offset: 0u64, bytes: expected_header(4u8, 0x42000020u32, 0u8) })
+    add_segment_runs(mut runs, 0x18u64, 0x42000020u32, zero_bytes(0xFFD0u64))
+    add_segment_runs(mut runs, 0xFFF0u64, 0x40800000u32, pattern_bytes(0x20u64, 0u64))
+    add_segment_runs(mut runs, 0x10018u64, 0x42010020u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8])
+    add_segment_runs(mut runs, 0x10024u64, 0x40800020u32, pattern_bytes(8u64, 0x20u64))
+    add_checksum_runs(mut runs, 0x10034u64, 0xEBu8, .None)
+    materialize_runs(runs, 0x10040u64)?
+}
+
+priv fn expected_k5() -> Vec<u8> fails { std.Malformed } {
+    let runs: Vec<ByteRun> = Vec.new<ByteRun>()
+    runs.push(ByteRun { offset: 0u64, bytes: expected_header(3u8, 0x42000020u32, 0u8) })
+    add_segment_runs(mut runs, 0x18u64, 0x42000020u32, zero_bytes(0xFFD0u64))
+    add_segment_runs(mut runs, 0xFFF0u64, 0u32, zero_bytes(0x20u64))
+    add_segment_runs(mut runs, 0x10018u64, 0x42010020u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8])
+    add_checksum_runs(mut runs, 0x10024u64, 0xEBu8, .None)
+    materialize_runs(runs, 0x10030u64)?
+}
+
+priv fn expected_multi_flash() -> Vec<u8> fails { std.Malformed } {
+    let runs: Vec<ByteRun> = Vec.new<ByteRun>()
+    runs.push(ByteRun { offset: 0u64, bytes: expected_header(6u8, 0x42000020u32, 0u8) })
+    add_segment_runs(mut runs, 0x18u64, 0x42000020u32, zero_bytes(0xFFD0u64))
+    add_segment_runs(mut runs, 0xFFF0u64, 0x40800000u32, pattern_bytes(0x20u64, 0u64))
+    add_segment_runs(mut runs, 0x10018u64, 0x42010020u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8])
+    add_segment_runs(mut runs, 0x10024u64, 0x40800020u32, pattern_bytes(4u64, 0x20u64))
+    add_segment_runs(mut runs, 0x10030u64, 0x42020038u32, [0x05u8, 0x06u8, 0x07u8, 0x08u8])
+    add_segment_runs(mut runs, 0x1003Cu64, 0x40800024u32, pattern_bytes(4u64, 0x24u64))
+    add_checksum_runs(mut runs, 0x10048u64, 0xE7u8, .None)
+    materialize_runs(runs, 0x10050u64)?
+}
+
+priv fn expected_short_ram() -> Vec<u8> fails { std.Malformed } {
+    let runs: Vec<ByteRun> = Vec.new<ByteRun>()
+    runs.push(ByteRun { offset: 0u64, bytes: expected_header(4u8, 0x42000020u32, 0u8) })
+    add_segment_runs(mut runs, 0x18u64, 0x42000020u32, zero_bytes(0xFFD0u64))
+    add_segment_runs(mut runs, 0xFFF0u64, 0u32, zero_bytes(0x20u64))
+    add_segment_runs(mut runs, 0x10018u64, 0x42010020u32, [0x01u8, 0x02u8, 0x03u8, 0x04u8])
+    add_segment_runs(mut runs, 0x10024u64, 0x40800000u32, [0x00u8, 0x01u8, 0x02u8, 0x03u8])
+    add_checksum_runs(mut runs, 0x10030u64, 0xEBu8, .None)
+    materialize_runs(runs, 0x10040u64)?
+}
+
+/// The descriptor extension fields are explicit test fixture bytes. The
+/// boundary fixes magic at 00, ELF hash at 90, min/max revision and MMU page
+/// size; the standard descriptor's extension words occupy F4/F8/FC.
+priv fn k6_descriptor() -> Vec<u8> {
+    let data = zero_bytes(256u64)
+    data[0x00u64] = 0x32u8
+    data[0x01u64] = 0x54u8
+    data[0x02u64] = 0xCDu8
+    data[0x03u64] = 0xABu8
+    // min_rev = 0 at F4; max_rev = 0xFFFF at F8; mmu_page_size = 0x10 at FC.
+    data[0xF8u64] = 0xFFu8
+    data[0xF9u64] = 0xFFu8
+    data[0xFCu64] = 0x10u8
+    data
+}
+
+priv fn k6_input(addr: u32) -> NormalizedImage {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(0x60u64, SegmentClass.Flash, addr, k6_descriptor()))
+    let result = image(addr, move segments, SaveOrdering.ExplicitInputOrder)
+    result.appdesc_segment_id = .Some(0x60u64)
+    result
+}
+
+priv fn k6_patch(require_b0: bool) -> AppdescPatch {
+    let value = pattern_bytes(32u64, 0u64)
+    let value_array: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { value_array[i] = value[i] }
+    if require_b0 {
+        AppdescPatch.RequireEsptoolB0 {
+            segment_id: 0x60u64,
+            data_offset: 0x90u64,
+            value: value_array,
+        }
+    } else {
+        AppdescPatch.ExplicitBySegmentIdAndDataOffset {
+            segment_id: 0x60u64,
+            data_offset: 0x90u64,
+            value: value_array,
+        }
+    }
+}
+
+priv fn expected_k6() -> Vec<u8> fails { std.Malformed } {
+    // Independent full-image literal, including the patched hash and checksum.
+    hex_bytes(K6_HEX)?
+}
+
+priv fn k7_input() -> NormalizedImage {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(0x70u64, SegmentClass.Flash, 0x42140020u32, zero_bytes(0x34EFCu64)))
+    segments.push(seg(0x71u64, SegmentClass.Ram, 0x40800000u32, zero_bytes(0xB0F4u64)))
+    segments.push(seg(0x72u64, SegmentClass.Flash, 0x42000020u32, zero_bytes(0x132C2Cu64)))
+    segments.push(seg(0x73u64, SegmentClass.Ram, 0x4080B0F4u32, zero_bytes(0xF408u64)))
+    segments.push(seg(0x74u64, SegmentClass.Ram, 0x4081A500u32, zero_bytes(0x3FA0u64)))
+    let rtc = seg(0x75u64, SegmentClass.Other, 0x50000000u32, zero_bytes(0x20u64))
+    rtc.declared_range = .Some(DeclaredRange { start: 0x50000000u64, end: 0x50000020u64 })
+    segments.push(rtc)
+    image(0x40800000u32, move segments, SaveOrdering.ExplicitInputOrder)
+}
+
+/// Synthetic design-arithmetic runs only; no factory bytes or factory hash.
+priv fn expected_k7_prefix_runs() -> Vec<ByteRun> {
+    let runs: Vec<ByteRun> = Vec.new<ByteRun>()
+    runs.push(ByteRun { offset: 0u64, bytes: expected_header(6u8, 0x40800000u32, 1u8) })
+    add_segment_runs(mut runs, 0x18u64, 0x42140020u32, zero_bytes(0x34EFCu64))
+    add_segment_runs(mut runs, 0x34F1Cu64, 0x40800000u32, zero_bytes(0xB0F4u64))
+    add_segment_runs(mut runs, 0x40018u64, 0x42000020u32, zero_bytes(0x132C2Cu64))
+    add_segment_runs(mut runs, 0x172C4Cu64, 0x4080B0F4u32, zero_bytes(0xF408u64))
+    add_segment_runs(mut runs, 0x18205Cu64, 0x4081A500u32, zero_bytes(0x3FA0u64))
+    add_segment_runs(mut runs, 0x186004u64, 0x50000000u32, zero_bytes(0x20u64))
+    add_checksum_runs(mut runs, 0x18602Cu64, 0xEFu8, .None)
+    runs
+}
+
+priv fn expected_k7() -> Vec<u8> fails { std.Malformed } {
+    // The digest is the review-owned literal, not std.crypto output.
+    let runs = expected_k7_prefix_runs()
+    runs.push(ByteRun { offset: 0x186030u64, bytes: hex_bytes(K7_PREFIX_SHA256)? })
+    materialize_runs(runs, 0x186050u64)?
+}
+
+// --- K1-K3: literal full-byte comparisons and digest/final-padding coverage ---
+
+test "K1 minimal RAM image matches the independent 48-byte literal" {
+    let (actual, unchanged) = write_preserving_input(k1_input(), test_options())?
+    assert unchanged
+    let expected = hex_bytes(K1_HEX)?
+    assert expected.len() == 0x30u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+}
+
+test "K2 appended digest and final FF padding have exact independent coverage" {
+    let prefix = hex_bytes(K2_PREFIX_HEX)?
+    assert std.enc.hex_32(std.crypto.sha256(prefix.view_of())) == K2_SHA256
+    let expected = hex_bytes(K2_HEX)?
+    assert expected.len() == 0x50u64
+
+    let options = test_options()
+    options.digest = DigestOption.Enabled
+    let (actual, unchanged) = write_preserving_input(k1_input(), options)?
+    assert unchanged
+    assert bytes_equal(actual.view_of(), expected.view_of())
+    assert std.enc.hex_32(digest_at(actual.view_of(), 0x30u64)) == K2_SHA256
+
+    let k1_pad_options = test_options()
+    k1_pad_options.final_padding = FinalPadding.EsptoolModuloFF
+    k1_pad_options.pad_to_size = 0x40u64
+    let (k1_padded, k1_unchanged) = write_preserving_input(k1_input(), k1_pad_options)?
+    assert k1_unchanged
+    let k1_expected = append_modulo_ff(hex_bytes(K1_HEX)?, 0x40u64)
+    assert k1_expected.len() == 0x40u64
+    assert bytes_equal(k1_padded.view_of(), k1_expected.view_of())
+
+    let k2_pad_options = test_options()
+    k2_pad_options.digest = DigestOption.Enabled
+    k2_pad_options.final_padding = FinalPadding.EsptoolModuloFF
+    k2_pad_options.pad_to_size = 0x80u64
+    let (k2_padded, k2_unchanged) = write_preserving_input(k1_input(), k2_pad_options)?
+    assert k2_unchanged
+    let k2_expected = append_modulo_ff(expected, 0x80u64)
+    assert k2_expected.len() == 0x80u64
+    assert bytes_equal(k2_padded.view_of(), k2_expected.view_of())
+    assert std.enc.hex_32(digest_at(k2_padded.view_of(), 0x30u64)) == K2_SHA256
+    for i in 0x50u64..0x80u64 { assert k2_padded[i] == 0xFFu8 }
+
+    let k2_exact_options = test_options()
+    k2_exact_options.digest = DigestOption.Enabled
+    k2_exact_options.final_padding = FinalPadding.EsptoolModuloFF
+    k2_exact_options.pad_to_size = 0x50u64
+    let (k2_exact, k2_exact_unchanged) = write_preserving_input(k1_input(), k2_exact_options)?
+    assert k2_exact_unchanged
+    assert bytes_equal(k2_exact.view_of(), hex_bytes(K2_HEX)?.view_of())
+}
+
+test "K3 checksum alignment when pos mod sixteen is zero" {
+    let (actual, unchanged) = write_preserving_input(k3_input(), test_options())?
+    assert unchanged
+    let expected = hex_bytes(K3_HEX)?
+    assert expected.len() == 0x40u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+    assert actual[0x3Fu64] == 0xEFu8
+}
+
+test "standard SHA-256 single and multi-block literals are independent library checks" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert std.enc.hex_32(std.crypto.sha256(empty.view_of())) == EMPTY_SHA256
+    let abc = std.bytes.of_str("abc")
+    assert std.enc.hex_32(std.crypto.sha256(abc.view_of())) == ABC_SHA256
+    let multi = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert multi.len() == 56u64
+    assert std.enc.hex_32(std.crypto.sha256(multi.view_of())) == MULTI_BLOCK_SHA256
+    let million_a = Vec.filled<u8>(1000000u64, 0x61u8)
+    assert million_a.len() == 1000000u64
+    assert std.enc.hex_32(std.crypto.sha256(million_a.view_of())) == MILLION_A_SHA256
+}
+
+// --- K4/K5: run-exhaustive carved RAM versus true address-0 padding ---
+
+test "K4 carved RAM fragments retain RAM addresses and exact layout" {
+    let (actual, unchanged) = write_preserving_input(k4_input(), test_options())?
+    assert unchanged
+    let expected = expected_k4()?
+    assert expected.len() == 0x10040u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+    assert actual[0xFFF0u64] == 0x00u8
+    assert actual[0xFFF2u64] == 0x80u8
+    assert actual[0xFFF3u64] == 0x40u8
+    assert actual[0xFFF4u64] == 0x20u8
+    assert actual[0x10024u64] == 0x20u8
+    assert actual[0x10026u64] == 0x80u8
+    assert actual[0x10027u64] == 0x40u8
+    assert actual[0x10028u64] == 0x08u8
+    assert actual[0x1003Fu64] == 0xEBu8
+}
+
+test "K5 without RAM uses true address-0 padding and exact layout" {
+    let (actual, unchanged) = write_preserving_input(k5_input(), test_options())?
+    assert unchanged
+    let expected = expected_k5()?
+    assert expected.len() == 0x10030u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+    assert actual[0xFFF0u64] == 0u8
+    assert actual[0xFFF1u64] == 0u8
+    assert actual[0xFFF2u64] == 0u8
+    assert actual[0xFFF3u64] == 0u8
+    assert actual[0xFFF4u64] == 0x20u8
+    assert actual[0x1002Fu64] == 0xEBu8
+}
+
+test "K4 EsptoolSaveOrder carves sorted RAM queue independent of input adjacency" {
+    let input = k4_input()
+    input.ordering = SaveOrdering.EsptoolSaveOrder
+    let (actual, unchanged) = write_preserving_input(input, test_options())?
+    assert unchanged
+    let expected = expected_k4()?
+    assert expected.len() == 0x10040u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+}
+
+test "K5 EsptoolSaveOrder uses true padding when the RAM queue is empty" {
+    let input = k5_input()
+    input.ordering = SaveOrdering.EsptoolSaveOrder
+    let (actual, unchanged) = write_preserving_input(input, test_options())?
+    assert unchanged
+    let expected = expected_k5()?
+    assert expected.len() == 0x10030u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+}
+
+test "K4 EsptoolSaveOrder permuted non-adjacent input matches recorded bytes" {
+    let input = k4_permuted_input()
+    assert input.segments[0u64].id == 0x11u64
+    assert input.segments[1u64].id == 0x12u64
+    assert input.segments[2u64].id == 0x10u64
+    let (actual, unchanged) = write_preserving_input(input, test_options())?
+    assert unchanged
+    let expected = expected_k4()?
+    assert expected.len() == 0x10040u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+}
+
+test "B1a multi-flash retains RAM queue head for second carve" {
+    let (actual, unchanged) = write_preserving_input(multi_flash_input(), test_options())?
+    assert unchanged
+    let expected = expected_multi_flash()?
+    assert expected.len() == 0x10050u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+    assert actual.len() == 0x10050u64
+    assert actual[1u64] == 6u8
+    assert actual[0x10030u64] == 0x38u8
+    assert actual[0x10038u64] == 0x05u8
+    assert actual[0x1003Cu64] == 0x24u8
+    assert actual[0x10040u64] == 0x04u8
+    assert actual[0x10044u64] == 0x24u8
+    assert actual[0x1004Fu64] == 0xE7u8
+}
+
+test "B1b short RAM leaves queue head and uses full true padding" {
+    let (actual, unchanged) = write_preserving_input(short_ram_input(), test_options())?
+    assert unchanged
+    let expected = expected_short_ram()?
+    assert expected.len() == 0x10040u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+    assert actual.len() == 0x10040u64
+    assert actual[1u64] == 4u8
+    assert actual[0xFFF0u64] == 0u8
+    assert actual[0xFFF4u64] == 0x20u8
+    assert actual[0x10024u64] == 0u8
+    assert actual[0x10028u64] == 4u8
+    assert actual[0x1003Fu64] == 0xEBu8
+}
+
+// --- K6: appdesc patch acceptance and fail-closed negative variants ---
+
+test "K6 RequireEsptoolB0 accepts only the recorded resolved 0xB0 patch" {
+    let options = test_options()
+    options.appdesc_patch = k6_patch(true)
+    let (actual, unchanged) = write_preserving_input(k6_input(0x42000020u32), options)?
+    assert unchanged
+    let expected = expected_k6()?
+    assert expected.len() == 0x130u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+    assert bytes_equal(actual[0xB0u64..0xD0u64], pattern_bytes(32u64, 0u64).view_of())
+    assert actual[0x12Fu64] == 0xFFu8
+}
+
+test "K6 explicit segment-ID/data-offset patch has the same independent bytes" {
+    let options = test_options()
+    options.appdesc_patch = k6_patch(false)
+    let (actual, unchanged) = write_preserving_input(k6_input(0x42000020u32), options)?
+    assert unchanged
+    assert bytes_equal(actual.view_of(), expected_k6()?.view_of())
+}
+
+test "K6 automatic 0xB0 precondition rejects alignment-shifted descriptor" {
+    let options = test_options()
+    options.appdesc_patch = k6_patch(true)
+    assert rejected_with_error(
+        k6_input(0x42000000u32),
+        options,
+        EspImageWriteError.AppdescOffsetNotB0 { resolved_offset: 0x10090u64 },
+    )
+}
+
+test "K6 nonzero initial patch target is rejected without output or input mutation" {
+    let input = k6_input(0x42000020u32)
+    input.segments[0u64].data[0x90u64] = 1u8
+    let options = test_options()
+    options.appdesc_patch = k6_patch(true)
+    assert rejected_with_error(
+        input,
+        options,
+        EspImageWriteError.AppdescTargetNotZero { segment_id: 0x60u64, data_offset: 0x90u64 },
+    )
+}
+
+test "K6 patch crossing the segment boundary is rejected without output or input mutation" {
+    let input = k6_input(0x42000020u32)
+    let options = test_options()
+    options.appdesc_patch = AppdescPatch.ExplicitBySegmentIdAndDataOffset {
+        segment_id: 0x60u64,
+        data_offset: 0xF0u64,
+        value: [0u8; 32],
+    }
+    assert rejected_with_error(
+        input,
+        options,
+        EspImageWriteError.InvalidAppdescTarget { segment_id: 0x60u64, data_offset: 0xF0u64 },
+    )
+}
+
+// --- K7: synthetic design arithmetic, run-length exact through digest end ---
+
+test "K7 design-arithmetic layout is run-length exact and not a factory vector" {
+    let options = test_options()
+    options.digest = DigestOption.Enabled
+    // Independent library check comes before actual/expected output construction.
+    let prefix = materialize_runs(expected_k7_prefix_runs(), 0x186030u64)?
+    assert prefix.len() == 0x186030u64
+    assert std.enc.hex_32(std.crypto.sha256(prefix.view_of())) == K7_PREFIX_SHA256
+
+    let (actual, unchanged) = write_preserving_input(k7_input(), options)?
+    assert unchanged
+    let expected = expected_k7()?
+    assert expected.len() == 0x186050u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+    assert actual.len() == 0x186050u64
+    assert actual[0x18602Fu64] == 0xEFu8
+    assert 0x10000u64 + 0x186050u64 == 0x196050u64
+    assert bytes_equal(actual[0u64..0x186030u64], prefix.view_of())
+    assert std.enc.hex_32(digest_at(actual.view_of(), 0x186030u64)) == K7_PREFIX_SHA256
+}
+
+// --- Ordering variant: explicit normalized transform, not CLI defaults ---
+
+test "EsptoolSaveOrder applies named-appdesc-first flash/RAM address ordering" {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(2u64, SegmentClass.Ram, 0x40800010u32, zero_bytes(4u64)))
+    segments.push(seg(3u64, SegmentClass.Flash, 0x42001020u32, zero_bytes(4u64)))
+    segments.push(seg(1u64, SegmentClass.Flash, 0x42000020u32, zero_bytes(4u64)))
+    segments.push(seg(4u64, SegmentClass.Ram, 0x40800000u32, zero_bytes(4u64)))
+    let input = image(0x42000020u32, move segments, SaveOrdering.EsptoolSaveOrder)
+    input.appdesc_segment_id = .Some(1u64)
+    let queues = save_queues(input, test_options())
+    assert queues.flash.len() == 2u64
+    assert input.segments[queues.flash[0u64]].id == 1u64
+    assert input.segments[queues.flash[1u64]].id == 3u64
+    assert queues.ram.len() == 2u64
+    assert input.segments[queues.ram[0u64]].id == 4u64
+    assert input.segments[queues.ram[1u64]].id == 2u64
+}
+
+test "EsptoolSaveOrder public writer path preserves normalized bytes" {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(2u64, SegmentClass.Ram, 0x40800000u32, zero_bytes(4u64)))
+    segments.push(seg(1u64, SegmentClass.Flash, 0x42000020u32, zero_bytes(4u64)))
+    let input = image(0x42000020u32, move segments, SaveOrdering.EsptoolSaveOrder)
+    input.appdesc_segment_id = .Some(1u64)
+    let (actual, unchanged) = write_preserving_input(input, test_options())?
+    assert unchanged
+    let runs: Vec<ByteRun> = Vec.new<ByteRun>()
+    runs.push(ByteRun { offset: 0u64, bytes: expected_header(2u8, 0x42000020u32, 0u8) })
+    add_segment_runs(mut runs, 0x18u64, 0x42000020u32, zero_bytes(4u64))
+    add_segment_runs(mut runs, 0x24u64, 0x40800000u32, zero_bytes(4u64))
+    add_checksum_runs(mut runs, 0x30u64, 0xEFu8, .None)
+    let expected = materialize_runs(runs, 0x40u64)?
+    assert expected.len() == 0x40u64
+    assert bytes_equal(actual.view_of(), expected.view_of())
+}
+
+// --- Required negative vectors: no returned output and unchanged input ---
+
+test "negative seventeen segments after generated padding are rejected" {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    for i in 0..15u64 {
+        segments.push(seg(0x100u64 + i, SegmentClass.Ram, 0x40800000u32 + i.to_u32() * 4u32, zero_bytes(4u64)))
+    }
+    segments.push(seg(0x200u64, SegmentClass.Flash, 0x42000000u32, [1u8, 2u8, 3u8, 4u8]))
+    let input = image(0x40800000u32, move segments, SaveOrdering.ExplicitInputOrder)
+    assert rejected_with_error(input, test_options(), EspImageWriteError.TooManySegments { count: 17u64 })
+}
+
+test "negative segment size three is rejected" {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(1u64, SegmentClass.Ram, 0x40800000u32, [1u8, 2u8, 3u8]))
+    let input = image(0x40800000u32, move segments, SaveOrdering.ExplicitInputOrder)
+    assert rejected_with_error(
+        input,
+        test_options(),
+        EspImageWriteError.SegmentSizeNotAligned { segment_id: 1u64, size: 3u64 },
+    )
+}
+
+test "negative segment size sixteen MiB is rejected" {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(1u64, SegmentClass.Ram, 0x40800000u32, zero_bytes(0x1000000u64)))
+    let input = image(0x40800000u32, move segments, SaveOrdering.ExplicitInputOrder)
+    assert rejected_with_error(
+        input,
+        test_options(),
+        EspImageWriteError.SegmentSizeTooLarge { segment_id: 1u64, size: 0x1000000u64 },
+    )
+}
+
+test "negative same-page flash segments are rejected" {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(1u64, SegmentClass.Flash, 0x42000020u32, zero_bytes(4u64)))
+    segments.push(seg(2u64, SegmentClass.Flash, 0x42000030u32, zero_bytes(4u64)))
+    let input = image(0x42000020u32, move segments, SaveOrdering.ExplicitInputOrder)
+    assert rejected_with_error(
+        input,
+        test_options(),
+        EspImageWriteError.SamePageFlashSegments { first: 1u64, second: 2u64 },
+    )
+}
+
+test "negative overlapping nonpadding ranges are rejected" {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(1u64, SegmentClass.Ram, 0x40800000u32, zero_bytes(8u64)))
+    segments.push(seg(2u64, SegmentClass.Ram, 0x40800004u32, zero_bytes(4u64)))
+    let input = image(0x40800000u32, move segments, SaveOrdering.ExplicitInputOrder)
+    assert rejected_with_error(
+        input,
+        test_options(),
+        EspImageWriteError.OverlappingSegments { first: 1u64, second: 2u64 },
+    )
+}
+
+test "negative flash data-offset VMA misalignment is rejected" {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(1u64, SegmentClass.Flash, 0x42000001u32, zero_bytes(4u64)))
+    let input = image(0x42000001u32, move segments, SaveOrdering.ExplicitInputOrder)
+    assert rejected_with_error(
+        input,
+        test_options(),
+        EspImageWriteError.FlashDataOffsetMisaligned {
+            segment_id: 0u64,
+            data_offset: 0x20u64,
+            addr: 0x42000001u32,
+        },
+    )
+}
+
+test "negative entry outside every nonpadding nonempty segment is rejected" {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    segments.push(seg(1u64, SegmentClass.Ram, 0x40800000u32, zero_bytes(4u64)))
+    let input = image(0x40800010u32, move segments, SaveOrdering.ExplicitInputOrder)
+    assert rejected_with_error(
+        input,
+        test_options(),
+        EspImageWriteError.EntryNotInSegment { entry: 0x40800010u32 },
+    )
+}
+
+test "negative address and length arithmetic overflow is rejected" {
+    let segments: Vec<NormalizedSegment> = Vec.new<NormalizedSegment>()
+    let overflow = seg(1u64, SegmentClass.Other, 0xFFFFFFFCu32, zero_bytes(8u64))
+    overflow.declared_range = .Some(DeclaredRange { start: 0u64, end: 0x1_0000_0000u64 })
+    segments.push(overflow)
+    let input = image(0xFFFFFFFCu32, move segments, SaveOrdering.ExplicitInputOrder)
+    assert rejected_with_error(input, test_options(), EspImageWriteError.AddressOverflow { segment_id: 1u64 })
+}
+
+test "negative invalid appdesc segment and target are rejected" {
+    let input = k6_input(0x42000020u32)
+    let options = test_options()
+    options.appdesc_patch = AppdescPatch.ExplicitBySegmentIdAndDataOffset {
+        segment_id: 0x999u64,
+        data_offset: 0x90u64,
+        value: [0u8; 32],
+    }
+    assert rejected_with_error(input, options, EspImageWriteError.AppdescSegmentNotFound { segment_id: 0x999u64 })
+}
+
+test "negative zero final-padding modulus and unsupported page size are rejected" {
+    let input = k1_input()
+    let options = test_options()
+    options.final_padding = FinalPadding.EsptoolModuloFF
+    options.pad_to_size = 0u64
+    assert rejected_with_error(input, options, EspImageWriteError.InvalidFinalPaddingModulus { found: 0u64 })
+    let page_options = test_options()
+    page_options.page_size = 32768u64
+    assert rejected_with_error(input, page_options, EspImageWriteError.UnsupportedPageSize { found: 32768u64 })
+}
+
+test "negative unrepresentable final-padding lengths fail before OUTPUT allocation" {
+    let input = k1_input()
+    let options = test_options()
+    options.final_padding = FinalPadding.EsptoolModuloFF
+    options.pad_to_size = C6_MAX_OUTPUT_LENGTH
+    assert rejected_with_error(input, options, EspImageWriteError.OutputLengthOverflow)
+
+    let larger_options = test_options()
+    larger_options.final_padding = FinalPadding.EsptoolModuloFF
+    larger_options.pad_to_size = C6_MAX_OUTPUT_LENGTH + 0x1000_0000u64
+    assert rejected_with_error(input, larger_options, EspImageWriteError.OutputLengthOverflow)
+}

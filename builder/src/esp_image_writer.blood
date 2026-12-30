@@ -1,0 +1,791 @@
+namespace blood_esp32_builder.esp_image_writer
+
+// Stage 1A: pure, normalized-segment ESP32-C6 image save-core.
+//
+// This file deliberately has no ELF reader, filesystem, process, environment,
+// stdio, FFI, unsafe, MMIO, ROM, network, emulator, or runtime-service
+// dependency. The caller supplies already normalized file-backed segments and
+// every non-derived header field. Segment count is derived only from planned
+// segments; append_digest is derived only from DigestOption. The only non-local
+// library operation is the pure Blood SHA-256 function for the optional digest.
+//
+// This is not an esptool CLI-default emulation, an ELF/adapter parity claim,
+// or a boot/artifact/factory-image approval.
+
+pub const C6_IMAGE_MAGIC: u8 = 0xE9u8
+pub const C6_CHECKSUM_MAGIC: u8 = 0xEFu8
+pub const C6_CHIP_ID: u16 = 13u16
+pub const C6_HEADER_SIZE: u64 = 24u64
+pub const C6_SEGMENT_HEADER_SIZE: u64 = 8u64
+pub const C6_PAGE_SIZE: u64 = 65536u64
+pub const C6_MAX_SEGMENTS: u64 = 16u64
+pub const C6_MAX_SEGMENT_SIZE: u64 = 0x1000000u64
+pub const C6_DIGEST_SIZE: u64 = 32u64
+pub const C6_APPDESC_HASH_SIZE: u64 = 32u64
+pub const C6_ESPTOOL_B0: u64 = 0xB0u64
+pub const C6_U32_ADDRESS_SPACE_END: u64 = 0x1_0000_0000u64
+// Stage 1A keeps file offsets below 4 GiB and rejects larger modulo requests
+// before OUTPUT allocation; planning and segment cloning may already have
+// happened. This fail-closed representability bound is not a flash-size or
+// target-profile claim.
+pub const C6_MAX_OUTPUT_LENGTH: u64 = 0x1_0000_0000u64
+pub const C6_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+@derive(Copy, Eq, Show)
+pub enum SegmentClass {
+    Flash,
+    Ram,
+    Other,
+    Padding,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SaveOrdering {
+    ExplicitInputOrder,
+    EsptoolSaveOrder,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DigestOption {
+    Disabled,
+    Enabled,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FinalPadding {
+    None,
+    EsptoolModuloFF,
+}
+
+/// An appdesc ELF-hash patch names a stable source segment ID and an offset
+/// relative to that source segment's data, not an image-file offset.
+/// RequireEsptoolB0 additionally requires the resolved image offset to be
+/// exactly 0xB0; it never searches for or falls back to another offset.
+@derive(Copy, Eq, Show)
+pub enum AppdescPatch {
+    None,
+    ExplicitBySegmentIdAndDataOffset {
+        segment_id: u64,
+        data_offset: u64,
+        value: [u8; 32],
+    },
+    RequireEsptoolB0 {
+        segment_id: u64,
+        data_offset: u64,
+        value: [u8; 32],
+    },
+}
+
+/// Explicit address interval, end-exclusive, for an Other segment. The use of
+/// u64 permits the end-exclusive value 0x1_0000_0000 for the top u32 byte.
+@derive(Copy, Eq, Show)
+pub struct DeclaredRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// One normalized, file-backed input segment. `id` is stable across ordering
+/// and RAM-fragment splitting and must be unique within a NormalizedImage.
+/// Other segments must supply a declared_range containing their complete
+/// address range. Padding is true address-0 padding only when class is
+/// Padding and addr is zero; RAM fragments never become address-0 padding.
+@derive(Eq, Show)
+pub struct NormalizedSegment {
+    pub id: u64,
+    pub class: SegmentClass,
+    pub addr: u32,
+    pub data: Vec<u8>,
+    pub declared_range: Option<DeclaredRange>,
+}
+
+/// Normalized input only: no ELF sections, program headers, or file paths.
+/// `ordering` and the optional named appdesc ID are explicit ordering
+/// metadata. EsptoolSaveOrder is the bounded normalized transform described
+/// below, not a claim to reproduce esptool command-line defaults.
+@derive(Eq, Show)
+pub struct NormalizedImage {
+    pub entry: u32,
+    pub segments: Vec<NormalizedSegment>,
+    pub ordering: SaveOrdering,
+    pub appdesc_segment_id: Option<u64>,
+}
+
+/// Every non-derived header field is explicit. Segment count is derived only
+/// from planned segments, and append_digest only from DigestOption. magic and
+/// chip_id are checked against the only supported C6/standard-24-byte-header
+/// values; page_size is checked against the only supported 64 KiB mapping. For
+/// FinalPadding.None, pad_to_size must be zero. For EsptoolModuloFF it is the
+/// nonzero modulus.
+@derive(Copy, Eq, Show)
+pub struct SaveOptions {
+    pub magic: u8,
+    pub flash_mode: u8,
+    pub flash_size_freq: u8,
+    pub wp_pin: u8,
+    pub drive: [u8; 3],
+    pub chip_id: u16,
+    pub min_rev: u8,
+    pub min_rev_full: u16,
+    pub max_rev_full: u16,
+    pub reserved: [u8; 4],
+    pub page_size: u64,
+    pub digest: DigestOption,
+    pub appdesc_patch: AppdescPatch,
+    pub final_padding: FinalPadding,
+    pub pad_to_size: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EspImageWriteError {
+    InvalidMagic { found: u8 },
+    InvalidChipId { found: u16 },
+    UnsupportedPageSize { found: u64 },
+    InvalidFinalPaddingModulus { found: u64 },
+    TooManySegments { count: u64 },
+    DuplicateSegmentId { id: u64 },
+    SegmentSizeNotAligned { segment_id: u64, size: u64 },
+    SegmentSizeTooLarge { segment_id: u64, size: u64 },
+    InvalidPaddingAddress { segment_id: u64, addr: u32 },
+    MissingDeclaredRange { segment_id: u64 },
+    InvalidDeclaredRange { segment_id: u64 },
+    DeclaredRangeDoesNotContainSegment { segment_id: u64 },
+    AddressOverflow { segment_id: u64 },
+    ArithmeticOverflow,
+    SamePageFlashSegments { first: u64, second: u64 },
+    OverlappingSegments { first: u64, second: u64 },
+    FlashDataOffsetMisaligned { segment_id: u64, data_offset: u64, addr: u32 },
+    EntryNotInSegment { entry: u32 },
+    AppdescSegmentNotFound { segment_id: u64 },
+    InvalidAppdescTarget { segment_id: u64, data_offset: u64 },
+    AppdescTargetNotZero { segment_id: u64, data_offset: u64 },
+    AppdescOffsetNotB0 { resolved_offset: u64 },
+    OutputLengthOverflow,
+}
+
+priv struct PlannedSegment {
+    source_id: u64,
+    class: SegmentClass,
+    addr: u32,
+    data: Vec<u8>,
+    source_offset: u64,
+    generated_padding: bool,
+    header_offset: u64,
+    data_offset: u64,
+}
+
+@derive(Copy)
+priv struct PatchRequest {
+    segment_id: u64,
+    data_offset: u64,
+    value: [u8; 32],
+    require_b0: bool,
+}
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { EspImageWriteError } {
+    if a > C6_U64_MAX - b { fail .ArithmeticOverflow }
+    a + b
+}
+
+priv fn checked_sub(a: u64, b: u64) -> u64 fails { EspImageWriteError } {
+    if a < b { fail .ArithmeticOverflow }
+    a - b
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { EspImageWriteError } {
+    if a != 0u64 && b > C6_U64_MAX / a { fail .ArithmeticOverflow }
+    a * b
+}
+
+priv fn checked_address_end(addr: u32, size: u64, segment_id: u64) -> u64 fails { EspImageWriteError } {
+    let end = checked_add(addr.to_u64(), size)?
+    if end > C6_U32_ADDRESS_SPACE_END {
+        fail .AddressOverflow { segment_id: segment_id }
+    }
+    end
+}
+
+priv fn checked_fragment_addr(addr: u32, offset: u64, segment_id: u64) -> u32 fails { EspImageWriteError } {
+    let end = checked_add(addr.to_u64(), offset)?
+    if end >= C6_U32_ADDRESS_SPACE_END {
+        fail .AddressOverflow { segment_id: segment_id }
+    }
+    end.to_u32()
+}
+
+priv fn validate_options(options: SaveOptions) -> () fails { EspImageWriteError } {
+    if options.magic != C6_IMAGE_MAGIC { fail .InvalidMagic { found: options.magic } }
+    if options.chip_id != C6_CHIP_ID { fail .InvalidChipId { found: options.chip_id } }
+    if options.page_size != C6_PAGE_SIZE { fail .UnsupportedPageSize { found: options.page_size } }
+    match options.final_padding {
+        .None => {
+            if options.pad_to_size != 0u64 {
+                fail .InvalidFinalPaddingModulus { found: options.pad_to_size }
+            }
+        },
+        .EsptoolModuloFF => {
+            if options.pad_to_size == 0u64 {
+                fail .InvalidFinalPaddingModulus { found: options.pad_to_size }
+            }
+        },
+    }
+}
+
+priv fn validate_segment(segment: NormalizedSegment) -> () fails { EspImageWriteError } {
+    let size: u64 = segment.data.len()
+    if size % 4u64 != 0u64 {
+        fail .SegmentSizeNotAligned { segment_id: segment.id, size: size }
+    }
+    if size >= C6_MAX_SEGMENT_SIZE {
+        fail .SegmentSizeTooLarge { segment_id: segment.id, size: size }
+    }
+    if segment.class is .Padding {
+        if segment.addr != 0u32 {
+            fail .InvalidPaddingAddress { segment_id: segment.id, addr: segment.addr }
+        }
+    } else if segment.addr == 0u32 {
+        fail .InvalidPaddingAddress { segment_id: segment.id, addr: segment.addr }
+    }
+
+    let end = checked_address_end(segment.addr, size, segment.id)?
+    if segment.class is .Other {
+        if segment.declared_range is .None {
+            fail .MissingDeclaredRange { segment_id: segment.id }
+        }
+    }
+    if segment.declared_range is .Some(range) {
+        if range.start > range.end || range.end > C6_U32_ADDRESS_SPACE_END {
+            fail .InvalidDeclaredRange { segment_id: segment.id }
+        }
+        if segment.addr.to_u64() < range.start || end > range.end {
+            fail .DeclaredRangeDoesNotContainSegment { segment_id: segment.id }
+        }
+    }
+}
+
+priv fn validate_input(input: NormalizedImage, options: SaveOptions) -> () fails { EspImageWriteError } {
+    validate_options(options)?
+    if input.segments.len() > C6_MAX_SEGMENTS {
+        fail .TooManySegments { count: input.segments.len() }
+    }
+    for i in 0..input.segments.len() {
+        let segment = input.segments[i]
+        validate_segment(segment)?
+        for j in 0..i {
+            let other = input.segments[j]
+            if segment.id == other.id { fail .DuplicateSegmentId { id: segment.id } }
+            if segment.class is .Flash && other.class is .Flash {
+                if segment.addr / C6_PAGE_SIZE.to_u32() == other.addr / C6_PAGE_SIZE.to_u32() {
+                    fail .SamePageFlashSegments { first: other.id, second: segment.id }
+                }
+            }
+            if !(segment.class is .Padding) && !(other.class is .Padding)
+                && !segment.data.is_empty() && !other.data.is_empty() {
+                let segment_end = checked_address_end(segment.addr, segment.data.len(), segment.id)?
+                let other_end = checked_address_end(other.addr, other.data.len(), other.id)?
+                if segment.addr.to_u64() < other_end && other.addr.to_u64() < segment_end {
+                    fail .OverlappingSegments { first: other.id, second: segment.id }
+                }
+            }
+        }
+    }
+}
+
+priv fn patch_request(options: SaveOptions) -> Option<PatchRequest> {
+    match options.appdesc_patch {
+        .None => .None,
+        .ExplicitBySegmentIdAndDataOffset { segment_id, data_offset, value } =>
+            .Some(PatchRequest {
+                segment_id: segment_id,
+                data_offset: data_offset,
+                value: value,
+                require_b0: false,
+            }),
+        .RequireEsptoolB0 { segment_id, data_offset, value } =>
+            .Some(PatchRequest {
+                segment_id: segment_id,
+                data_offset: data_offset,
+                value: value,
+                require_b0: true,
+            }),
+    }
+}
+
+priv fn named_appdesc_id(input: NormalizedImage, options: SaveOptions) -> Option<u64> {
+    if input.appdesc_segment_id is .Some(id) { return .Some(id) }
+    match patch_request(options) {
+        .Some(request) => .Some(request.segment_id),
+        .None => .None,
+    }
+}
+
+/// Bounded normalized save-order queues. Flash and RAM are sorted independently
+/// so RAM alignment fragments do not depend on input adjacency. Other and
+/// explicit Padding retain input order after the flash/RAM queues. This is a
+/// normalized transform only, not esptool CLI-default or byte-parity emulation.
+priv struct SaveQueues {
+    flash: Vec<u64>,
+    ram: Vec<u64>,
+    other: Vec<u64>,
+    padding: Vec<u64>,
+}
+
+/// Persistent state of the current RAM queue head. source_offset is relative
+/// to the original normalized segment and is preserved for appdesc patching.
+@derive(Copy)
+priv struct RamQueueHead {
+    segment_index: u64,
+    source_offset: u64,
+    next_addr: u32,
+    remaining: u64,
+}
+
+priv fn sort_queue(mut queue: Vec<u64>, input: NormalizedImage, named: Option<u64>, named_first: bool) {
+    // Stable insertion sort: ascending address, with the named flash appdesc
+    // optionally first. Equal addresses retain their original queue order.
+    for i in 1..queue.len() {
+        let value: u64 = queue[i]
+        let j: u64 = i
+        while j > 0u64 {
+            let previous: u64 = queue[j - 1u64]
+            let a = input.segments[value]
+            let b = input.segments[previous]
+            let a_named: bool = false
+            let b_named: bool = false
+            if named_first {
+                if named is .Some(id) {
+                    a_named = a.id == id
+                    b_named = b.id == id
+                }
+            }
+            let should_move: bool = if a_named != b_named {
+                a_named
+            } else {
+                a.addr < b.addr
+            }
+            if !should_move { break }
+            queue[j] = previous
+            j = j - 1u64
+        }
+        queue[j] = value
+    }
+}
+
+priv fn save_queues(input: NormalizedImage, options: SaveOptions) -> SaveQueues {
+    let flash: Vec<u64> = Vec.new<u64>()
+    let ram: Vec<u64> = Vec.new<u64>()
+    let other: Vec<u64> = Vec.new<u64>()
+    let padding: Vec<u64> = Vec.new<u64>()
+    for i in 0..input.segments.len() {
+        match input.segments[i].class {
+            .Flash => flash.push(i),
+            .Ram => ram.push(i),
+            .Other => other.push(i),
+            .Padding => padding.push(i),
+        }
+    }
+    let named = named_appdesc_id(input, options)
+    sort_queue(mut flash, input, named, true)
+    sort_queue(mut ram, input, named, false)
+    SaveQueues { flash: flash, ram: ram, other: other, padding: padding }
+}
+
+priv fn ram_head_at(input: NormalizedImage, queues: SaveQueues, cursor: u64) -> RamQueueHead {
+    if cursor >= queues.ram.len() {
+        return RamQueueHead {
+            segment_index: 0u64,
+            source_offset: 0u64,
+            next_addr: 0u32,
+            remaining: 0u64,
+        }
+    }
+    let segment_index: u64 = queues.ram[cursor]
+    let segment = input.segments[segment_index]
+    RamQueueHead {
+        segment_index: segment_index,
+        source_offset: 0u64,
+        next_addr: segment.addr,
+        remaining: segment.data.len(),
+    }
+}
+
+priv fn planned_from_normalized(segment: NormalizedSegment) -> PlannedSegment {
+    PlannedSegment {
+        source_id: segment.id,
+        class: segment.class,
+        addr: segment.addr,
+        data: segment.data.clone(),
+        source_offset: 0u64,
+        generated_padding: false,
+        header_offset: 0u64,
+        data_offset: 0u64,
+    }
+}
+
+priv fn planned_fragment(segment: NormalizedSegment, start: u64, end: u64, addr: u32) -> PlannedSegment {
+    PlannedSegment {
+        source_id: segment.id,
+        class: segment.class,
+        addr: addr,
+        data: segment.data[start..end].to_vec(),
+        source_offset: start,
+        generated_padding: false,
+        header_offset: 0u64,
+        data_offset: 0u64,
+    }
+}
+
+priv fn true_padding(length: u64) -> PlannedSegment {
+    PlannedSegment {
+        source_id: 0u64,
+        class: SegmentClass.Padding,
+        addr: 0u32,
+        data: Vec.filled<u8>(length, 0u8),
+        source_offset: 0u64,
+        generated_padding: true,
+        header_offset: 0u64,
+        data_offset: 0u64,
+    }
+}
+
+priv fn push_planned(mut out: Vec<PlannedSegment>, pos: u64, segment: PlannedSegment) -> u64 fails { EspImageWriteError } {
+    if out.len() >= C6_MAX_SEGMENTS {
+        fail .TooManySegments { count: out.len() + 1u64 }
+    }
+    let size: u64 = segment.data.len()
+    if size % 4u64 != 0u64 {
+        fail .SegmentSizeNotAligned { segment_id: segment.source_id, size: size }
+    }
+    if size >= C6_MAX_SEGMENT_SIZE {
+        fail .SegmentSizeTooLarge { segment_id: segment.source_id, size: size }
+    }
+    let data_offset = checked_add(pos, C6_SEGMENT_HEADER_SIZE)?
+    let end = checked_add(data_offset, size)?
+    let owned = segment.clone()
+    owned.header_offset = pos
+    owned.data_offset = data_offset
+    out.push(move owned)
+    end
+}
+
+// Return the data-byte length of a padding segment to insert at pos before a
+// flash segment. If the unpadded data offset already satisfies the VMA
+// relation, return zero. Otherwise solve:
+//   (pos + 16 + pad_len) mod 65536 == addr mod 65536.
+// The extra 16 bytes are the padding header plus the flash header.
+priv fn alignment_padding(pos: u64, addr: u32) -> u64 fails { EspImageWriteError } {
+    let unpadded_data = checked_add(pos, C6_SEGMENT_HEADER_SIZE)?
+    let target: u64 = addr.to_u64() % C6_PAGE_SIZE
+    if unpadded_data % C6_PAGE_SIZE == target { return 0u64 }
+    let after_unpadded_header = checked_add(pos, C6_SEGMENT_HEADER_SIZE)?
+    let base = checked_add(after_unpadded_header, C6_SEGMENT_HEADER_SIZE)? % C6_PAGE_SIZE
+    let pad = checked_sub(checked_add(target, C6_PAGE_SIZE)?, base)? % C6_PAGE_SIZE
+    if pad % 4u64 != 0u64 {
+        fail .FlashDataOffsetMisaligned { segment_id: 0u64, data_offset: unpadded_data, addr: addr }
+    }
+    pad
+}
+
+priv fn push_flash(mut out: Vec<PlannedSegment>, pos: u64, segment: PlannedSegment) -> u64 fails { EspImageWriteError } {
+    let pad = alignment_padding(pos, segment.addr)?
+    let after_padding: u64 = if pad == 0u64 && checked_add(pos, C6_SEGMENT_HEADER_SIZE)? % C6_PAGE_SIZE == segment.addr.to_u64() % C6_PAGE_SIZE {
+        pos
+    } else {
+        push_planned(mut out, pos, true_padding(pad))?
+    }
+    push_planned(mut out, after_padding, segment)?
+}
+
+priv fn plan_explicit_segments(input: NormalizedImage) -> (Vec<PlannedSegment>, u64) fails { EspImageWriteError } {
+    let indices: Vec<u64> = Vec.with_capacity<u64>(input.segments.len())
+    for i in 0..input.segments.len() { indices.push(i) }
+    let planned: Vec<PlannedSegment> = Vec.with_capacity<PlannedSegment>(C6_MAX_SEGMENTS)
+    let pos: u64 = C6_HEADER_SIZE
+    let i: u64 = 0u64
+    while i < indices.len() {
+        let current = input.segments[indices[i]]
+        // Explicit-order split_image case: only an adjacent RAM segment can
+        // supply the leading alignment fragment before the following flash.
+        if current.class is .Ram && i + 1u64 < indices.len() {
+            let next = input.segments[indices[i + 1u64]]
+            if next.class is .Flash {
+                let pad = alignment_padding(pos, next.addr)?
+                if pad > 0u64 && pad <= current.data.len() {
+                    let first = planned_fragment(current, 0u64, pad, current.addr)
+                    let after_first = push_planned(mut planned, pos, first)?
+                    let flash = planned_from_normalized(next)
+                    let after_flash = push_flash(mut planned, after_first, flash)?
+                    if current.data.len() > pad {
+                        let remainder_addr = checked_fragment_addr(current.addr, pad, current.id)?
+                        let remainder = planned_fragment(current, pad, current.data.len(), remainder_addr)
+                        pos = push_planned(mut planned, after_flash, remainder)?
+                    } else {
+                        pos = after_flash
+                    }
+                    i = i + 2u64
+                    continue
+                }
+            }
+        }
+
+        if current.class is .Flash {
+            pos = push_flash(mut planned, pos, planned_from_normalized(current))?
+        } else {
+            pos = push_planned(mut planned, pos, planned_from_normalized(current))?
+        }
+        i = i + 1u64
+    }
+    (planned, pos)
+}
+
+priv fn plan_esptool_segments(input: NormalizedImage, options: SaveOptions) -> (Vec<PlannedSegment>, u64) fails { EspImageWriteError } {
+    let queues = save_queues(input, options)
+    let planned: Vec<PlannedSegment> = Vec.with_capacity<PlannedSegment>(C6_MAX_SEGMENTS)
+    let pos: u64 = C6_HEADER_SIZE
+    let flash_cursor: u64 = 0u64
+    let ram_cursor: u64 = 0u64
+    let ram_head = ram_head_at(input, queues, ram_cursor)
+
+    // Each flash makes one queue-head decision. A sufficient head supplies the
+    // complete gap and remains at the head with advanced state if nonempty.
+    // An insufficient head is left untouched while true padding fills the FULL
+    // gap. No residual RAM is emitted inside this flash loop.
+    while flash_cursor < queues.flash.len() {
+        let flash = input.segments[queues.flash[flash_cursor]]
+        let pad = alignment_padding(pos, flash.addr)?
+        if pad > 0u64 && ram_cursor < queues.ram.len() && ram_head.remaining >= pad {
+            let ram = input.segments[ram_head.segment_index]
+            let fragment_end = checked_add(ram_head.source_offset, pad)?
+            if fragment_end > ram.data.len() { fail .ArithmeticOverflow }
+            let first = planned_fragment(ram, ram_head.source_offset, fragment_end, ram_head.next_addr)
+            let after_first = push_planned(mut planned, pos, first)?
+            let flash_data_offset = checked_add(after_first, C6_SEGMENT_HEADER_SIZE)?
+            if flash_data_offset % C6_PAGE_SIZE != flash.addr.to_u64() % C6_PAGE_SIZE {
+                fail .FlashDataOffsetMisaligned {
+                    segment_id: flash.id,
+                    data_offset: flash_data_offset,
+                    addr: flash.addr,
+                }
+            }
+            pos = push_planned(mut planned, after_first, planned_from_normalized(flash))?
+            let new_remaining = checked_sub(ram_head.remaining, pad)?
+            if new_remaining == 0u64 {
+                ram_cursor = ram_cursor + 1u64
+                ram_head = ram_head_at(input, queues, ram_cursor)
+            } else {
+                let advanced_addr = checked_fragment_addr(ram_head.next_addr, pad, ram.id)?
+                ram_head.source_offset = fragment_end
+                ram_head.next_addr = advanced_addr
+                ram_head.remaining = new_remaining
+            }
+        } else {
+            // This includes an empty queue, a short head, and an already
+            // aligned flash. push_flash inserts only the required true gap;
+            // importantly, a short RAM head is not consumed or emitted here.
+            pos = push_flash(mut planned, pos, planned_from_normalized(flash))?
+        }
+        flash_cursor = flash_cursor + 1u64
+    }
+
+    // Drain residual RAM only after every flash has been processed. The head's
+    // saved source offset/address keep fragments loadable and appdesc-patchable.
+    while ram_cursor < queues.ram.len() {
+        let ram = input.segments[ram_head.segment_index]
+        let residual_end = checked_add(ram_head.source_offset, ram_head.remaining)?
+        if residual_end != ram.data.len() { fail .ArithmeticOverflow }
+        let residual = planned_fragment(ram, ram_head.source_offset, residual_end, ram_head.next_addr)
+        pos = push_planned(mut planned, pos, residual)?
+        ram_cursor = ram_cursor + 1u64
+        ram_head = ram_head_at(input, queues, ram_cursor)
+    }
+    for i in 0..queues.other.len() {
+        let segment = input.segments[queues.other[i]]
+        pos = push_planned(mut planned, pos, planned_from_normalized(segment))?
+    }
+    for i in 0..queues.padding.len() {
+        let segment = input.segments[queues.padding[i]]
+        pos = push_planned(mut planned, pos, planned_from_normalized(segment))?
+    }
+    (planned, pos)
+}
+
+priv fn plan_segments(input: NormalizedImage, options: SaveOptions) -> (Vec<PlannedSegment>, u64) fails { EspImageWriteError } {
+    if input.ordering is .ExplicitInputOrder {
+        return plan_explicit_segments(input)?
+    }
+    plan_esptool_segments(input, options)?
+}
+
+priv fn validate_planned(planned: Vec<PlannedSegment>, entry: u32) -> () fails { EspImageWriteError } {
+    if planned.len() > C6_MAX_SEGMENTS { fail .TooManySegments { count: planned.len() } }
+    let entry_found: bool = false
+    for i in 0..planned.len() {
+        let segment = planned[i]
+        if segment.class is .Flash {
+            if segment.data_offset % C6_PAGE_SIZE != segment.addr.to_u64() % C6_PAGE_SIZE {
+                fail .FlashDataOffsetMisaligned {
+                    segment_id: segment.source_id,
+                    data_offset: segment.data_offset,
+                    addr: segment.addr,
+                }
+            }
+        }
+        if !(segment.class is .Padding) && !segment.data.is_empty() {
+            let end = checked_address_end(segment.addr, segment.data.len(), segment.source_id)?
+            if entry.to_u64() >= segment.addr.to_u64() && entry.to_u64() < end {
+                entry_found = true
+            }
+            for j in 0..i {
+                let other = planned[j]
+                if !(other.class is .Padding) && !other.data.is_empty() {
+                    let other_end = checked_address_end(other.addr, other.data.len(), other.source_id)?
+                    if segment.addr.to_u64() < other_end && other.addr.to_u64() < end {
+                        fail .OverlappingSegments { first: other.source_id, second: segment.source_id }
+                    }
+                }
+            }
+        }
+    }
+    if !entry_found { fail .EntryNotInSegment { entry: entry } }
+}
+
+priv fn apply_appdesc_patch(mut planned: Vec<PlannedSegment>, options: SaveOptions) -> () fails { EspImageWriteError } {
+    let request = patch_request(options)
+    if request is .None { return }
+    let req = request.unwrap_or(PatchRequest {
+        segment_id: 0u64,
+        data_offset: 0u64,
+        value: [0u8; 32],
+        require_b0: false,
+    })
+    let found: Option<u64> = .None
+    let local_offset: u64 = 0u64
+    for i in 0..planned.len() {
+        let segment = planned[i]
+        if segment.generated_padding || segment.source_id != req.segment_id { continue }
+        let source_end = checked_add(segment.source_offset, segment.data.len())?
+        if req.data_offset >= segment.source_offset && req.data_offset < source_end {
+            let relative = checked_sub(req.data_offset, segment.source_offset)?
+            let target_end = checked_add(relative, C6_APPDESC_HASH_SIZE)?
+            if target_end > segment.data.len() {
+                fail .InvalidAppdescTarget { segment_id: req.segment_id, data_offset: req.data_offset }
+            }
+            if found is .Some(_) {
+                fail .InvalidAppdescTarget { segment_id: req.segment_id, data_offset: req.data_offset }
+            }
+            found = .Some(i)
+            local_offset = relative
+        }
+    }
+    if found is .None {
+        // Distinguish an unknown ID from a known ID whose range is invalid.
+        for segment in planned.view_of() {
+            if !segment.generated_padding && segment.source_id == req.segment_id {
+                fail .InvalidAppdescTarget { segment_id: req.segment_id, data_offset: req.data_offset }
+            }
+        }
+        fail .AppdescSegmentNotFound { segment_id: req.segment_id }
+    }
+    let index = found.unwrap_or(0u64)
+    let segment = planned[index]
+    for j in 0..C6_APPDESC_HASH_SIZE {
+        if segment.data[local_offset + j] != 0u8 {
+            fail .AppdescTargetNotZero { segment_id: req.segment_id, data_offset: req.data_offset }
+        }
+    }
+    let resolved = checked_add(segment.data_offset, local_offset)?
+    if req.require_b0 && resolved != C6_ESPTOOL_B0 {
+        fail .AppdescOffsetNotB0 { resolved_offset: resolved }
+    }
+    for j in 0..C6_APPDESC_HASH_SIZE {
+        planned[index].data[local_offset + j] = req.value[j]
+    }
+}
+
+priv fn checksum_for(planned: Vec<PlannedSegment>) -> u8 {
+    let checksum: u8 = C6_CHECKSUM_MAGIC
+    for segment in planned.view_of() {
+        for byte in segment.data.view_of() {
+            checksum = checksum ^ byte
+        }
+    }
+    checksum
+}
+
+priv fn digest_enabled(options: SaveOptions) -> bool {
+    options.digest is .Enabled
+}
+
+priv fn final_pad_length(length: u64, options: SaveOptions) -> u64 fails { EspImageWriteError } {
+    match options.final_padding {
+        .None => 0u64,
+        .EsptoolModuloFF => {
+            let modulus = options.pad_to_size
+            if modulus == 0u64 { fail .InvalidFinalPaddingModulus { found: modulus } }
+            let remainder = length % modulus
+            if remainder == 0u64 { 0u64 } else { checked_sub(modulus, remainder)? }
+        },
+    }
+}
+
+/// Semantic Stage-1A entry point. The input and options are read borrows;
+/// all output is built locally and no value is returned on any failure.
+pub fn write_c6_save_core(input: NormalizedImage, options: SaveOptions) -> Vec<u8> fails { EspImageWriteError } {
+    validate_input(input, options)?
+    let (planned, pos) = plan_segments(input, options)?
+    validate_planned(planned, input.entry)?
+    apply_appdesc_patch(mut planned, options)?
+
+    let checksum_offset: u64 = pos | 0x0Fu64
+    let checksum_padding = checked_sub(checksum_offset, pos)?
+    let consumed = checked_add(checksum_offset, 1u64)?
+    let digest_length: u64 = if digest_enabled(options) { C6_DIGEST_SIZE } else { 0u64 }
+    let before_final_pad = checked_add(consumed, digest_length)?
+    let final_pad = final_pad_length(before_final_pad, options)?
+    let total_length = checked_add(before_final_pad, final_pad)?
+    if total_length >= C6_MAX_OUTPUT_LENGTH { fail .OutputLengthOverflow }
+
+    let checksum = checksum_for(planned)
+    let out: Vec<u8> = Vec.with_capacity<u8>(total_length)
+    // Standard 24-byte header; no implicit QIO, flash-size, frequency, or
+    // revision defaults are consulted. Only segment count (planned segments)
+    // and append_digest (DigestOption) are derived.
+    out.push(options.magic)
+    out.push(planned.len().to_u8())
+    out.push(options.flash_mode)
+    out.push(options.flash_size_freq)
+    out.push_u32_le(input.entry)
+    out.push(options.wp_pin)
+    out.push(options.drive[0u64])
+    out.push(options.drive[1u64])
+    out.push(options.drive[2u64])
+    out.push_u16_le(options.chip_id)
+    out.push(options.min_rev)
+    out.push_u16_le(options.min_rev_full)
+    out.push_u16_le(options.max_rev_full)
+    out.push(options.reserved[0u64])
+    out.push(options.reserved[1u64])
+    out.push(options.reserved[2u64])
+    out.push(options.reserved[3u64])
+    out.push(if digest_enabled(options) { 1u8 } else { 0u8 })
+
+    for segment in planned.view_of() {
+        if out.len() != segment.header_offset { fail .OutputLengthOverflow }
+        out.push_u32_le(segment.addr)
+        out.push_u32_le(segment.data.len().to_u32())
+        out.push_bytes(segment.data.view_of())
+    }
+    if out.len() != pos { fail .OutputLengthOverflow }
+    for _ in 0..checksum_padding { out.push(0u8) }
+    if out.len() != checksum_offset { fail .OutputLengthOverflow }
+    out.push(checksum)
+    if out.len() != consumed { fail .OutputLengthOverflow }
+
+    if digest_enabled(options) {
+        let digest: [u8; 32] = std.crypto.sha256(out.view_of())
+        out.push_bytes(digest)
+    }
+    if out.len() != before_final_pad { fail .OutputLengthOverflow }
+    for _ in 0..final_pad { out.push(0xFFu8) }
+    if out.len() != total_length { fail .OutputLengthOverflow }
+    out
+}
