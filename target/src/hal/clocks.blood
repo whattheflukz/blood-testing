@@ -71,8 +71,10 @@ pub fn initialize_rom_cpu_frequency() -> bool needs { std.Unsafe, blood_esp32_ta
     true
 }
 
-/// Strict pure decoder for the single reviewed 160 MHz CPU preset (design v4
-/// section 4.4, OFFLINE visible-backlight Increment 1). Accepts ONLY:
+/// Strict pure decoder for the single design-reviewed 160 MHz CPU preset
+/// (design v4 section 4.4, OFFLINE visible-backlight Increment 1). Status:
+/// candidate implementation; independent Increment-1 acceptance pending.
+/// Emulator-only; hardware remains NO-GO. Accepts ONLY:
 /// soc_clk_sel=1 (SPLL, SYSCLK_CONF bits 16:17), SYSCLK_CONF.hs_div_num=2
 /// (bits 8:15, so HP_ROOT = SPLL/3), queried pll_freq=480 (SYSCLK_FREQ_QUERY_0
 /// bits 8:17), cpu_hs_div_num=0, cpu_ls_div_num=0, and cpu_hs_120m_force=0

@@ -1,13 +1,15 @@
 namespace blood_esp32_core
 
 // Standalone ESP32-C6 LEDC + GPIO22 effective-route emulator model for the
-// OFFLINE visible-backlight Increment 1 (design v4, reviewed GO for
-// Increment 1 only).
+// OFFLINE visible-backlight Increment 1 (design v4).
 //
-// Status: EMULATOR-ONLY model. No target MMIO entry, no active A-sequence, no
-// A4F, no hardware access, no flashing. Nothing here is hardware-ready; register
-// readbacks are model observations, never commit, persistence, physical-output,
-// or current proof. Synthetic ticks are not physical evidence.
+// Status: CANDIDATE IMPLEMENTATION; independent Increment-1 acceptance is
+// PENDING (a prior independent review returned NO-GO and this model is being
+// revised in response). EMULATOR-ONLY model: no target MMIO entry, no active
+// A-sequence, no A4F, no hardware access, no flashing. Hardware remains NO-GO.
+// Nothing here is hardware-ready; register readbacks are model observations,
+// never commit, persistence, physical-output, or current proof. Synthetic ticks
+// are not physical evidence.
 //
 // This model is deliberately STANDALONE: it does not integrate with Mmu or
 // Machine and does not alter the legacy Gpio.pin_state defaults or any legacy
@@ -42,6 +44,16 @@ pub const C6_GPIO_FUNC_OUT_SEL22_ADDR: u32 = 0x6009_15acu32
 pub const C6_IO_MUX_GPIO22_ADDR: u32 = 0x6009_005cu32
 pub const C6_GPIO22_BIT_MASK: u32 = 0x0040_0000u32
 
+/// PAC implemented-bit mask for FUNC_OUT_SEL (esp32c6 gpio/func_out_sel_cfg.rs:
+/// out_sel bits 0:7, inv_sel bit 8, oen_sel bit 9, oen_inv_sel bit 10). Any F
+/// bit outside this mask is reserved and fails closed to Unknown (design v4
+/// section 4.3 reserved-bit disposition); full-word equality is not evidence.
+pub const C6_FUNC_OUT_SEL_IMPLEMENTED_MASK: u32 = 0x0000_07ffu32
+/// PAC implemented-bit mask for IO_MUX GPIO(n) (esp32c6 io_mux/gpio.rs: fields
+/// span bits 0:15 only; reset 0x0800). Any M bit outside this mask is reserved
+/// and fails closed to Unknown.
+pub const C6_IO_MUX_IMPLEMENTED_MASK: u32 = 0x0000_ffffu32
+
 // --- Journal peripheral tags ---
 
 pub const LEDC_PERIPHERAL_LEDC: u32 = 1u32
@@ -55,15 +67,21 @@ pub const LEDC_JOURNAL_CAPACITY: u64 = 64u64
 @derive(Copy, Eq, Show)
 pub enum LedcEvidence {
     /// PAC reset observation: the register was never written since reset (or a
-    /// read-only register currently derives zero). Proves nothing about
+    /// read-only derived register is at its genuine initial PAC reset because no
+    /// determining config register was ever written). Proves nothing about
     /// software intent, commit, or output.
     ResetObservation,
     /// Masked readback of a software-written register. Observation only; never
     /// commit, persistence, or physical-output proof.
     WrittenObservation,
+    /// Live value derived by the model for a READ-ONLY register (TIMER0_VALUE /
+    /// CH0_DUTY_R) while the waveform is validly modeled. The register is never
+    /// software-written (`written` stays false); this is a model derivation,
+    /// not a commit or physical-output proof.
+    DerivedObservation,
     /// Fail-closed unknown (E3, design v4 section 4.2): an LEDC-internal read
-    /// while the single access predicate P does not hold, or another
-    /// unknown/stale/held/unmodeled condition. Not valid evidence.
+    /// while the single access predicate P does not hold, or a held/stale/
+    /// ownership-uncertain/unmodeled condition. Not valid evidence.
     UnknownE3,
 }
 
@@ -269,6 +287,12 @@ pub struct LedcModel {
     pcr_conf_readback: u32,
     sclk_proof_known: bool,
     sclk_readback: u32,
+    /// Held/stale pad state injection (fail-closed). When true, all reads report
+    /// UnknownE3, any proof tuple is invalid, and P is false (design v4 4.2).
+    held_or_stale: bool,
+    /// Ownership-uncertainty injection (fail-closed). When true, all reads
+    /// report UnknownE3, any proof tuple is invalid, and P is false.
+    ownership_uncertain: bool,
 }
 
 pub fn LedcModel.new() -> LedcModel {
@@ -285,7 +309,25 @@ pub fn LedcModel.new() -> LedcModel {
         pcr_conf_readback: 0u32,
         sclk_proof_known: false,
         sclk_readback: 0u32,
+        held_or_stale: false,
+        ownership_uncertain: false,
     }
+}
+
+/// Test hook: inject held/stale pad state (fail-closed). Not an MMIO path; a
+/// model convention for exercising invalidation, not a hardware claim.
+pub fn LedcModel.set_held_or_stale_for_test(mut m: LedcModel, v: bool) {
+    m.held_or_stale = v
+}
+
+/// Test hook: inject ownership uncertainty (fail-closed). Not an MMIO path.
+pub fn LedcModel.set_ownership_uncertain_for_test(mut m: LedcModel, v: bool) {
+    m.ownership_uncertain = v
+}
+
+/// True when the model is in a fail-closed held/stale/ownership-uncertain state.
+pub fn LedcModel.is_fail_closed_state(m: LedcModel) -> bool {
+    m.held_or_stale || m.ownership_uncertain
 }
 
 /// Appends one journal record, enforcing the bound and setting the overflow
@@ -337,42 +379,73 @@ pub fn LedcModel.write(mut m: LedcModel, address: u32, value: u32, instruction: 
     true
 }
 
+/// Outcome of reading a read-only waveform-derived register (TIMER0_VALUE /
+/// CH0_DUTY_R). Distinguishes a genuine initial PAC reset from derived-state
+/// validity so a paused/disabled/partial configuration never fabricates a
+/// reset-looking zero (review B1).
+@derive(Copy, Show)
+priv enum LedcDerivedRead {
+    /// No determining config register was ever written: the register is at its
+    /// genuine initial PAC reset (zero). A legitimate reset observation.
+    InitialReset,
+    /// Config written and the waveform is validly modeled: a live derived value.
+    Derived(u32),
+    /// Config written but the derived state is invalid (paused / in-reset /
+    /// disabled / partial / unmodeled): fail closed, no value is fabricated.
+    Invalid,
+}
+
+/// Classifies a read-only derived register read. `written` is never set here:
+/// these registers are PAC read-only and are never software-written.
+priv fn LedcModel.derived_read(m: LedcModel, address: u32) -> LedcDerivedRead {
+    let config_written: bool = (m.regs.lookup(C6_LEDC_TIMER0_CONF_ADDR) is .Some(_))
+        || (m.regs.lookup(C6_LEDC_CH0_CONF0_ADDR) is .Some(_))
+        || (m.regs.lookup(C6_LEDC_CH0_DUTY_ADDR) is .Some(_))
+    if !config_written { return .InitialReset }
+    if address == C6_LEDC_TIMER0_VALUE_ADDR {
+        let .Some(v) = m.modeled_timer0_value() else { return .Invalid }
+        return .Derived(v)
+    }
+    let .Some(v) = m.modeled_duty_r() else { return .Invalid }
+    .Derived(v)
+}
+
 /// Reads a modeled register, applying the reader mask and evidence tag.
-/// Returns `.None` for unmodeled addresses (fail closed). LEDC-internal
-/// (E1-gated) reads report `UnknownE3` evidence while the single access
-/// predicate P does not hold; the raw masked value is still returned but is
-/// explicitly non-evidence. Read-only registers derive their readback from the
-/// modeled waveform.
+/// Returns `.None` for unmodeled addresses (fail closed, not journaled) and for
+/// read-only derived registers whose derived state is invalid (fail closed,
+/// journaled distinctly with `applied=false`). LEDC-internal (E1-gated) reads
+/// report `UnknownE3` evidence while the single access predicate P does not
+/// hold or the model is in a held/stale/ownership-uncertain state; the raw
+/// masked value of a STORED register is still returned but is explicitly
+/// non-evidence. Read-only derived registers never report `written=true`.
 pub fn LedcModel.read(mut m: LedcModel, address: u32, instruction: u64) -> Option<LedcReadResult> {
     let .Some(mask) = ledc_reader_mask(address) else { return .None }
     let .Some(reset) = ledc_reset_value(address) else { return .None }
+    let fail_closed: bool = m.is_fail_closed_state()
     let p_holds: bool = m.access_predicate_holds()
+    if address == C6_LEDC_TIMER0_VALUE_ADDR || address == C6_LEDC_CH0_DUTY_R_ADDR {
+        // Read-only, waveform-derived. `written` is ALWAYS false (PAC read-only).
+        match m.derived_read(address) {
+            .InitialReset => {
+                let evidence: LedcEvidence = if fail_closed || !p_holds { .UnknownE3 } else { .ResetObservation }
+                m.journal_push(false, address, 0u32, true, 0u32, instruction)
+                return .Some(LedcReadResult { value: 0u32, mask: mask, written: false, evidence: evidence })
+            }
+            .Derived(v) => {
+                let value: u32 = v & mask
+                let evidence: LedcEvidence = if fail_closed || !p_holds { .UnknownE3 } else { .DerivedObservation }
+                m.journal_push(false, address, 0u32, true, value, instruction)
+                return .Some(LedcReadResult { value: value, mask: mask, written: false, evidence: evidence })
+            }
+            .Invalid => {
+                // Fail closed: fabricate no value. Journal distinctly (applied=false).
+                m.journal_push(false, address, 0u32, false, 0u32, instruction)
+                return .None
+            }
+        }
+    }
     let written: bool = false
     let raw: u32 = reset
-    if address == C6_LEDC_TIMER0_VALUE_ADDR {
-        // Read-only counter derived from the modeled waveform.
-        let .Some(counter) = m.modeled_timer0_value() else {
-            m.journal_push(false, address, 0u32, true, 0u32, instruction)
-            let evidence: LedcEvidence = if ledc_is_e1_gated(address) && !p_holds { .UnknownE3 } else { .ResetObservation }
-            return .Some(LedcReadResult { value: 0u32, mask: mask, written: false, evidence: evidence })
-        }
-        let value: u32 = counter & mask
-        m.journal_push(false, address, 0u32, true, value, instruction)
-        let evidence: LedcEvidence = if ledc_is_e1_gated(address) && !p_holds { .UnknownE3 } else { .WrittenObservation }
-        return .Some(LedcReadResult { value: value, mask: mask, written: true, evidence: evidence })
-    }
-    if address == C6_LEDC_CH0_DUTY_R_ADDR {
-        // Read-only current-duty derived from the modeled waveform.
-        let .Some(duty_r) = m.modeled_duty_r() else {
-            m.journal_push(false, address, 0u32, true, 0u32, instruction)
-            let evidence: LedcEvidence = if ledc_is_e1_gated(address) && !p_holds { .UnknownE3 } else { .ResetObservation }
-            return .Some(LedcReadResult { value: 0u32, mask: mask, written: false, evidence: evidence })
-        }
-        let value: u32 = duty_r & mask
-        m.journal_push(false, address, 0u32, true, value, instruction)
-        let evidence: LedcEvidence = if ledc_is_e1_gated(address) && !p_holds { .UnknownE3 } else { .WrittenObservation }
-        return .Some(LedcReadResult { value: value, mask: mask, written: true, evidence: evidence })
-    }
     if m.regs.lookup(address) is .Some(stored) {
         written = true
         raw = stored
@@ -380,32 +453,47 @@ pub fn LedcModel.read(mut m: LedcModel, address: u32, instruction: u64) -> Optio
     let value: u32 = raw & mask
     m.journal_push(false, address, 0u32, true, value, instruction)
     let base_evidence: LedcEvidence = if written { .WrittenObservation } else { .ResetObservation }
-    let evidence: LedcEvidence = if ledc_is_e1_gated(address) && !p_holds { .UnknownE3 } else { base_evidence }
+    let evidence: LedcEvidence = if fail_closed || (ledc_is_e1_gated(address) && !p_holds) { .UnknownE3 } else { base_evidence }
     .Some(LedcReadResult { value: value, mask: mask, written: written, evidence: evidence })
 }
 
 /// Captures a fresh three-word access-proof tuple: reads PCR_LEDC_CONF,
 /// PCR_LEDC_SCLK_CONF, and GLOBAL_CONF once each (design v4 section 4.2). Any
-/// prior tuple is invalidated first. The predicate P is evaluated separately
-/// by `access_predicate_holds`.
-pub fn LedcModel.capture_proof_tuple(mut m: LedcModel, instruction: u64) {
+/// prior tuple is invalidated first.
+///
+/// Returns true only when all three reads are valid FRESH written observations.
+/// A component that is a reset observation (unwritten), an UnknownE3/failed
+/// read, or taken while the model is held/stale/ownership-uncertain is NOT
+/// proof, so the whole tuple stays invalid (review M1). The predicate P is
+/// evaluated separately by `access_predicate_holds`.
+pub fn LedcModel.capture_proof_tuple(mut m: LedcModel, instruction: u64) -> bool {
     m.invalidate_proof_tuple()
+    // Held/stale/ownership-uncertain state invalidates any tuple outright.
+    if m.is_fail_closed_state() { return false }
     let pcr_conf = m.read(C6_PCR_LEDC_CONF_ADDR, instruction)
     let sclk = m.read(C6_PCR_LEDC_SCLK_CONF_ADDR, instruction)
     let global_conf = m.read(C6_LEDC_GLOBAL_CONF_ADDR, instruction)
-    if pcr_conf is .Some(r) {
+    let all_valid: bool = true
+    if pcr_conf is .Some(r) && r.written && r.evidence is .WrittenObservation {
         m.pcr_conf_readback = r.value
         m.pcr_conf_proof_known = true
+    } else {
+        all_valid = false
     }
-    if sclk is .Some(r) {
+    if sclk is .Some(r) && r.written && r.evidence is .WrittenObservation {
         m.sclk_readback = r.value
         m.sclk_proof_known = true
+    } else {
+        all_valid = false
     }
-    if global_conf is .Some(r) {
+    if global_conf is .Some(r) && r.written && r.evidence is .WrittenObservation {
         m.global_conf_readback = r.value
         m.global_conf_proof_known = true
+    } else {
+        all_valid = false
     }
-    m.proof_tuple_current = true
+    m.proof_tuple_current = all_valid
+    all_valid
 }
 
 /// The single conservative LEDC access-proof predicate P (design v4
@@ -416,7 +504,9 @@ pub fn LedcModel.capture_proof_tuple(mut m: LedcModel, instruction: u64) {
 ///     && PCR_CONF_proof_known && (PCR_CONF & 0x3) == 0x3
 ///     && SCLK_proof_known && (SCLK & 0x00700000) == 0x00500000
 ///     && proof_tuple_current
+/// Held/stale/ownership-uncertain state forces P false (review M1).
 pub fn LedcModel.access_predicate_holds(m: LedcModel) -> bool {
+    if m.is_fail_closed_state() { return false }
     if !m.proof_tuple_current { return false }
     if !m.global_conf_proof_known { return false }
     if (m.global_conf_readback & 0x8000_0000u32) != 0x8000_0000u32 { return false }
@@ -543,6 +633,10 @@ pub fn LedcModel.journal_entry(m: LedcModel, index: u64) -> Option<LedcJournalEn
 /// Decode: s=F&0xff, i=(F>>8)&1, o=(F>>9)&1, q=(F>>10)&1, m=(M>>12)&7.
 /// Unwritten/unknown F or M, held/stale state, or m!=1 (including the direct
 /// function) always returns Unknown, even when OUT/ENABLE/OEN look disabled.
+/// Reserved-bit disposition (review B2): any F bit outside the PAC implemented
+/// mask 0x000007ff, or any M bit outside the PAC implemented mask 0x0000ffff,
+/// fails closed to Unknown BEFORE classification; full-word equality is not
+/// used as a substitute for the implemented/reserved disposition.
 pub fn ledc_decode_route(
     func_out_sel: Option<u32>,
     io_mux: Option<u32>,
@@ -555,6 +649,8 @@ pub fn ledc_decode_route(
     if held_or_stale { return .Unknown { owner: .Unknown } }
     let .Some(f) = func_out_sel else { return .Unknown { owner: .Unknown } }
     let .Some(m_raw) = io_mux else { return .Unknown { owner: .Unknown } }
+    if (f & ~C6_FUNC_OUT_SEL_IMPLEMENTED_MASK) != 0u32 { return .Unknown { owner: .Unknown } }
+    if (m_raw & ~C6_IO_MUX_IMPLEMENTED_MASK) != 0u32 { return .Unknown { owner: .Unknown } }
     let m: u32 = (m_raw >> 12u32) & 7u32
     if m != 1u32 { return .Unknown { owner: .Unknown } }
     let s: u32 = f & 0xffu32
@@ -615,7 +711,7 @@ test "ledc model reports PAC reset values for unwritten registers" {
     assert m.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 4u64)
     assert m.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 5u64)
     assert m.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 6u64)
-    m.capture_proof_tuple(7u64)
+    assert m.capture_proof_tuple(7u64)
     assert m.access_predicate_holds()
     let .Some(tconf) = m.read(C6_LEDC_TIMER0_CONF_ADDR, 8u64) else { assert false }
     assert tconf.value == (0x0100_0000u32 & 0x03ff_ffffu32)
@@ -644,7 +740,7 @@ test "ledc model distinguishes unwritten from written zero" {
     assert m2.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 0u64)
     assert m2.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 1u64)
     assert m2.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 2u64)
-    m2.capture_proof_tuple(3u64)
+    assert m2.capture_proof_tuple(3u64)
     assert m2.access_predicate_holds()
     let .Some(h_before) = m2.read(C6_LEDC_CH0_HPOINT_ADDR, 4u64) else { assert false }
     assert h_before.value == 0u32
@@ -659,39 +755,57 @@ test "ledc model distinguishes unwritten from written zero" {
 
 test "ledc model reader masks clear writer-only bits" {
     let m = LedcModel.new()
+    // Establish a fresh valid P first so these E1-gated reads are valid evidence
+    // (review M1): never consume a raw E1-gated value while P does not hold.
+    assert m.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 0u64)
+    assert m.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 1u64)
+    assert m.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 2u64)
+    assert m.capture_proof_tuple(3u64)
+    assert m.access_predicate_holds()
     // TIMER0_CONF para_up (bit 26) is writer-only: write 0x05803e8d, read masked.
-    assert m.write(C6_LEDC_TIMER0_CONF_ADDR, 0x0580_3e8du32, 0u64)
-    let .Some(tconf) = m.read(C6_LEDC_TIMER0_CONF_ADDR, 1u64) else { assert false }
+    assert m.write(C6_LEDC_TIMER0_CONF_ADDR, 0x0580_3e8du32, 4u64)
+    let .Some(tconf) = m.read(C6_LEDC_TIMER0_CONF_ADDR, 5u64) else { assert false }
     assert tconf.value == 0x0180_3e8du32
     assert tconf.mask == 0x03ff_ffffu32
+    assert tconf.evidence is .WrittenObservation
     // CH0_CONF0 para_up (bit 4) is writer-only: write 0x14, read 0x04.
-    assert m.write(C6_LEDC_CH0_CONF0_ADDR, 0x14u32, 2u64)
-    let .Some(conf0) = m.read(C6_LEDC_CH0_CONF0_ADDR, 3u64) else { assert false }
+    assert m.write(C6_LEDC_CH0_CONF0_ADDR, 0x14u32, 6u64)
+    let .Some(conf0) = m.read(C6_LEDC_CH0_CONF0_ADDR, 7u64) else { assert false }
     assert conf0.value == 0x04u32
+    assert conf0.evidence is .WrittenObservation
     // CH0_CONF1 duty_start (bit 31) IS readable.
-    assert m.write(C6_LEDC_CH0_CONF1_ADDR, 0x8000_0000u32, 4u64)
-    let .Some(conf1) = m.read(C6_LEDC_CH0_CONF1_ADDR, 5u64) else { assert false }
+    assert m.write(C6_LEDC_CH0_CONF1_ADDR, 0x8000_0000u32, 8u64)
+    let .Some(conf1) = m.read(C6_LEDC_CH0_CONF1_ADDR, 9u64) else { assert false }
     assert conf1.value == 0x8000_0000u32
     assert conf1.mask == 0x8000_0000u32
     // GAMMA_CONF pause (bit5)/resume (bit6) are writer-only: read entry_num only.
-    assert m.write(C6_LEDC_CH0_GAMMA_CONF_ADDR, 0x60u32, 6u64)
-    let .Some(gconf) = m.read(C6_LEDC_CH0_GAMMA_CONF_ADDR, 7u64) else { assert false }
+    assert m.write(C6_LEDC_CH0_GAMMA_CONF_ADDR, 0x60u32, 10u64)
+    let .Some(gconf) = m.read(C6_LEDC_CH0_GAMMA_CONF_ADDR, 11u64) else { assert false }
     assert gconf.value == 0u32
     assert gconf.mask == 0x1fu32
     // Read-only registers reject writes (fail closed, applied=false).
-    assert !m.write(C6_LEDC_CH0_DUTY_R_ADDR, 0xffffu32, 8u64)
-    assert !m.write(C6_LEDC_TIMER0_VALUE_ADDR, 0xffffu32, 9u64)
+    assert !m.write(C6_LEDC_CH0_DUTY_R_ADDR, 0xffffu32, 12u64)
+    assert !m.write(C6_LEDC_TIMER0_VALUE_ADDR, 0xffffu32, 13u64)
     // Unmodeled address writes fail closed.
-    assert !m.write(0x6000_7014u32, 1u32, 10u64)
+    assert !m.write(0x6000_7014u32, 1u32, 14u64)
 }
 
 test "ledc model journal records accesses with monotonic sequence and bound" {
     let m = LedcModel.new()
+    // Establish a fresh valid P first so the E1-gated CH0_DUTY read below is
+    // valid evidence (review M1). Record the journal length as the base index.
+    assert m.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 0u64)
+    assert m.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 1u64)
+    assert m.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 2u64)
+    assert m.capture_proof_tuple(3u64)
+    assert m.access_predicate_holds()
+    let base: u64 = m.journal_len()
     assert m.write(C6_LEDC_CH0_DUTY_ADDR, 0x4000u32, 100u64)
-    let _ = m.read(C6_LEDC_CH0_DUTY_ADDR, 101u64)
-    assert m.journal_len() == 2u64
-    let .Some(e0) = m.journal_entry(0u64) else { assert false }
-    assert e0.seq == 0u64
+    let .Some(duty_read) = m.read(C6_LEDC_CH0_DUTY_ADDR, 101u64) else { assert false }
+    assert duty_read.evidence is .WrittenObservation
+    assert m.journal_len() == base + 2u64
+    let .Some(e0) = m.journal_entry(base) else { assert false }
+    assert e0.seq == base
     assert e0.instruction == 100u64
     assert e0.is_write == true
     assert e0.address == C6_LEDC_CH0_DUTY_ADDR
@@ -699,13 +813,13 @@ test "ledc model journal records accesses with monotonic sequence and bound" {
     assert e0.applied == true
     assert e0.peripheral == LEDC_PERIPHERAL_LEDC
     assert e0.register == 0x08u32
-    let .Some(e1) = m.journal_entry(1u64) else { assert false }
-    assert e1.seq == 1u64
+    let .Some(e1) = m.journal_entry(base + 1u64) else { assert false }
+    assert e1.seq == base + 1u64
     assert e1.is_write == false
     assert e1.read_value == 0x4000u32
     // Rejected write to a read-only register is journaled with applied=false.
     assert !m.write(C6_LEDC_CH0_DUTY_R_ADDR, 1u32, 102u64)
-    let .Some(e2) = m.journal_entry(2u64) else { assert false }
+    let .Some(e2) = m.journal_entry(base + 2u64) else { assert false }
     assert e2.applied == false
     assert e2.is_write == true
 }
@@ -735,45 +849,48 @@ test "ledc access predicate holds only with the exact fresh tuple" {
     assert m.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 0u64)
     assert m.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 1u64)
     assert m.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 2u64)
-    m.capture_proof_tuple(3u64)
+    assert m.capture_proof_tuple(3u64)
     assert m.access_predicate_holds()
     // Any write to a proof register invalidates the whole tuple.
     assert m.write(C6_LEDC_CH0_DUTY_ADDR, 0x4000u32, 4u64)
     assert m.access_predicate_holds() // non-proof write does NOT invalidate
     assert m.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 5u64)
     assert !m.access_predicate_holds() // proof-register write invalidates
-    m.capture_proof_tuple(6u64)
+    assert m.capture_proof_tuple(6u64)
     assert m.access_predicate_holds()
 }
 
 test "ledc access predicate rejects wrong proof values" {
+    // Capture validity (fresh written reads) is distinct from predicate value
+    // correctness: each capture below SUCCEEDS (valid fresh written reads) while
+    // the predicate REJECTS the wrong values (review M1 separation).
     // SCLK sel=1 but enable=0 -> P false.
     let m = LedcModel.new()
     assert m.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 0u64)
     assert m.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0010_0000u32, 1u64)
     assert m.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 2u64)
-    m.capture_proof_tuple(3u64)
+    assert m.capture_proof_tuple(3u64)
     assert !m.access_predicate_holds()
     // SCLK sel=2 (FOSC) with enable -> P false (only sel=1 accepted).
     let m2 = LedcModel.new()
     assert m2.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 0u64)
     assert m2.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0060_0000u32, 1u64)
     assert m2.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 2u64)
-    m2.capture_proof_tuple(3u64)
+    assert m2.capture_proof_tuple(3u64)
     assert !m2.access_predicate_holds()
     // PCR_CONF reset held (rst_en=0) -> P false.
     let m3 = LedcModel.new()
     assert m3.write(C6_PCR_LEDC_CONF_ADDR, 0x1u32, 0u64)
     assert m3.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 1u64)
     assert m3.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 2u64)
-    m3.capture_proof_tuple(3u64)
+    assert m3.capture_proof_tuple(3u64)
     assert !m3.access_predicate_holds()
     // GLOBAL_CONF bit31 clear (CONF=0) -> P false.
     let m4 = LedcModel.new()
     assert m4.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 0u64)
     assert m4.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 1u64)
     assert m4.write(C6_LEDC_GLOBAL_CONF_ADDR, 0u32, 2u64)
-    m4.capture_proof_tuple(3u64)
+    assert m4.capture_proof_tuple(3u64)
     assert !m4.access_predicate_holds()
 }
 
@@ -790,14 +907,15 @@ test "ledc E1-gated reads fail closed without the predicate" {
     assert m.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 3u64)
     assert m.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 4u64)
     assert m.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 5u64)
-    m.capture_proof_tuple(6u64)
+    assert m.capture_proof_tuple(6u64)
     assert m.access_predicate_holds()
     let .Some(with_p) = m.read(C6_LEDC_CH0_DUTY_ADDR, 7u64) else { assert false }
     assert with_p.evidence is .WrittenObservation
     assert with_p.value == 0x4000u32
-    // CONF=0 (bit31 clear) makes LEDC reads Unknown again.
+    // CONF=0 (bit31 clear) makes LEDC reads Unknown again. The capture still
+    // succeeds (GLOBAL_CONF=0 is a valid written read) but the predicate fails.
     assert m.write(C6_LEDC_GLOBAL_CONF_ADDR, 0u32, 8u64)
-    m.capture_proof_tuple(9u64)
+    assert m.capture_proof_tuple(9u64)
     assert !m.access_predicate_holds()
     let .Some(conf0) = m.read(C6_LEDC_CH0_DUTY_ADDR, 10u64) else { assert false }
     assert conf0.evidence is .UnknownE3
@@ -908,4 +1026,122 @@ test "ledc route decode fails closed on unwritten held stale direct and unknown"
     assert ledc_decode_route(.Some(0x000u32), m_matrix, .Some(false), .Some(false), .Some(true), .None, false) == .Unknown { owner: .LedcLs0 }
     // Unknown OUT on a manual route -> Unknown.
     assert ledc_decode_route(.Some(0x280u32), m_matrix, .None, .Some(true), .Some(false), .Some(false), false) == .Unknown { owner: .ManualGpio }
+}
+
+test "ledc route decode rejects reserved and high bits (review B2)" {
+    let m_matrix: Option<u32> = .Some(0x1000u32)
+    // Control: a valid low-bit manual route still decodes.
+    assert ledc_decode_route(.Some(0x280u32), m_matrix, .Some(false), .Some(true), .Some(false), .Some(false), false) == .Modeled { owner: .ManualGpio, enabled: true, level: .Low }
+    // F with bit31 set (outside implemented 0x000007ff) must NOT decode as the
+    // low-bit manual route; it fails closed to Unknown (review B2 counterexample).
+    assert ledc_decode_route(.Some(0x8000_0380u32), m_matrix, .Some(false), .Some(true), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    assert ledc_decode_route(.Some(0x8000_0280u32), m_matrix, .Some(false), .Some(true), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    // F bit11 / bit12 (just outside implemented 0x000007ff) -> Unknown.
+    assert ledc_decode_route(.Some(0x800u32), m_matrix, .Some(false), .Some(true), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    assert ledc_decode_route(.Some(0x1000u32), m_matrix, .Some(false), .Some(true), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    // M with bit16 set (outside implemented 0x0000ffff) -> Unknown, even with a
+    // valid mcu_sel=1 low field and valid F.
+    assert ledc_decode_route(.Some(0x280u32), .Some(0x0001_1000u32), .Some(false), .Some(true), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    assert ledc_decode_route(.Some(0x280u32), .Some(0x8000_0000u32), .Some(false), .Some(true), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    // M with a high reserved bit plus mcu_sel=1 -> Unknown (not a valid route).
+    assert ledc_decode_route(.Some(0x280u32), .Some(0x1000_1000u32), .Some(false), .Some(true), .Some(false), .Some(false), false) == .Unknown { owner: .Unknown }
+    // Control: M=0x1000 (mcu_sel=1, within implemented mask) remains valid.
+    assert ledc_decode_route(.Some(0x280u32), .Some(0x1000u32), .Some(false), .Some(true), .Some(false), .Some(false), false) == .Modeled { owner: .ManualGpio, enabled: true, level: .Low }
+}
+
+test "ledc read-only derived reads distinguish reset from invalid (review B1)" {
+    let m = LedcModel.new()
+    // Establish P so derived reads are valid evidence.
+    assert m.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 0u64)
+    assert m.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 1u64)
+    assert m.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 2u64)
+    assert m.capture_proof_tuple(3u64)
+    assert m.access_predicate_holds()
+    // Initial PAC reset: no waveform config written -> genuine reset zero, and
+    // read-only registers are NEVER marked software-written.
+    let .Some(t0) = m.read(C6_LEDC_TIMER0_VALUE_ADDR, 4u64) else { assert false }
+    assert t0.value == 0u32
+    assert t0.written == false
+    assert t0.evidence is .ResetObservation
+    let .Some(d0) = m.read(C6_LEDC_CH0_DUTY_R_ADDR, 5u64) else { assert false }
+    assert d0.value == 0u32
+    assert d0.written == false
+    assert d0.evidence is .ResetObservation
+    // Configure a valid 13-bit waveform; derived reads are live and still
+    // never software-written.
+    assert m.write(C6_LEDC_TIMER0_CONF_ADDR, 0x3e8du32, 6u64)
+    assert m.write(C6_LEDC_CH0_CONF0_ADDR, 0x4u32, 7u64)
+    assert m.write(C6_LEDC_CH0_DUTY_ADDR, 0x4000u32, 8u64)
+    let .Some(t1) = m.read(C6_LEDC_TIMER0_VALUE_ADDR, 9u64) else { assert false }
+    assert t1.written == false
+    assert t1.evidence is .DerivedObservation
+    assert t1.value == 0u32
+    let .Some(d1) = m.read(C6_LEDC_CH0_DUTY_R_ADDR, 10u64) else { assert false }
+    assert d1.written == false
+    assert d1.evidence is .DerivedObservation
+    assert d1.value == 0x4000u32
+    // Pause the timer (P still established): derived reads fail closed to
+    // .None and are journaled distinctly (applied=false), NOT a fabricated zero.
+    assert m.write(C6_LEDC_TIMER0_CONF_ADDR, 0x803e8du32, 11u64)
+    assert m.access_predicate_holds()
+    let base: u64 = m.journal_len()
+    assert m.read(C6_LEDC_TIMER0_VALUE_ADDR, 12u64) is .None
+    assert m.read(C6_LEDC_CH0_DUTY_R_ADDR, 13u64) is .None
+    let .Some(inv0) = m.journal_entry(base) else { assert false }
+    assert inv0.applied == false
+    assert inv0.is_write == false
+    let .Some(inv1) = m.journal_entry(base + 1u64) else { assert false }
+    assert inv1.applied == false
+    // Resume, then disable the channel (sig_out_en=0): still fail closed.
+    assert m.write(C6_LEDC_TIMER0_CONF_ADDR, 0x3e8du32, 14u64)
+    assert m.write(C6_LEDC_CH0_CONF0_ADDR, 0x0u32, 15u64)
+    assert m.read(C6_LEDC_TIMER0_VALUE_ADDR, 16u64) is .None
+    assert m.read(C6_LEDC_CH0_DUTY_R_ADDR, 17u64) is .None
+    // Partial configuration (only the timer written, channel/duty unwritten):
+    // fail closed rather than fabricating a value.
+    let m2 = LedcModel.new()
+    assert m2.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 0u64)
+    assert m2.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 1u64)
+    assert m2.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 2u64)
+    assert m2.capture_proof_tuple(3u64)
+    assert m2.write(C6_LEDC_TIMER0_CONF_ADDR, 0x3e8du32, 4u64)
+    assert m2.read(C6_LEDC_TIMER0_VALUE_ADDR, 5u64) is .None
+    assert m2.read(C6_LEDC_CH0_DUTY_R_ADDR, 6u64) is .None
+}
+
+test "ledc proof tuple capture requires valid fresh reads and invalidates (review M1)" {
+    // Fresh model: proof registers unwritten -> reset observations are NOT
+    // proof, so capture fails and P is false.
+    let m = LedcModel.new()
+    assert !m.capture_proof_tuple(0u64)
+    assert !m.access_predicate_holds()
+    // Partial: only two of the three proof registers written -> capture fails.
+    let mp = LedcModel.new()
+    assert mp.write(C6_PCR_LEDC_CONF_ADDR, 0x3u32, 0u64)
+    assert mp.write(C6_PCR_LEDC_SCLK_CONF_ADDR, 0x0050_0000u32, 1u64)
+    assert !mp.capture_proof_tuple(2u64)
+    assert !mp.access_predicate_holds()
+    // All three written with proof values -> capture succeeds and P holds.
+    assert mp.write(C6_LEDC_GLOBAL_CONF_ADDR, 0x8000_0000u32, 3u64)
+    assert mp.capture_proof_tuple(4u64)
+    assert mp.access_predicate_holds()
+    // Held/stale state invalidates: capture fails and P is false even though
+    // the registers hold proof values.
+    mp.set_held_or_stale_for_test(true)
+    assert !mp.capture_proof_tuple(5u64)
+    assert !mp.access_predicate_holds()
+    // Reads also fail closed while held/stale.
+    let .Some(held_read) = mp.read(C6_PCR_LEDC_CONF_ADDR, 6u64) else { assert false }
+    assert held_read.evidence is .UnknownE3
+    // Clearing held/stale and re-capturing restores a valid tuple.
+    mp.set_held_or_stale_for_test(false)
+    assert mp.capture_proof_tuple(7u64)
+    assert mp.access_predicate_holds()
+    // Ownership uncertainty invalidates likewise.
+    mp.set_ownership_uncertain_for_test(true)
+    assert !mp.capture_proof_tuple(8u64)
+    assert !mp.access_predicate_holds()
+    mp.set_ownership_uncertain_for_test(false)
+    assert mp.capture_proof_tuple(9u64)
+    assert mp.access_predicate_holds()
 }

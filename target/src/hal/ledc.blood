@@ -1,13 +1,16 @@
 namespace blood_esp32_target.hal.ledc
 
 // Pure LEDC candidate transforms and constants for the OFFLINE
-// visible-backlight Increment 1 (design v4, reviewed GO for Increment 1 only).
+// visible-backlight Increment 1 (design v4).
 //
-// Status: EMULATOR-ONLY, pure functions. No MMIO, no ROM, no active
-// A-sequence, no A4F, no target entry, no hardware access, no flashing.
-// Nothing here is hardware-ready or a physical-output/commit proof. Register
-// addresses, masks, and resets come from the esp32c6 PAC; the divider formula
-// and range check come from esp-hal v3 (timer.rs / low_level/v3.rs).
+// Status: CANDIDATE IMPLEMENTATION; independent Increment-1 acceptance is
+// PENDING (a prior independent review returned NO-GO and this code is being
+// revised in response). EMULATOR-ONLY, pure functions: no MMIO, no ROM, no
+// active A-sequence, no A4F, no target entry, no hardware access, no flashing.
+// Hardware remains NO-GO. Nothing here is hardware-ready or a physical-output/
+// commit proof. Register addresses, masks, and resets come from the esp32c6
+// PAC; the divider formula and range check come from esp-hal v3
+// (timer.rs / low_level/v3.rs).
 //
 // Candidate acceptance domain (design v4 section 4.1): exactly resolutions
 // 12 and 13. Every other resolution is rejected BEFORE any legacy generic
